@@ -186,6 +186,9 @@ describe('どのモデルを「大きい」とするか', () => {
     assert.deepEqual(await pickLargeModel({ models, current: 'big.gguf', canRun: all }), { why: '今のモデルより大きいモデルが置いてありません' });
     assert.deepEqual(await pickLargeModel({ models: [models[0]!], current: 'small.gguf', canRun: all }), { why: '今のモデルより大きいモデルが置いてありません' });
     assert.deepEqual(await pickLargeModel({ models, current: 'small.gguf', canRun: async () => false }), { why: '大きいモデル（big.gguf）は、この PC の計画では動きません' });
+    // 今のモデルが分からない・一覧に無いなら、どれも「大きい」と言わない（大きさ 0 と見なすと、今のモデル自身を選ぶ）
+    assert.deepEqual(await pickLargeModel({ models: [models[2]!], canRun: all }), { why: '今のモデルが分からないので、大きいモデルを選べません' });
+    assert.deepEqual(await pickLargeModel({ models: [models[2]!], current: 'gone.gguf', canRun: all }), { why: '今のモデル（gone.gguf）が置いてある一覧に無いので、大きいモデルを選べません' });
   });
 
   test('設定で名前を決めてあれば、それ。置いて無い・動かないなら、そう言う（別のものに黙って替えない）', async () => {
@@ -300,10 +303,10 @@ function fakeLib() {
 describe('設定の API', () => {
   const MB = 1024 ** 2;
   interface Answer { enabled: boolean; target: { ready: boolean; label?: string; why?: string } }
-  async function withServer<T>(models: string, model: string, body: (base: string) => Promise<T>): Promise<T> {
+  async function withServer<T>(models: string, model: string | undefined, body: (base: string) => Promise<T>): Promise<T> {
     const server = new UiServer({
       config: {
-        providers: [], candidates: [], runtime: { kind: 'inproc', modelsDir: models, model },
+        providers: [], candidates: [], runtime: { kind: 'inproc', modelsDir: models, ...(model ? { model } : {}) },
         agent: { root: await tempDir('aas-escalate-root-'), approval: 'auto', verify: { enabled: false } }, initiative: { enabled: false },
       } as never,
       port: 0, inprocLoad: fakeLib() as never,
@@ -340,6 +343,15 @@ describe('設定の API', () => {
     await sparse(models, 'small.gguf', 1 * MB);
     await sparse(models, 'big.gguf', 3 * MB);
     await withServer(models, 'big.gguf', async (base) => {
+      const got = await (await fetch(`${base}/api/escalate`)).json() as Answer;
+      assert.deepEqual(got, { enabled: true, target: { ready: false, why: '今のモデルより大きいモデルが置いてありません' } });
+    });
+  });
+
+  test('立ち上げ直した直後（何も読んでいない・モデルを選んでいない）でモデルが一つだけなら、そのモデルを回す先と言わない（記録と同じ理由）', async () => {
+    const models = await tempDir('aas-escalate-models-fresh-');
+    await sparse(models, 'only.gguf', 3 * MB);
+    await withServer(models, undefined, async (base) => {
       const got = await (await fetch(`${base}/api/escalate`)).json() as Answer;
       assert.deepEqual(got, { enabled: true, target: { ready: false, why: '今のモデルより大きいモデルが置いてありません' } });
     });

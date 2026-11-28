@@ -31,9 +31,12 @@ export async function pickLargeModel(o: {
     if (!(await o.canRun(named))) return { why: `設定で決めた大きいモデル（${o.wanted}）は、この PC の計画では動きません` };
     return { ref: named.ref };
   }
+  // 今のモデルが分からない・一覧に無いなら選ばない（大きさの比べようが無い。0 と見なすと、今のモデル自身を「大きい」と言う）
+  if (!o.current) return { why: '今のモデルが分からないので、大きいモデルを選べません' };
   const now = o.models.find((m) => m.ref === o.current);
+  if (!now) return { why: `今のモデル（${o.current}）が置いてある一覧に無いので、大きいモデルを選べません` };
   const bigger = o.models
-    .filter((m) => m.ref !== o.current && size(m) > (now ? size(now) : 0))
+    .filter((m) => m.ref !== o.current && size(m) > size(now))
     .sort((a, b) => size(b) - size(a));
   if (bigger.length === 0) return { why: '今のモデルより大きいモデルが置いてありません' };
   for (const m of bigger) if (await o.canRun(m)) return { ref: m.ref };

@@ -4053,11 +4053,15 @@ export class UiServer {
     const cut = head ? head.indexOf(':') : -1;
     const provider = cut > 0 ? head!.slice(0, cut) : 'inproc';
     // 候補がまだ無いとき（選び直した直後・設定の画面）は、選んであるもの。それも無ければ、読んであるもの
-    const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0];
-    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const models = await runtime.list();
     const backend = this.#lastBackend;
+    // それも無い（立ち上げ直した直後で、まだ何も読んでいない）なら、送ったときに読むもの（`#readyToThink` と同じ選び方）。
+    // **今のモデルが分からないまま選ばない。**分からないと、今のモデル自身を「大きい」と言ってしまう（設定の画面と記録が食い違った）
+    const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0]
+      ?? await this.#modelToRead(models, backend);
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
     const picked = await pickLargeModel({
-      models: await runtime.list(),
+      models,
       ...(current ? { current } : {}),
       ...(cfg?.model ? { wanted: cfg.model } : {}),
       canRun: async (m) => {
@@ -4071,6 +4075,17 @@ export class UiServer {
     });
     if (picked.ref === undefined) return { state: 'none', why: picked.why };
     return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref };
+  }
+
+  /** 何も読んでいないときに、送ったら読むモデル（`#readyToThink` と同じ `chooseModel`）。モデルのプロセスは起こさない。 */
+  async #modelToRead(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<string | undefined> {
+    if (models.length === 0) return undefined;
+    const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
+    const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
+    const picked = chooseModel(models, reportedRam(totalmem()), this.#opts.config.runtime?.model, {
+      hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+    });
+    return picked?.chosen.ref;
   }
 
   /** 最後に分かった backend。一覧を出すだけのときは、これを使う（一覧のために、モデルのプロセスを起こさない）。 */
