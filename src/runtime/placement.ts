@@ -90,6 +90,11 @@ export interface PlacementWant {
   lowRam?: boolean;
   /** GPU に載せる層の上限（やり直しの段で使う）。 */
   maxGpuLayers?: number;
+  /**
+   * 補助の口のコンテキストウィンドウ（トークン）。会話の口とは別の context に 1 本開くので、その KV も数える
+   * （Qwen3-0.6B で 1024 トークン・目安 112MB。前は計画の数字に入れていなかった。docs/DECISIONS.md 速さとメモリ）。
+   */
+  auxContext?: number;
 }
 
 export interface PlacementPlan {
@@ -212,6 +217,7 @@ export function planPlacement(model: PlacementModel, machine: PlacementMachine, 
   const wantContext = Math.max(floor, Math.min(trained, Math.floor(want.context ?? 8192)));
   const wantSequences = Math.max(1, Math.floor(want.sequences ?? 1));
   const cores = Math.max(1, Math.floor(machine.cores || 1));
+  const auxTokens = Math.max(0, Math.floor(want.auxContext ?? 0));
   const needRam = machine.weightsNeedRam ?? true;
 
   const vram = usableVram(machine);
@@ -234,7 +240,7 @@ export function planPlacement(model: PlacementModel, machine: PlacementMachine, 
 
   /** その条件での置き方。メモリに入り切らない分は ssd に出る。 */
   const place = (context: number, sequences: number, cap: number) => {
-    const kv = kvPerToken * context * sequences;
+    const kv = kvPerToken * (context * sequences + auxTokens);
     let gpuLayers = 0;
     let vramUsed = 0;
     if (vram > 0 && cap > 0) {

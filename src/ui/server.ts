@@ -45,6 +45,7 @@ import { readFile, writeFile, mkdir, realpath, rename, rm, chmod } from 'node:fs
 import { protectedHit, isGitPattern } from '../core/harness-setup.ts';
 import { readJournal, writeWhole, type JournalRead } from '../core/journal-file.ts';
 import { createHash, randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { revealCommand } from '../core/opener.ts';
 import { join, dirname, basename, extname, normalize, resolve as resolvePath, relative, isAbsolute } from 'node:path';
@@ -3467,7 +3468,7 @@ export class UiServer {
       return;
     }
 
-    return this.#static(path, res);
+    return this.#static(path, res, req);
   }
 
   /**
@@ -5286,19 +5287,65 @@ export class UiServer {
     this.#jobsChanged();
   }
 
-  async #static(path: string, res: ServerResponse): Promise<void> {
+  /**
+   * 画面のファイルを返す。**読んだ中身と gzip の写しを、ファイルの更新時刻ごとに覚えておく**（docs/DECISIONS.md 速さとメモリ）。
+   *
+   * 前は頼まれるたびにファイルを読み直し、2 回目の表示でも全部（約 580KB）を送り直していた。
+   * ETag を付けて `cache-control: no-cache` にし、変わっていなければ 304 で返す（毎回確かめるので、更新した画面は次の表示で出る）。
+   * gzip は、手元の外（電話の画面は LAN 越しに読む）から、受け手が受け付けると言ったときだけ。
+   * 手元（loopback）では縮める手間の方が大きい（初回の読み込みが 32ms → 55ms に延びた。docs/DECISIONS.md 速さとメモリ）。
+   */
+  async #static(path: string, res: ServerResponse, req?: IncomingMessage): Promise<void> {
     const rel = path === '/' ? 'index.html' : normalize(path).replace(/^([/\\.]+)/, '');
     const file = join(WEB_DIR, rel);
     // 画面のファイルが在る所より外は読ませない。
     if (!file.startsWith(WEB_DIR)) return send(res, 403, { error: 'その場所は読めません' });
     try {
-      const body = await readFile(file);
-      res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
-      res.end(body);
+      const got = await staticFile(file);
+      const headers: Record<string, string> = {
+        'content-type': TYPES[extname(file)] ?? 'application/octet-stream', etag: got.etag, 'cache-control': 'no-cache', vary: 'accept-encoding',
+      };
+      if (req?.headers['if-none-match'] === got.etag) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      const far = req !== undefined && !isLoopback(req.socket.remoteAddress);
+      const body = far && /\bgzip\b/.test(String(req?.headers['accept-encoding'] ?? '')) ? await gzipOf(got) : undefined;
+      const gz = body !== undefined;
+      const out = body ?? got.body;
+      res.writeHead(200, { ...headers, ...(gz ? { 'content-encoding': 'gzip' } : {}), 'content-length': String(out.length) });
+      res.end(out);
     } catch {
       send(res, 404, { error: `見つかりません: ${rel}` });
     }
   }
+}
+
+/** 覚えておく画面のファイル。中身は src/ui/web の分だけ（約 600KB と、その gzip）で、上限はファイルの数で決まる。 */
+const STATIC_CACHE = new Map<string, { mtimeMs: number; size: number; body: Buffer; gzip?: Buffer; etag: string }>();
+/** これより小さいものと、すでに縮んでいる形式（png、頭が 0x89）は gzip にしない。 */
+const GZIP_MIN = 1024;
+
+export async function staticFile(file: string): Promise<{ body: Buffer; gzip?: Buffer; etag: string }> {
+  const st = await stat(file);
+  const had = STATIC_CACHE.get(file);
+  if (had && had.mtimeMs === st.mtimeMs && had.size === st.size) return had;
+  const body = await readFile(file);
+  const etag = `"${createHash('sha1').update(body).digest('base64url').slice(0, 16)}"`;
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, body, etag };
+  STATIC_CACHE.set(file, entry);
+  return entry;
+}
+
+/** gzip の写し。初めて手元の外から頼まれたときに作って覚える。縮まないもの（png・小さいもの）は undefined。 */
+export async function gzipOf(entry: { body: Buffer; gzip?: Buffer; etag: string }): Promise<Buffer | undefined> {
+  if (entry.gzip) return entry.gzip;
+  if (entry.body.length < GZIP_MIN || entry.body[0] === 0x89) return undefined;
+  const gz = gzipSync(entry.body);
+  if (gz.length >= entry.body.length) return undefined;
+  entry.gzip = gz;
+  return gz;
 }
 
 /**

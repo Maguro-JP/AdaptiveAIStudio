@@ -365,6 +365,8 @@ export interface InProcOptions {
    * 開くのは最初の補助の呼び出しのとき（補助を使わない間は、メモリを使わない）。
    */
   auxWindow?: number;
+  /** 補助の口を使わなくなってから閉じるまで（ミリ秒）。既定 AUX_IDLE_MS。0 なら閉じない。 */
+  auxIdleMs?: number;
   /**
    * 前の回に読ませた形を保つか（`carryOver`）。既定は保つ。`false` で切る（直す前の形。対の試験に使う）。
    */
@@ -956,7 +958,11 @@ export class InProcRuntime implements LocalRuntime {
     const fixed = this.#opts.contextSize;
     if (fixed) facts.trainedContext = Math.max(facts.trainedContext ?? 0, fixed);
     // 選んである置き方（docs/PLACEMENT.md の「置き方を選ぶ」）。コンテキストウィンドウを設定で決めてあるなら、そちらが先（本人が数で決めた）
-    const base = { context: wanted.window, sequences: wanted.sequences, ...(fixed ? { minContext: fixed } : {}) };
+    // 補助の口の KV も計画に入れる（開くのは最初の補助の呼び出しのときだが、開いたときに足りなくならないように）
+    const base = {
+      context: wanted.window, sequences: wanted.sequences, ...(fixed ? { minContext: fixed } : {}),
+      auxContext: Math.max(0, Math.floor(this.#opts.auxWindow ?? AUX_WINDOW)),
+    };
     const picked = pickOption(placementOptions(facts, machine, base), fixed ? 'auto' : await chosenOption(ref, this.#opts.stateDir));
     if (picked.id !== 'auto') this.#opts.onLog?.(`${ref}: 選んである置き方（${picked.label}）で読みます`);
     const ladder = retryLadder(facts, machine, optionWant(picked.id, facts, base));
@@ -1152,6 +1158,38 @@ export class InProcRuntime implements LocalRuntime {
     return held.aux;
   }
 
+  /** 補助の口を使い始めた。閉じる予定を取り消す。 */
+  #auxBegin(held: Held): void {
+    held.auxBusy = (held.auxBusy ?? 0) + 1;
+    if (held.auxIdle) { clearTimeout(held.auxIdle); delete held.auxIdle; }
+  }
+
+  /**
+   * 補助の口を使い終えた。しばらく（auxIdleMs、既定 5 分）使わなければ閉じて、KV の分のメモリを返す
+   * （Qwen3-0.6B で RSS が約 114MB 減った。docs/DECISIONS.md 速さとメモリ）。次に要れば開き直す（開くのは 1 秒足らず）。
+   */
+  #auxDone(held: Held): void {
+    held.auxBusy = Math.max(0, (held.auxBusy ?? 1) - 1);
+    const idle = this.#opts.auxIdleMs ?? AUX_IDLE_MS;
+    if (held.auxBusy > 0 || !(idle > 0) || !Number.isFinite(idle)) return;
+    if (held.auxIdle) clearTimeout(held.auxIdle);
+    held.auxIdle = setTimeout(() => { this.#closeAux(held).catch(() => { /* 閉じ損ねても、降ろすときに解く */ }); }, idle);
+    held.auxIdle.unref();
+  }
+
+  async #closeAux(held: Held): Promise<void> {
+    delete held.auxIdle;
+    if ((held.auxBusy ?? 0) > 0 || !held.aux || !held.openAux) return;
+    const was = held.aux;
+    // 先に外す。閉じている間に来た補助の呼び出しは、新しい口を開く（閉じかけの口は貸さない）
+    delete held.aux;
+    const aux = await was;
+    if (!aux) return;
+    await aux.lanes.close();
+    await aux.context.dispose?.().catch(() => { /* すでに解けている */ });
+    this.#opts.onLog?.('補助の口を閉じました（しばらく使わなかったので、KV の分のメモリを返しました）');
+  }
+
   /**
    * 補助の口を開く。会話の context とは別の、小さな context に 1 本。
    *
@@ -1318,6 +1356,7 @@ export class InProcRuntime implements LocalRuntime {
     this.#sessions.delete(ref);
     // 補助の口は、もう開かない（開いている最中なら、開き終わるのを待ってから閉じる）
     delete held.openAux;
+    if (held.auxIdle) { clearTimeout(held.auxIdle); delete held.auxIdle; }
     const aux = await held.aux;
     const closed = Promise.all([held.lanes.close(), aux?.lanes.close()]);
     const waited = await Promise.race([closed.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), this.#opts.unloadWaitMs ?? UNLOAD_WAIT_MS).unref())]);
@@ -1570,8 +1609,11 @@ export class InProcRuntime implements LocalRuntime {
     // 補助の呼び出し（`x-aas-aux: 1`）は、補助の口で回す。会話の口の続き（KV）を上書きしないため。
     // 補助の口が無い・入り切らない長さのときは、会話の口で回す（答えは変わらない。読み直しになるだけ）
     const chars = (body.messages ?? []).reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : 0), 0);
-    const aux = isAux(req.headers[AUX_HEADER]) && (body.tools?.length ?? 0) === 0 ? await this.#auxOf(held) : undefined;
-    const viaAux = aux !== undefined && fitsAux(chars, aux.window);
+    const auxAsk = isAux(req.headers[AUX_HEADER]) && (body.tools?.length ?? 0) === 0 ? this.#auxOf(held) : undefined;
+    const aux = await auxAsk;
+    // 待つ間に閉じ始めた口（held.aux が外れた・別の口に替わった）は使わない。会話の口で回す
+    const viaAux = aux !== undefined && held.aux === auxAsk && fitsAux(chars, aux.window);
+    if (viaAux) this.#auxBegin(held);
     const pool = viaAux ? aux.lanes : held.lanes;
     const window = viaAux ? aux.window : held.window;
     let lane: ChatLane | undefined;
@@ -1603,6 +1645,7 @@ export class InProcRuntime implements LocalRuntime {
       held.active.delete(gone);
       res.off('close', onClose);
       if (lane) pool.release(lane);
+      if (viaAux) this.#auxDone(held);
     }
   }
 
@@ -2170,6 +2213,8 @@ interface AuxLanes { context: { dispose?: () => Promise<void> }; lanes: LanePool
 
 /** 降ろすとき、答えている最中の口が戻るのを待つ上限。 */
 const UNLOAD_WAIT_MS = 10_000;
+/** 補助の口を、使わなくなってから閉じるまで。 */
+export const AUX_IDLE_MS = 5 * 60_000;
 
 interface Held {
   /** 実測を覚えるときの鍵（モデル・機械・読んだ段の計画）。 */
@@ -2194,6 +2239,10 @@ interface Held {
   openAux?: () => Promise<AuxLanes | undefined>;
   /** 補助の呼び出しに貸す口。最初の補助の呼び出しで開く。開けなかった・切ってあるときは undefined に解ける。 */
   aux?: Promise<AuxLanes | undefined>;
+  /** 補助の口を使っている最中の数。0 の間だけ、閉じる予定を置く。 */
+  auxBusy?: number;
+  /** 補助の口を閉じる予定。 */
+  auxIdle?: ReturnType<typeof setTimeout>;
   /** 答えている最中の依頼の止める合図（降ろすときに、待っても返らない生成を止める）。 */
   active: Set<AbortController>;
   /** 実際に読めた配置の計画。 */

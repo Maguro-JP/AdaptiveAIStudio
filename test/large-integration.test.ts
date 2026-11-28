@@ -154,7 +154,7 @@ describe('計画が、実際の読み込みの引数に効く', () => {
     const dir = await tempDir('aas-large-int-vram-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const small = seenNothing();
-    await withEnv({ AAS_TEST_VRAM_BYTES: String(1.5 * GB) }, async () => {
+    await withEnv({ AAS_TEST_VRAM_BYTES: String(1.7 * GB) }, async () => {
       const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(small, { gpu: true }) });
       try { await rt.ensureLoaded('m.gguf'); } finally { await rt.shutdown(); }
     });
@@ -211,7 +211,7 @@ describe('落ちたら、GPU の層を減らして読み直す', () => {
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen = seenNothing();
     const said: string[] = [];
-    await withEnv({ AAS_TEST_VRAM_BYTES: String(1.5 * GB) }, async () => {
+    await withEnv({ AAS_TEST_VRAM_BYTES: String(1.7 * GB) }, async () => {
       const rt = new InProcRuntime({
         modelsDir: dir, port: 0, onLog: (l) => said.push(l),
         load: fakeLib(seen, { gpu: true, failContext: (_c, n) => (n <= 3 ? 'ErrorOutOfDeviceMemory' : undefined) }),
