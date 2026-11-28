@@ -12,6 +12,7 @@
  * 端末なら「y/N」、画面なら押しボタンになるが、
  * **訊かずに進めない**という一点だけは、ここが守る。
  */
+import type { Abilities } from './abilities.ts';
 import { Priority } from '../providers/contract.ts';
 import { findCodeTool, findSymbolTool } from '../agent/tools/find.ts';
 import {
@@ -319,6 +320,8 @@ export interface SessionOptions {
    * 置かなければ回さない。手元のモデルの一覧と置き方の計画を知っている入口（画面）が渡す。
    */
   escalate?: EscalateSource;
+  /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。置かなければ既定のまま。 */
+  abilities?: () => Abilities | undefined;
   /**
    * 「ここを見てください」を画面で開く受け手。省略可。
    *
@@ -551,6 +554,7 @@ export class Session {
       ...(opts.onLog ? { log: (level: 'info' | 'warn', message: string) => opts.onLog?.(level, message) } : {}),
       ...(fetchEnabled() ? { source: new DefaultSource({ location: () => config.location ?? DEFAULT_LOCATION }) } : {}),
       ...(opts.escalate ? { escalate: opts.escalate } : {}),
+      ...(opts.abilities ? { abilities: opts.abilities } : {}),
     });
     registry.register(network);
     const candidates = withNetwork(resolved.candidates);

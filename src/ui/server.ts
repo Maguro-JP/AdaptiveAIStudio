@@ -10,6 +10,7 @@
  * 数年で作法が変わるものに画面を預けたくない。
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
+import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
 import { innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
 import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
 import { how } from '../cli/how.ts';
@@ -33,7 +34,7 @@ import { revertLines, type RevertPick } from '../agent/hunks.ts';
 import { buildCompletionInput, cleanCompletion } from '../core/completion.ts';
 import { writeEnvValue } from '../core/env.ts';
 import { canRun } from '../core/which.ts';
-import { saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
+import { saveAbility, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
 import { extensionById, extensionDataDir, extensionEnabled, extensionForPath, listExtensions, offPanelKinds } from '../extensions/registry.ts';
 import { IdeaService, IdeasError } from '../extensions/ideas/service.ts';
 import { autoThemes } from '../extensions/ideas/themes.ts';
@@ -759,6 +760,8 @@ export class UiServer {
       onLog: (level, text) => this.broadcast({ type: 'log', level, text }),
       // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
       escalate: (inner) => this.#escalateTarget(inner),
+      // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
+      abilities: () => this.#opts.config.abilities,
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
       // 画面が無い入口（端末）では置かない（`show_file` はそこでは使えない）。
       onShow: ({ path, line }) => this.broadcast({ type: 'show', path, ...(line === undefined ? {} : { line }) }),
@@ -2209,6 +2212,28 @@ export class UiServer {
       return send(res, 200, {
         enabled,
         target: target.state === 'ready' ? { ready: true, label: target.label } : { ready: false, why: target.state === 'none' ? target.why : '' },
+      });
+    }
+
+    /*
+     * 足しの力（答えの形を縛る・長い文の区切り読み・批評）の入り切り。GET は今の状態、PUT は { id, enabled } で 1 つ切り替える。
+     * 批評は、いま批評に使える大きいモデルが在るか（無ければ理由）も返す。
+     */
+    if (path === '/api/abilities' && (req.method === 'GET' || req.method === 'PUT')) {
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { id?: unknown; enabled?: unknown };
+        if (!isAbilityId(body.id) || typeof body.enabled !== 'boolean') return send(res, 400, { error: 'id（shapeAnswers・longRead・critique）と enabled（true か false）が要ります' });
+        await saveAbility(body.id, body.enabled);
+        const next: Record<string, boolean> = { ...this.#opts.config.abilities };
+        if (body.enabled === ABILITY_DEFAULT[body.id]) delete next[body.id]; else next[body.id] = body.enabled;
+        if (Object.keys(next).length > 0) this.#opts.config.abilities = next; else delete this.#opts.config.abilities;
+      }
+      const target = await this.#escalateTarget(innerCandidates(this.#session?.candidates ?? []), true).catch((e: unknown): EscalateAnswer => ({
+        state: 'none', why: `調べられませんでした（${e instanceof Error ? e.message : String(e)}）`,
+      }));
+      return send(res, 200, {
+        abilities: ABILITY_IDS.map((id) => ({ id, label: ABILITY_LABEL[id], enabled: abilityOn(this.#opts.config.abilities, id) })),
+        critic: target.state === 'ready' ? { ready: true, label: target.label } : { ready: false, why: target.state === 'none' ? target.why : '' },
       });
     }
 

@@ -20,6 +20,10 @@ import { KnowledgeShelf, knowledgeBlock, type KnowledgeEntry } from './knowledge
 import { gather, isLiveQuestion, type KnowledgeSource } from './knowledge-source.ts';
 import type { Inspector } from '../harness/inspector.ts';
 import { arithmeticBlock } from './arithmetic.ts';
+import {
+  abilityOn, chunkPrompt, digestMessage, pickExcerpts, splitLong, stackNotes, askHint, parseCritique, type Abilities,
+  CRITIQUE_SCHEMA, CRITIQUE_SYSTEM, LONG_READ_CHARS, LONG_READ_MAX_CHUNKS, LONG_READ_SYSTEM,
+} from './abilities.ts';
 
 export const NETWORK_PROVIDER_ID = 'network';
 export const NETWORK_MODEL_ID = 'network:network';
@@ -69,25 +73,43 @@ const NEEDS_SYSTEM = [
   '例: ["zod の最新の版", "node:test の mock.timers の使い方"]',
 ].join('\n');
 
+/** 挙げる段の答えの形。文法で縛ると、小さいモデルでも配列の形が崩れない。 */
+export const NEEDS_SCHEMA: Record<string, unknown> = {
+  type: 'array', items: { type: 'string', maxLength: MAX_NEED_CHARS }, maxItems: MAX_NEEDS,
+};
+
 /** 既定の挙げる段。同じ中の候補へ、温度 0・ツール無しで頼む。 */
 export class InnerNeedLister implements NeedLister {
   readonly #orchestrator: ChatOrchestrator;
-  constructor(orchestrator: ChatOrchestrator) { this.#orchestrator = orchestrator; }
+  readonly #shape: () => boolean;
+  /** `shape`: 答えの形を文法で縛るか（設定 `abilities.shapeAnswers`）。 */
+  constructor(orchestrator: ChatOrchestrator, shape: () => boolean = () => true) {
+    this.#orchestrator = orchestrator;
+    this.#shape = shape;
+  }
 
   async list(input: ChatInput, signal: AbortSignal): Promise<string[]> {
     const last = input.messages.at(-1);
     if (!last || last.role !== 'user') return [];
-    let text = '';
-    for await (const ev of this.#orchestrator.run({
-      candidates: input.candidates, system: NEEDS_SYSTEM, temperature: 0, maxTokens: 200,
-      // 会話の続きではない。会話の口の続き（KV）を上書きしないよう、補助の口で回す
-      aux: true,
-      messages: [{ role: 'user', content: last.content }],
-    }, signal)) {
-      if (ev.type === 'text') text += ev.delta;
-      else if (ev.type === 'failed') return [];
-    }
-    return parseNeeds(text);
+    const ask = async (schema: boolean): Promise<string | undefined> => {
+      let text = '';
+      for await (const ev of this.#orchestrator.run({
+        candidates: input.candidates, system: NEEDS_SYSTEM, temperature: 0, maxTokens: 200,
+        // 会話の続きではない。会話の口の続き（KV）を上書きしないよう、補助の口で回す
+        aux: true,
+        ...(schema ? { jsonSchema: NEEDS_SCHEMA } : {}),
+        messages: [{ role: 'user', content: last.content }],
+      }, signal)) {
+        if (ev.type === 'text') text += ev.delta;
+        else if (ev.type === 'failed') return undefined;
+      }
+      return text;
+    };
+    const shaped = this.#shape();
+    let text = await ask(shaped);
+    // 形の指定を断る相手が居る。断られたら、形なしで一度だけ頼み直す
+    if (text === undefined && shaped && !signal.aborted) text = await ask(false);
+    return parseNeeds(text ?? '');
   }
 }
 
@@ -111,6 +133,8 @@ export interface NetworkOptions {
    * 押し戻しが続いたときに訊く。今の中の候補を渡し、回す先（候補の名前）か、回せない理由を返させる。
    */
   escalate?: EscalateSource;
+  /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。訊かれるたびに読む（切り替えが次の頼みから効く）。 */
+  abilities?: () => Abilities | undefined;
 }
 
 /** 大きいモデルに回せるか。合図は英語、見せる言葉は `label` と `why`。 */
@@ -175,13 +199,21 @@ export class NetworkProvider implements ChatProvider {
   readonly #escalate: EscalateSource | undefined;
   /** 回した・回さなかった、を言った頼み（最後の利用者の一言の位置と中身）。同じ頼みの中で、同じ一行を繰り返さない。 */
   #saidFor = '';
+  readonly #abilities: () => Abilities | undefined;
+  /** 長い文の抜き書き（元の文 → 置き換え）。同じ頼みの続きの回で、読み直さない。 */
+  readonly #digests = new Map<string, string>();
+  /** 批評しなかったことを言った頼み。同じ一行を繰り返さない。 */
+  #critiqueSaidFor = '';
+  /** 区切り読みを切ってあることを言った頼み。 */
+  #longSaidFor = '';
 
   /** `inner`: 依頼に中の候補が添えられていないときに使う候補（これが無かったときの候補）。 */
   constructor(registry: ProviderRegistry, inner: () => readonly string[], opts: NetworkOptions = {}) {
     this.#inner = inner;
     this.#orchestrator = new ChatOrchestrator(registry);
     this.#shelf = opts.shelf ?? new KnowledgeShelf();
-    this.#lister = opts.lister ?? new InnerNeedLister(this.#orchestrator);
+    this.#abilities = opts.abilities ?? (() => undefined);
+    this.#lister = opts.lister ?? new InnerNeedLister(this.#orchestrator, () => abilityOn(this.#abilities(), 'shapeAnswers'));
     this.#source = opts.source;
     this.#inspector = opts.inspector;
     this.#settleAtEnd = opts.settleAtEnd ?? false;
@@ -227,6 +259,102 @@ export class NetworkProvider implements ChatProvider {
       events.push({ type: 'notice', text });
     }
     return { candidates: next, events };
+  }
+
+  /**
+   * 長い利用者の一言（`LONG_READ_CHARS` を超えるもの）を区切って読み、抜き書きを積んだ文に置き換える。
+   * 切ってある・画像つき・短いときは、そのまま。読めなかった区切りがあれば、元の文のまま進む（悪くしない）。
+   */
+  async #readLong(input: ChatInput, candidates: string[], signal: AbortSignal): Promise<{ messages: ChatInput['messages']; events: ChatEvent[] }> {
+    const events: ChatEvent[] = [];
+    const long = input.messages.some((m) => m.role === 'user' && typeof m.content === 'string' && m.content.length > LONG_READ_CHARS);
+    if (!long) return { messages: input.messages, events };
+    if (!abilityOn(this.#abilities(), 'longRead')) {
+      const key = `off:${lastUserSaid(input.messages).slice(0, 80)}`;
+      if (this.#longSaidFor !== key) {
+        this.#longSaidFor = key;
+        const text = '長い文の区切り読みは切ってあるので、そのまま渡します（入り切らない分はモデルが読めません）';
+        this.#log('info', `ネットワーク: ${text}`);
+        events.push({ type: 'notice', text });
+      }
+      return { messages: input.messages, events };
+    }
+    const messages: ChatInput['messages'] = [];
+    for (const m of input.messages) {
+      if (m.role !== 'user' || typeof m.content !== 'string' || m.content.length <= LONG_READ_CHARS) { messages.push(m); continue; }
+      const kept = this.#digests.get(m.content);
+      if (kept) { messages.push({ ...m, content: kept }); continue; }
+      const chunks = splitLong(m.content);
+      const reading = chunks.slice(0, LONG_READ_MAX_CHUNKS);
+      const hint = askHint(m.content);
+      let notes = '';
+      let broken = false;
+      const started = Date.now();
+      for (let i = 0; i < reading.length; i++) {
+        if (signal.aborted) return { messages: input.messages, events };
+        let out = '';
+        for await (const ev of this.#orchestrator.run({
+          candidates, system: LONG_READ_SYSTEM, temperature: 0, maxTokens: 300, aux: true,
+          messages: [{ role: 'user', content: chunkPrompt(hint, notes, reading[i]!, i + 1, chunks.length) }],
+        }, signal)) {
+          if (ev.type === 'text') out += ev.delta;
+          else if (ev.type === 'failed') { broken = true; break; }
+        }
+        if (broken) break;
+        notes = stackNotes(notes, out);
+      }
+      if (broken) {
+        const text = '長い文を区切って読めませんでした。そのまま渡します';
+        this.#log('warn', `ネットワーク: ${text}`);
+        events.push({ type: 'notice', text });
+        messages.push(m);
+        continue;
+      }
+      const digest = digestMessage(m.content, notes, reading.length, chunks.length - reading.length, pickExcerpts(m.content, askHint(m.content, 150)));
+      if (this.#digests.size >= 8) this.#digests.delete(this.#digests.keys().next().value!);
+      this.#digests.set(m.content, digest);
+      const text = `長い文（${m.content.length} 字）を ${reading.length} 区切りで読み、抜き書きを積みました（${((Date.now() - started) / 1000).toFixed(1)} 秒）`;
+      this.#log('info', `ネットワーク: ${text}`);
+      events.push({ type: 'notice', text });
+      messages.push({ ...m, content: digest });
+    }
+    return { messages, events };
+  }
+
+  /**
+   * 批評させるか。入りで、ツールを使わない頼みで、大きいモデルが在るときだけ、その候補を返す。
+   * 大きいモデルが無ければ批評せず、そう 1 行言う（頼みごとに一度）。
+   */
+  async #criticFor(input: ChatInput, candidates: string[]): Promise<{ candidate?: string; events: ChatEvent[] }> {
+    if (!abilityOn(this.#abilities(), 'critique')) return { events: [] };
+    if ((input.tools?.length ?? 0) > 0 || input.aux || input.messages.at(-1)?.role !== 'user') return { events: [] };
+    const answer: EscalateAnswer = this.#escalate
+      ? await this.#escalate(candidates).catch((e: unknown): EscalateAnswer => ({ state: 'none', why: errorText(e) }))
+      : { state: 'none', why: '大きいモデルを選ぶ口がありません' };
+    if (answer.state === 'ready' && answer.candidate !== candidates[0]) return { candidate: answer.candidate, events: [] };
+    const key = lastUserSaid(input.messages).slice(0, 80);
+    if (this.#critiqueSaidFor === key) return { events: [] };
+    this.#critiqueSaidFor = key;
+    const why = answer.state === 'none' ? answer.why : answer.state === 'off' ? '大きいモデルに回すのが切ってあります' : '今のモデルがいちばん大きいモデルです';
+    const text = `批評しませんでした（${why}）。今のモデルの答えをそのまま出します`;
+    this.#log('info', `ネットワーク: ${text}`);
+    return { events: [{ type: 'notice', text }] };
+  }
+
+  /** 大きいモデルに批評させる。直した答えがあればそれを、無い・読めない・落ちたなら undefined（元の答えを出す）。 */
+  async #critique(input: ChatInput, said: string, critic: string, signal: AbortSignal): Promise<string | undefined> {
+    let out = '';
+    for await (const ev of this.#orchestrator.run({
+      candidates: [critic], system: CRITIQUE_SYSTEM, temperature: 0, aux: true,
+      ...(abilityOn(this.#abilities(), 'shapeAnswers') ? { jsonSchema: CRITIQUE_SCHEMA } : {}),
+      messages: [{ role: 'user', content: `頼み:\n${lastUserSaid(input.messages).slice(0, 4000)}\n\n答え:\n${said.slice(0, 6000)}` }],
+    }, signal)) {
+      if (ev.type === 'text') out += ev.delta;
+      else if (ev.type === 'failed') { this.#log('warn', 'ネットワーク: 批評が落ちました。元の答えを出します'); return undefined; }
+    }
+    const got = parseCritique(out);
+    this.#log('info', `ネットワーク: 批評 ${got === undefined ? '読めませんでした（元の答えを出します）' : got.ok ? '直す所なし' : '直しました'}`);
+    return got && !got.ok ? got.fixed : undefined;
   }
 
   /** 知識の蔵（呼ぶ側が経験を置くのに使う）。 */
@@ -333,6 +461,10 @@ export class NetworkProvider implements ChatProvider {
   async *relay(input: ChatInput, signal: AbortSignal): AsyncGenerator<ChatEvent> {
     const given = innerCandidates(input.candidates);
     const candidates = given.length > 0 ? given : innerCandidates(this.#inner());
+    // 長い文は、区切って読み、抜き書きに置き換えてから先へ進む（入り切らない文を、ライブラリが黙って古い方から落とさないように）
+    const read = await this.#readLong(input, candidates, signal);
+    for (const ev of read.events) yield ev;
+    input = { ...input, messages: read.messages };
     const used: KnowledgeEntry[] = [];
     // 要る事実を挙げる段は、今までどおり普段のモデルで（大きいモデルは、答える所にだけ使う）
     const system = await this.#withKnowledge({ ...input, candidates }, signal, used);
@@ -343,10 +475,30 @@ export class NetworkProvider implements ChatProvider {
     if (system !== undefined) next.system = system;
     let ok = false;
     let failed = false;
+    const critic = await this.#criticFor(input, candidates);
+    for (const ev of critic.events) yield ev;
+    const held: ChatEvent[] = [];
+    let said = '';
     for await (const ev of this.#orchestrator.run(next, signal)) {
       if (ev.type === 'done') ok = true;
       else if (ev.type === 'failed') failed = true;
+      // 批評するときは、本文と終わりを持っておき、批評のあとで出す（ほかの出来事はそのまま流す）
+      if (critic.candidate && (ev.type === 'text' || ev.type === 'done')) {
+        if (ev.type === 'text') said += ev.delta;
+        held.push(ev);
+        continue;
+      }
       yield ev;
+    }
+    if (critic.candidate) {
+      const fixed = ok && !failed && said.trim() ? await this.#critique(input, said, critic.candidate, signal) : undefined;
+      if (fixed !== undefined) {
+        yield { type: 'notice', text: '大きいモデルが答えを批評し、直した答えを出します' };
+        yield { type: 'text', delta: fixed };
+        for (const ev of held) if (ev.type !== 'text') yield ev;
+      } else {
+        for (const ev of held) yield ev;
+      }
     }
     // 文脈に入れた件の点を、通ったか落ちたかで動かす（途中で止めたときは動かさない）
     if (used.length > 0 && this.#settleAtEnd) {

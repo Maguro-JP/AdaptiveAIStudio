@@ -2224,6 +2224,7 @@ const DIR_NOTES = {
 async function loadCfg() {
   // 回す先は、選んであるモデルで変わる。一覧を読み直すたびに、こちらも読み直す
   void loadEscalate();
+  void loadAbilities();
   // 返ってくるまでの間、空欄のまま黙らない。**読んでいることを出す。**
   $('cfgNote').style.whiteSpace = 'pre-line';
   $('cfgNote').textContent = '読んでいます…';
@@ -2867,6 +2868,46 @@ $('escalateOn').onchange = async () => {
   }
   showEscalate(r.body);
 };
+/**
+ * 足しの力の入り切り。1 つずつチェックで切り替え、その場で保存して結果を言う。保存できなければ押す前に戻す。
+ * 批評は、大きいモデルが無いと動かないので、そのときは理由を添える。
+ */
+function showAbilities(r) {
+  const box = $('abilityList');
+  box.replaceChildren();
+  for (const a of r.abilities ?? []) {
+    const label = document.createElement('label');
+    label.className = 'field-row';
+    const box1 = document.createElement('input');
+    box1.type = 'checkbox';
+    box1.checked = a.enabled;
+    box1.onchange = async () => {
+      const want = box1.checked;
+      box1.disabled = true;
+      const res = await ask('/api/abilities', {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, enabled: want }),
+      }, '保存できませんでした');
+      box1.disabled = false;
+      if (!res || !res.ok) {
+        box1.checked = !want;
+        $('abilityStatus').textContent = res?.body?.error ?? '保存できませんでした';
+        return;
+      }
+      showAbilities(res.body);
+      $('abilityStatus').textContent = `${want ? '入れました' : '切りました'}: ${a.label}`;
+    };
+    const span = document.createElement('span');
+    span.textContent = a.label
+      + (a.id === 'critique' && a.enabled && !r.critic?.ready ? `（いまは批評しません: ${r.critic?.why || '大きいモデルがありません'}）` : '')
+      + (a.id === 'critique' && r.critic?.ready ? `（批評する: ${r.critic.label}）` : '');
+    label.append(box1, span);
+    box.append(label);
+  }
+}
+async function loadAbilities() {
+  const r = await getJson('/api/abilities').catch(() => null);
+  if (r) showAbilities(r);
+}
 $('locationSave').onclick = () => void saveLocationNow();
 $('locationInput').addEventListener('keydown', (e) => { if (isPlainEnter(e)) { e.preventDefault(); void saveLocationNow(); } });
 

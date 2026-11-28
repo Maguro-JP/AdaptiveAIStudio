@@ -72,6 +72,11 @@ export interface AasConfig {
    */
   escalate?: { enabled?: boolean; model?: string };
   /**
+   * 足しの力の入り切り（src/core/abilities.ts、docs/NETWORK-MODEL.md の「足しの力」）。書かなければ既定
+   * （答えの形を縛る: 入り、長い文の区切り読み: 入り、批評: 切り）。設定の画面で変えられる。
+   */
+  abilities?: { shapeAnswers?: boolean; longRead?: boolean; critique?: boolean };
+  /**
    * 同梱の拡張機能の入り切り（docs/EXTENSIONS.md）。鍵は拡張機能の id（`ideas` など）。
    * 書いていなければ、その拡張機能の既定（アイデアは入り）。設定の画面で変えられる。切ってもデータは消さない。
    */

@@ -5,6 +5,7 @@
  * 書き込めると、設定という顔をして道具の振る舞いを丸ごと差し替えられる。
  * 変えたい理由がはっきりしているものだけを、ここに挙げる。
  */
+import { ABILITY_DEFAULT, type AbilityId } from '../core/abilities.ts';
 import { readFile, stat, mkdir } from 'node:fs/promises';
 import { writeWhole } from '../core/journal-file.ts';
 import { inOrder } from '../core/in-order.ts';
@@ -315,6 +316,19 @@ export async function saveEscalate(enabled: boolean): Promise<string> {
     const next: Record<string, unknown> = { ...current };
     if (Object.keys(escalate).length > 0) next.escalate = escalate;
     else delete next.escalate;
+    return { next, result: at };
+  });
+}
+
+/** 足しの力の入り切りを設定に書く（`abilities.<id>`）。既定と同じなら書いてあるものを消す。 */
+export async function saveAbility(id: AbilityId, enabled: boolean): Promise<string> {
+  return editConfig((current, at) => {
+    const abilities: Record<string, unknown> = { ...objectOr(current.abilities) };
+    if (enabled === ABILITY_DEFAULT[id]) delete abilities[id];
+    else abilities[id] = enabled;
+    const next: Record<string, unknown> = { ...current };
+    if (Object.keys(abilities).length > 0) next.abilities = abilities;
+    else delete next.abilities;
     return { next, result: at };
   });
 }
