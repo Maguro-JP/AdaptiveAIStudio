@@ -88,7 +88,7 @@ describe('KV の見積もり', () => {
   });
 
   test('**K・V の次元で数え、embedding / heads より狭いコンテキストウィンドウにする**', () => {
-    const base = { trained: 40960, layers: 36, embedding: 2560, heads: 32, kvHeads: 8, weightBytes: 2.5 * 1024 ** 3, ramBytes: 8 * 1024 ** 3, floor: 2048 };
+    const base = { trained: 40960, layers: 36, embedding: 2560, heads: 32, kvHeads: 8, weightBytes: 2.5 * 1024 ** 3, ramBytes: 8 * 1024 ** 3, floor: 2048, kvCacheType: 'f16' as const };
     const guessed = fitWindow(base);
     const told = fitWindow({ ...base, headDim: 128 });
     assert.ok(told.window < guessed.window, `書いてある次元で数えていない: ${told.window} >= ${guessed.window}`);

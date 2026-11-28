@@ -36,8 +36,8 @@ import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPrior
 import { findRunaway, runawayNote } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
 import {
-  describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
-  type LadderStep, type PlacementMachine, type PlacementModel, type PlacementPlan,
+  DEFAULT_KV_CACHE_TYPE, KV_CACHE_RATIO, describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
+  type KvCacheType, type LadderStep, type PlacementMachine, type PlacementModel, type PlacementPlan,
 } from './placement.ts';
 import { chosenOption } from './placement-choice.ts';
 import { applyHistory, avoidFailed, FAILURE_LABEL, PlacementHistory } from './placement-history.ts';
@@ -174,7 +174,11 @@ export interface LlamaLike {
     gpuLayers?: number | { max?: number; fitContext?: { contextSize: number } };
     useMmap?: boolean; useMlock?: boolean; ignoreMemorySafetyChecks?: boolean; loadSignal?: AbortSignal;
   }) => Promise<{
-    createContext: (o?: { contextSize?: number; sequences?: number; batchSize?: number; ignoreMemorySafetyChecks?: boolean }) => Promise<{
+    createContext: (o?: {
+      contextSize?: number; sequences?: number; batchSize?: number; ignoreMemorySafetyChecks?: boolean;
+      /** KV の型（node-llama-cpp 3.22.4 の名前。GgmlType の名前を文字で渡せる）。 */
+      experimentalKvCacheKeyType?: 'Q8_0' | 'F16'; experimentalKvCacheValueType?: 'Q8_0' | 'F16';
+    }) => Promise<{
       getSequence: (o?: { tokenPredictor?: unknown }) => unknown; dispose?: () => Promise<void>;
     }>;
     /** GPU に載せた層の数。試験のモックには無い。 */
@@ -341,6 +345,8 @@ export interface InProcOptions {
    * そういう機械もある。決めておいて、要るなら設定で広げる。
    */
   contextSize?: number;
+  /** KV の型。既定 Q8_0（`DEFAULT_KV_CACHE_TYPE`）。f16 で元に戻す（設定 runtime.kvCacheType）。 */
+  kvCacheType?: KvCacheType;
   /**
    * ライブラリの読み込み。試験では差し替える。
    * **本物をbundle として用意できない**ので、ここを開けておく。
@@ -559,6 +565,11 @@ export function fitsVram(sizeBytes: number | undefined, vramBytes: number | unde
  * GGUF がまったく読めないときは 8192 へ落としているのに、半端に読めたときだけ
  * 無防備、という食い違いでもあった。**分からないなら、安全な側に置く。**
  */
+/** createContext に渡す KV の型。f16 はライブラリの既定なので渡さない。 */
+export function kvCacheOptions(type: KvCacheType = DEFAULT_KV_CACHE_TYPE): { experimentalKvCacheKeyType?: 'Q8_0'; experimentalKvCacheValueType?: 'Q8_0' } {
+  return type === 'q8_0' ? { experimentalKvCacheKeyType: 'Q8_0', experimentalKvCacheValueType: 'Q8_0' } : {};
+}
+
 export function fitWindow(opts: {
   /** モデルが持っている窓 */
   trained: number;
@@ -568,6 +579,8 @@ export function fitWindow(opts: {
   kvHeads?: number;
   /** 一つのヘッドの K・V の次元（GGUF の `attention.key_length`・`value_length`）。無ければ embedding / heads で代える */
   headDim?: number;
+  /** KV の型。既定 Q8_0（`DEFAULT_KV_CACHE_TYPE`）。 */
+  kvCacheType?: KvCacheType;
   /** 重みの大きさ（ファイルの大きさでよい） */
   weightBytes?: number;
   ramBytes: number;
@@ -586,14 +599,14 @@ export function fitWindow(opts: {
   const floor = opts.floor ?? 4096;
   const wanted = Math.max(1, Math.floor(opts.sequences ?? 1));
   const { layers, embedding, heads } = opts;
-  // 一トークンあたりの KV（バイト）。K と V、それぞれ 2 バイト（f16）。
+  // 一トークンあたりの KV（バイト）。K と V、f16 なら 2 バイト。型の比（Q8_0 は 34/64）で直す。
   // **諸元が欠けていても、0 でも、計算できない。**`head_count_kv` が
   // 「無い（undefined）」なら heads で代えられるが、「0 として書いてある」
   // （壊れた・読み違えた GGUF）なら代えない（`?? ` は 0 を素通しする）。
   // embedding < heads でも headDim が 0 になる。どれも perToken を 0 にする。
   const headDim = !layers || !heads ? 0 : (opts.headDim && opts.headDim > 0 ? opts.headDim : (embedding ? Math.floor(embedding / heads) : 0));
   const kvDim = headDim * (opts.kvHeads || heads || 0);
-  const perToken = 2 * (layers ?? 0) * kvDim * 2;
+  const perToken = 2 * (layers ?? 0) * kvDim * 2 * KV_CACHE_RATIO[opts.kvCacheType ?? DEFAULT_KV_CACHE_TYPE];
   if (perToken <= 0) {
     // **KV の大きさを計算できない。広げない。並列もしない。**
     // 数えられないコンテキストウィンドウを N 倍にするのは、数えずに広げるのと同じ
@@ -785,6 +798,8 @@ export class InProcRuntime implements LocalRuntime {
   readonly #progress = new Map<string, number>();
   /** 切り替え（降ろして読む）を一つずつ通す列。 */
   #switching: Promise<void> = Promise.resolve();
+  /** KV の型。既定 Q8_0。設定 runtime.kvCacheType で f16 に戻せる。 */
+  get #kvType(): KvCacheType { return this.#opts.kvCacheType ?? DEFAULT_KV_CACHE_TYPE; }
   /**
    * ライブラリの本体（`getLlama` の結果）と、選ばれた backend。**一度だけ作る。**
    * モデルごとに作ると、backend の初期化（CUDA なら数秒）を毎回やり直す。
@@ -968,6 +983,7 @@ export class InProcRuntime implements LocalRuntime {
       ...(backend.cpu?.cores ? { cores: backend.cpu.cores } : {}),
     });
     const facts = await placementModelOf(at, ref);
+    facts.kvCacheType = this.#kvType;
     // コンテキストウィンドウを利用者が決めたなら、縮めない（本人の選択）。モデルの長さでも切らない
     const fixed = this.#opts.contextSize;
     if (fixed) facts.trainedContext = Math.max(facts.trainedContext ?? 0, fixed);
@@ -1087,6 +1103,7 @@ export class InProcRuntime implements LocalRuntime {
         contextSize: plan.contextSize, sequences: plan.sequences,
         ...(plan.batchSize !== usual ? { batchSize: plan.batchSize } : {}),
         ...(plan.ignoreMemorySafetyChecks ? { ignoreMemorySafetyChecks: true } : {}),
+        ...kvCacheOptions(this.#kvType),
       });
       return { model, context, plan };
     };
@@ -1217,9 +1234,9 @@ export class InProcRuntime implements LocalRuntime {
     if (size <= 0) return undefined;
     let context: Awaited<ReturnType<typeof model.createContext>> | undefined;
     try {
-      context = await model.createContext({ contextSize: size, sequences: 1 });
+      context = await model.createContext({ contextSize: size, sequences: 1, ...kvCacheOptions(this.#kvType) });
       const lane = new lib.LlamaChatSession({ contextSequence: context.getSequence() }) as ChatLane;
-      const kv = kvBytesPerToken && kvBytesPerToken > 0 ? `・KV の目安 ${Math.max(1, Math.round((kvBytesPerToken * size) / 1024 ** 2))}MB` : '';
+      const kv = kvBytesPerToken && kvBytesPerToken > 0 ? `・KV の目安 ${Math.max(1, Math.round((kvBytesPerToken * KV_CACHE_RATIO[this.#kvType] * size) / 1024 ** 2))}MB` : '';
       this.#opts.onLog?.(`${ref}: 補助の口を開きました（コンテキストウィンドウ ${size}${kv}）。補助の呼び出しは、会話の続きを上書きしません`);
       return { context, lanes: new LanePool([lane]), window: size };
     } catch (e) {
@@ -1272,6 +1289,7 @@ export class InProcRuntime implements LocalRuntime {
           ...(weightBytes !== undefined ? { weightBytes } : {}),
           ramBytes: onVram ? backend.vramBytes : reportedRam(totalmem()),
           sequences: wanted,
+          kvCacheType: this.#kvType,
         });
         const where = onVram ? `。KV は VRAM（${(backend.vramBytes / 1024 ** 3).toFixed(1)}GB）で数えました` : '';
         this.#opts.onLog?.(fit.why

@@ -120,7 +120,7 @@ test('起動で読む .ts の量は、上限の内', async () => {
 });
 
 test('配置の計画は、補助の口の KV を数える', () => {
-  const model = { ref: 'm.gguf', fileBytes: 400 * 1024 ** 2, layers: 28, trainedContext: 40_960, kvBytesPerToken: 114_688, downloaded: true };
+  const model = { ref: 'm.gguf', fileBytes: 400 * 1024 ** 2, layers: 28, trainedContext: 40_960, kvBytesPerToken: 114_688, kvCacheType: 'f16' as const, downloaded: true };
   const machine = { ramBytes: 64 * 1024 ** 3, cores: 8, gpus: [] };
   const without = planPlacement(model, machine, { context: 8192, sequences: 2 });
   const withAux = planPlacement(model, machine, { context: 8192, sequences: 2, auxContext: 1024 });

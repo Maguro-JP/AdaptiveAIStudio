@@ -15,9 +15,9 @@ import {
 import { swapFreeFromMeminfo, refusalText } from '../src/runtime/placement-machine.ts';
 
 /** 配布元のファイルの大きさと、GGUF の先頭に書いてある値（2026-11-15 に読んだ）。 */
-const M9: PlacementModel = { ref: 'Qwen3.5-9B-Q4_K_M.gguf', fileBytes: 5_680_522_464, layers: 32, kvBytesPerToken: 131_072, trainedContext: 262_144, downloaded: true };
-const M27: PlacementModel = { ref: 'Qwen3.6-27B-Q4_K_M.gguf', fileBytes: 16_817_244_384, layers: 64, kvBytesPerToken: 262_144, trainedContext: 262_144, downloaded: true };
-const MOE: PlacementModel = { ref: 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf', fileBytes: 22_134_528_992, layers: 40, kvBytesPerToken: 81_920, trainedContext: 262_144, activeRatio: 0.18, downloaded: true };
+const M9: PlacementModel = { ref: 'Qwen3.5-9B-Q4_K_M.gguf', fileBytes: 5_680_522_464, layers: 32, kvBytesPerToken: 131_072, kvCacheType: 'f16', trainedContext: 262_144, downloaded: true };
+const M27: PlacementModel = { ref: 'Qwen3.6-27B-Q4_K_M.gguf', fileBytes: 16_817_244_384, layers: 64, kvBytesPerToken: 262_144, kvCacheType: 'f16', trainedContext: 262_144, downloaded: true };
+const MOE: PlacementModel = { ref: 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf', fileBytes: 22_134_528_992, layers: 40, kvBytesPerToken: 81_920, kvCacheType: 'f16', trainedContext: 262_144, activeRatio: 0.18, downloaded: true };
 
 /** GPU の無い機械。ページングは、決まった大きさ（Linux の swap）で 0。 */
 const cpu = (ramGb: number, more: Partial<PlacementMachine> = {}): PlacementMachine => ({ ramBytes: ramGb * GIB, gpus: [], cores: 8, swapBytes: 0, ...more });
@@ -125,7 +125,7 @@ describe('GPU のある機械', () => {
 });
 
 describe('メモリの 3 倍のモデル', () => {
-  const huge: PlacementModel = { ref: 'huge.gguf', fileBytes: 48 * GIB, layers: 80, kvBytesPerToken: 327_680, trainedContext: 131_072, downloaded: true };
+  const huge: PlacementModel = { ref: 'huge.gguf', fileBytes: 48 * GIB, layers: 80, kvBytesPerToken: 327_680, kvCacheType: 'f16', trainedContext: 131_072, downloaded: true };
 
   test('ページングが広がる機械（Windows・空き 200GB）では、SSD から読む計画になる。メモリには固定しない', () => {
     const p = planPlacement(huge, windows(16, 200));

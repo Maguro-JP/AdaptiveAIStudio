@@ -151,6 +151,7 @@
 - 220 回目（KV を途中から消せないモデルでも、続きの頼みを読み直さない）
 - 回す先は、今のモデルが分かったうえで選ぶ（設定の画面と記録をそろえる）
 - 速さとメモリを測って直す
+- KV を Q8_0 に下げる
 - PC に合う中でいちばん大きいモデルを既定にする（指名したモデルは置き換えない）
 - 足しの力（答えの形を文法で縛る・長い文を区切って読む・批評させてから出す）と、作らなかった 3 つ
 - C: 直下を汚さない
@@ -14220,6 +14221,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 決めたこと: 先読み（node-llama-cpp の InputLookupTokenPredictor）を使わない。モデルが一つも無いまま起動したら、推奨のモデルを自分から取りに行く（設定 `runtime.autoFetch: false` で止まる）。終わりの合図を run_command に渡したときも、終わりとして受け取る
 - 理由: 「1 から 15 までの数を…」と頼むと、Qwen3.5-4B も 9B も `for (let i = 15; …)` と書いた。先読みを切ると 9B は `for (let i = 1; …)` と書き、作る・直すの両方が通った。ライブラリは出力が変わらないと書いているが、本物の重みでは変わった。CharacterDesigner（同じ機械で LLM が動いている）は先読みを使わず、温度 0 で動かしている
 - 選ばなかった案: 先読みを残して、頼みの文から数字を外す（使う人の頼みを選べない）
+- 一部置き換え済み（2026-11-28「KV を Q8_0 に下げる」）: 速さより正しさを取るこの決めを KV の型に当てはめて Q8_0 を入れなかった判断は、利用者の決めで置き換えた。先読みを使わない決めは、そのまま残す
 - 触る場所: `src/runtime/inproc.ts` の `#loadOn`、`src/ui/server.ts` の `#fetchIfNothing`、`src/agent/loop.ts` の `isDoneCall`。試験は `test/inproc-no-predictor.test.ts`、`test/auto-fetch.test.ts`、`test/nudge.test.ts`。確かめは `scripts/check-user.mjs`
 
 ## 2026-10-31  203 回目（ネットワークモデルを根幹にする）
@@ -14414,6 +14416,14 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: KV を Q8_0 に下げる（同じ 32768 × 2 本で、KV が 7183MB → 3818MB、context を作る時間 4.5 秒 → 2.0 秒）。数値が変わり答えが変わりうる。速さより正しさを取る決め（202 回目）に合わせ、利用者が決めるまで入れない。並列の本数（2 本）とコンテキストウィンドウの既定も、同じ理由で変えていない（冷えた回の 5.7 秒の大半は、この KV を作る時間）
 - 選ばなかった案: 決まりの固定の部分を前に置いて KV の再利用を増やす。すでに `carryOver`（220 回目）が決まりの変わった分を後ろへ回していて、温まった回の最初の 1 トークンまでは 115〜143ms だった
 - 確かめていないこと: Windows の実機・setup.exe で入れた形、GPU、大きいモデル。電話の画面を本物の端末で開くこと。待機の RSS は、モデルを取りに行かない設定（`runtime.warm.enabled: false`）で測った
+
+## 2026-11-28  KV を Q8_0 に下げる
+
+- 決めたこと（利用者）: KV を Q8_0 に下げるのを入れてよい。低容量モデルで問題なく動くなら、設計はできている。202 回目（速さより正しさ）を KV の型に当てはめた判断を置き換える
+- AI の判断: inproc の KV の型の既定を Q8_0 にする（K と V の両方。node-llama-cpp 3.22.4 の `experimentalKvCacheKeyType`・`experimentalKvCacheValueType` に `'Q8_0'`）。会話の口も補助の口も同じ。配置の計画（`planPlacement`）と `fitWindow` は、KV を Q8_0 の大きさ（f16 の 34/64、`KV_CACHE_RATIO`）で数える。設定 `runtime.kvCacheType` を `"f16"` にすると元の f16 に戻る（型を渡さず、f16 の大きさで数える）。触る場所: `src/runtime/placement.ts`（`DEFAULT_KV_CACHE_TYPE`）、`src/runtime/inproc.ts`（`kvCacheOptions`）、`src/config.ts`、`src/core/runtime-setup.ts`、`src/runtime/inproc-host*.ts`
+- 測った結果（`scripts/perf.mjs`、この機械（Linux、CPU だけ）・Qwen3-0.6B-Q4_K_M、3 回の中央値。前は f16、後は Q8_0）: 読み込みで増える RSS 8155MB → 4797MB、冷えた回の最初の 1 トークンまで 5690ms → 4092ms、温まった回 137ms → 117ms、tok/s 39.8 → 34.8（約 13% 落ちた）、補助の口で増える RSS 147MB → 96MB（KV の目安 112MB → 60MB）
+- 止める試験: `test/kv-cache-type.test.ts`（既定が Q8_0、両方の口に Q8_0 を渡す、f16 なら渡さない、計画と fitWindow が Q8_0 の大きさで数える）。既定を f16 に戻すと 4 件、計画の比を外すと 1 件落ちるのを見た。f16 の大きさを確かめていた既存の試験（perf-guards、placement、placement-options、inproc、large-integration、large-load、model-runtime-gaps）は、試験のモデルか InProcRuntime を `kvCacheType: 'f16'` に固定して、同じものを確かめ続ける
+- 確かめていないこと: 手元の `check-large.mjs` は、画面の段が時間切れで落ちた（Q8_0 で 3/13）。変える前の版（f16）でも同じ所で落ちたので、この環境の問題として扱った。答えが Q8_0 で変わるかは見ていない。本物の確かめは CI の `large`（Windows、9B）で行う。GPU、大きいモデル
 
 ## 2026-11-28  PC に合う中でいちばん大きいモデルを既定にする（指名したモデルは置き換えない）
 
