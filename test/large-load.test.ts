@@ -84,7 +84,7 @@ describe('メモリより大きいモデルを、断らずに読む', () => {
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
     const said: string[] = [];
     await withEnv({ AAS_TEST_RAM_BYTES: String(1 * MB), AAS_TEST_PAGING_BYTES: String(8 * 1024 * MB) }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(seen), onLog: (l) => said.push(l) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(seen), onLog: (l) => said.push(l) });
       try {
         const got = await rt.ensureLoaded('big.gguf');
         assert.equal(got.placement?.fit, 'ssd');
@@ -109,7 +109,7 @@ describe('メモリより大きいモデルを、断らずに読む', () => {
     await sparse(dir, 'big.gguf', 3 * MB);
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
     await withEnv({ AAS_TEST_RAM_BYTES: String(1 * MB), AAS_TEST_PAGING_BYTES: '0' }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(seen) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(seen) });
       try {
         await assert.rejects(rt.ensureLoaded('big.gguf'), (e: Error) => {
           assert.match(e.message, /big\.gguf: この PC では: 入りません（メモリとページングの空きを足しても届きません）。動かすには: ページングの場所/);
@@ -126,7 +126,7 @@ describe('メモリより大きいモデルを、断らずに読む', () => {
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
     const said: string[] = [];
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(seen), onLog: (l) => said.push(l) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(seen), onLog: (l) => said.push(l) });
     try { await rt.ensureLoaded('m.gguf'); } finally { await rt.shutdown(); }
     assert.deepEqual(Object.keys(seen.loads[0]!), ['modelPath']);
     assert.deepEqual(seen.contexts[0], { contextSize: 8192, sequences: 1 });
@@ -140,7 +140,7 @@ describe('メモリが足りずに落ちたら、段を下げて読み直す', (
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
     const said: string[] = [];
-    const rt = new InProcRuntime({
+    const rt = new InProcRuntime({ kvCacheType: 'f16',
       modelsDir: dir, port: 0, onLog: (l) => said.push(l),
       load: fakeLib(seen, { failContext: (c) => (Number(c.contextSize) > 4096 ? 'A context size of 8192 is too large for the available RAM' : undefined) }),
     });
@@ -161,7 +161,7 @@ describe('メモリが足りずに落ちたら、段を下げて読み直す', (
     // 2 回目までは VRAM の確保で落ちる
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
     const said: string[] = [];
-    const rt = new InProcRuntime({
+    const rt = new InProcRuntime({ kvCacheType: 'f16',
       modelsDir: dir, port: 0, onLog: (l) => said.push(l),
       load: fakeLib(seen, { gpu: true, failContext: (_c, n) => (n <= 2 ? 'ErrorOutOfDeviceMemory' : undefined) }),
     });
@@ -178,7 +178,7 @@ describe('メモリが足りずに落ちたら、段を下げて読み直す', (
     const dir = await tempDir('aas-large-broken-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(seen, { failLoad: () => 'invalid magic characters' }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(seen, { failLoad: () => 'invalid magic characters' }) });
     try { await assert.rejects(rt.ensureLoaded('m.gguf'), /invalid magic/); } finally { await rt.shutdown(); }
     assert.equal(seen.loads.length, 1);
   });
@@ -189,7 +189,7 @@ describe('読み込みの返事を流す', () => {
     const dir = await tempDir('aas-large-stream-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, loadBeatMs: 20, load: fakeLib(seen, { loadMs: 400 }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, loadBeatMs: 20, load: fakeLib(seen, { loadMs: 400 }) });
     try {
       const base = (await rt.serve()).replace(/\/v1$/, '');
       const began = Date.now();
@@ -209,7 +209,7 @@ describe('読み込みの返事を流す', () => {
     const dir = await tempDir('aas-large-stream-bad-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen: Seen = { loads: [], contexts: [], disposed: 0 };
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { failLoad: () => 'invalid magic characters' }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { failLoad: () => 'invalid magic characters' }) });
     try {
       const base = (await rt.serve()).replace(/\/v1$/, '');
       const res = await fetch(`${base}/control/load`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref: 'm.gguf' }) });

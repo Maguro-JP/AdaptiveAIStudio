@@ -41,6 +41,8 @@ export interface PlacementModel {
   trainedContext?: number;
   /** 1 トークンあたりの KV（バイト、f16）。無ければ見当で数える。 */
   kvBytesPerToken?: number;
+  /** KV の型。無ければ既定（`DEFAULT_KV_CACHE_TYPE`、Q8_0）。kvBytesPerToken は f16 の値なので、型の比で直して数える。 */
+  kvCacheType?: KvCacheType;
   /** 1 トークンで実際に使う重みの割合（MoE は小さい）。既定 1。 */
   activeRatio?: number;
   /** いちばん大きいテンソル。分かるときだけ。 */
@@ -145,6 +147,16 @@ export interface PlacementTimeouts {
   stallMs: number;
 }
 
+/** inproc が KV を持つ型。f16 は元の型（設定 runtime.kvCacheType で戻せる）。 */
+export type KvCacheType = 'f16' | 'q8_0';
+/**
+ * KV の既定の型。Q8_0（利用者の決め、docs/DECISIONS.md）。
+ * Qwen3-0.6B で KV が 7183MB から 3818MB に、context を作る時間が 4.5 秒から 2.0 秒に縮む。
+ */
+export const DEFAULT_KV_CACHE_TYPE: KvCacheType = 'q8_0';
+/** f16 に対する大きさの比。Q8_0 は 32 要素を 34 バイト（f16 は 64 バイト）。 */
+export const KV_CACHE_RATIO: Record<KvCacheType, number> = { f16: 1, q8_0: 34 / 64 };
+
 /** GGUF から読めないときの、層の数の見当。 */
 const GUESSED_LAYERS = 32;
 /** GGUF から読めないときの、1 層・1 トークンあたりの KV の見当（8 ヘッド × 128 次元 × K と V × f16）。 */
@@ -206,9 +218,9 @@ function gb(n: number): string {
 export function planPlacement(model: PlacementModel, machine: PlacementMachine, want: PlacementWant = {}): PlacementPlan {
   const layersGuessed = !(model.layers && model.layers > 0);
   const layers = layersGuessed ? GUESSED_LAYERS : Math.floor(model.layers!);
-  const kvPerToken = model.kvBytesPerToken && model.kvBytesPerToken > 0
+  const kvPerToken = (model.kvBytesPerToken && model.kvBytesPerToken > 0
     ? model.kvBytesPerToken
-    : layers * GUESSED_KV_PER_LAYER_TOKEN;
+    : layers * GUESSED_KV_PER_LAYER_TOKEN) * KV_CACHE_RATIO[model.kvCacheType ?? DEFAULT_KV_CACHE_TYPE];
   const weights = Math.max(0, model.fileBytes);
   // 層の外（埋め込みと出口）も一つ分として数える。GPU に全部載せるときだけ一緒に載る
   const perLayer = weights / (layers + 1);

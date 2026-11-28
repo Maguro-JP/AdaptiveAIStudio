@@ -120,7 +120,7 @@ describe('計画が、実際の読み込みの引数に効く', () => {
     const seen = seenNothing();
     const said: string[] = [];
     await withEnv({ AAS_TEST_RAM_BYTES: String(Math.floor(bytes * 0.6)), AAS_TEST_PAGING_BYTES: String(64 * GB) }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen), onLog: (l) => said.push(l) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen), onLog: (l) => said.push(l) });
       try {
         const last = await loadOverHttp(rt, 'tiny.gguf');
         assert.equal(last.done?.placement?.fit, 'ssd', JSON.stringify(last));
@@ -141,7 +141,7 @@ describe('計画が、実際の読み込みの引数に効く', () => {
     const dir = await tempDir('aas-large-int-tiny-plain-');
     await tinyGguf(dir, 'tiny.gguf');
     const seen = seenNothing();
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen) });
     try {
       const last = await loadOverHttp(rt, 'tiny.gguf');
       assert.notEqual(last.done?.placement?.fit, 'ssd');
@@ -155,14 +155,14 @@ describe('計画が、実際の読み込みの引数に効く', () => {
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const small = seenNothing();
     await withEnv({ AAS_TEST_VRAM_BYTES: String(1.7 * GB) }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(small, { gpu: true }) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(small, { gpu: true }) });
       try { await rt.ensureLoaded('m.gguf'); } finally { await rt.shutdown(); }
     });
     assert.deepEqual(small.loads[0]!.gpuLayers, { fitContext: { contextSize: 4096 } });
     assert.equal(small.contexts[0]!.contextSize, 4096);
     // 対: 見せなければ、8GB の VRAM で 8192 のまま頼む
     const full = seenNothing();
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(full, { gpu: true }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(full, { gpu: true }) });
     try { await rt.ensureLoaded('m.gguf'); } finally { await rt.shutdown(); }
     assert.deepEqual(full.loads[0]!.gpuLayers, { fitContext: { contextSize: 8192 } });
   });
@@ -186,7 +186,7 @@ describe('読み込みの進み具合', () => {
     const dir = await tempDir('aas-large-int-progress-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const said: string[] = [];
-    const rt = new InProcRuntime({
+    const rt = new InProcRuntime({ kvCacheType: 'f16',
       modelsDir: dir, port: 0, onLog: (l) => said.push(l),
       load: fakeLib(seenNothing(), { progress: [0.24, 0.5, 0.74, 0.995, 1, 1] }),
     });
@@ -199,7 +199,7 @@ describe('読み込みの進み具合', () => {
     const dir = await tempDir('aas-large-int-progress-99-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const said: string[] = [];
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, onLog: (l) => said.push(l), load: fakeLib(seenNothing(), { progress: [0.5, 0.995] }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, onLog: (l) => said.push(l), load: fakeLib(seenNothing(), { progress: [0.5, 0.995] }) });
     try { await rt.ensureLoaded('m.gguf'); } finally { await rt.shutdown(); }
     assert.deepEqual(said.filter((l) => l.startsWith('読み込み中 ')), ['読み込み中 50%: m.gguf', '読み込み中 99%: m.gguf', '読み込み中 100%: m.gguf']);
   });
@@ -212,7 +212,7 @@ describe('落ちたら、GPU の層を減らして読み直す', () => {
     const seen = seenNothing();
     const said: string[] = [];
     await withEnv({ AAS_TEST_VRAM_BYTES: String(1.7 * GB) }, async () => {
-      const rt = new InProcRuntime({
+      const rt = new InProcRuntime({ kvCacheType: 'f16',
         modelsDir: dir, port: 0, onLog: (l) => said.push(l),
         load: fakeLib(seen, { gpu: true, failContext: (_c, n) => (n <= 3 ? 'ErrorOutOfDeviceMemory' : undefined) }),
       });
@@ -244,7 +244,7 @@ describe('落ちたら、GPU の層を減らして読み直す', () => {
     const seen = seenNothing();
     const said: string[] = [];
     await withEnv({ AAS_TEST_LOAD_FAILS: '1' }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, onLog: (l) => said.push(l), load: fakeLib(seen, { gpu: true }) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, onLog: (l) => said.push(l), load: fakeLib(seen, { gpu: true }) });
       try {
         const last = await loadOverHttp(rt, 'tiny.gguf');
         assert.equal(last.done?.model, 'tiny.gguf', JSON.stringify(last));
@@ -258,7 +258,7 @@ describe('落ちたら、GPU の層を減らして読み直す', () => {
 
     const plain = seenNothing();
     const quiet: string[] = [];
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, onLog: (l) => quiet.push(l), load: fakeLib(plain, { gpu: true }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, onLog: (l) => quiet.push(l), load: fakeLib(plain, { gpu: true }) });
     try { await rt.ensureLoaded('tiny.gguf'); } finally { await rt.shutdown(); }
     assert.equal(quiet.some((l) => l.includes('やり直し')), false);
     assert.deepEqual(plain.loads[0]!.gpuLayers, { fitContext: { contextSize: 4096 } });
@@ -278,7 +278,7 @@ describe('落ちたら、GPU の層を減らして読み直す', () => {
     const dir = await tempDir('aas-large-int-allfail-');
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen = seenNothing();
-    const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { failContext: () => 'failed to allocate' }) });
+    const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { failContext: () => 'failed to allocate' }) });
     try {
       const last = await loadOverHttp(rt, 'm.gguf');
       assert.match(last.error ?? '', /failed to allocate/);
@@ -293,7 +293,7 @@ describe('読み込みの時間切れ', () => {
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen = seenNothing();
     await withEnv({ AAS_TEST_LOAD_TIMEOUT_MS: '80' }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { hang: true }) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen, { hang: true }) });
       try {
         const began = Date.now();
         // 上限が効かなくなったら、ここで待ち続けずに落ちる
@@ -320,7 +320,7 @@ describe('読み込みの時間切れ', () => {
     const seen = seenNothing();
     const said: string[] = [];
     await withEnv({ AAS_TEST_LOAD_TIMEOUT_MS: '60' }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, onLog: (l) => said.push(l), load: fakeLib(seen, { gpu: true, hang: true }) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, onLog: (l) => said.push(l), load: fakeLib(seen, { gpu: true, hang: true }) });
       try {
         await assert.rejects(rt.ensureLoaded('m.gguf'), /終わりませんでした/);
       } finally { seen.release.forEach((r) => r()); await rt.shutdown(); }
@@ -334,7 +334,7 @@ describe('読み込みの時間切れ', () => {
     await writeFile(join(dir, 'm.gguf'), 'GGUF');
     const seen = seenNothing();
     await withEnv({ AAS_TEST_LOAD_TIMEOUT_MS: '5000' }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, control: true, load: fakeLib(seen) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, control: true, load: fakeLib(seen) });
       try {
         const last = await loadOverHttp(rt, 'm.gguf');
         assert.equal(last.done?.model, 'm.gguf');
@@ -413,7 +413,7 @@ describe('計画の待つ長さが、送り側の待ちを延ばす', () => {
     await sparse(dir, 'big.gguf', 3 * MB);
     const seen = seenNothing();
     await withEnv({ AAS_TEST_RAM_BYTES: String(1 * MB), AAS_TEST_PAGING_BYTES: String(8 * GB) }, async () => {
-      const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: fakeLib(seen) });
+      const rt = new InProcRuntime({ kvCacheType: 'f16', modelsDir: dir, port: 0, load: fakeLib(seen) });
       try {
         const got = await rt.ensureLoaded('big.gguf');
         const res = await fetch(`${got.baseUrl}/chat/completions`, {

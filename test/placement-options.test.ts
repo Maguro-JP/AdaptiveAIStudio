@@ -33,8 +33,8 @@ const MB = 1024 ** 2;
 const run = promisify(execFile);
 const root = installRoot();
 
-const M9: PlacementModel = { ref: 'Qwen3.5-9B-Q4_K_M.gguf', fileBytes: 5_680_522_464, layers: 32, kvBytesPerToken: 131_072, trainedContext: 262_144, downloaded: true };
-const M27: PlacementModel = { ref: 'Qwen3.6-27B-Q4_K_M.gguf', fileBytes: 16_817_244_384, layers: 64, kvBytesPerToken: 262_144, trainedContext: 262_144, downloaded: true };
+const M9: PlacementModel = { ref: 'Qwen3.5-9B-Q4_K_M.gguf', fileBytes: 5_680_522_464, layers: 32, kvBytesPerToken: 131_072, kvCacheType: 'f16', trainedContext: 262_144, downloaded: true };
+const M27: PlacementModel = { ref: 'Qwen3.6-27B-Q4_K_M.gguf', fileBytes: 16_817_244_384, layers: 64, kvBytesPerToken: 262_144, kvCacheType: 'f16', trainedContext: 262_144, downloaded: true };
 const cpu = (ramGb: number): PlacementMachine => ({ ramBytes: ramGb * GIB, gpus: [], cores: 8, swapBytes: 0 });
 const windows = (ramGb: number, freeGb: number, vramGb = 0): PlacementMachine => ({
   ramBytes: ramGb * GIB, gpus: vramGb > 0 ? [{ vramBytes: vramGb * GIB, name: 'GPU' }] : [], cores: 8,
@@ -43,7 +43,7 @@ const windows = (ramGb: number, freeGb: number, vramGb = 0): PlacementMachine =>
 /** 取ってくる一覧（本物）を、別の版の候補にする。 */
 const fromCatalog = (): PlacementCandidate[] => catalogVersions().map((v) => ({
   id: v.id, family: v.family, quant: v.quant,
-  model: { ref: v.id, fileBytes: v.bytes, ...(v.facts ? { layers: v.facts.layers, kvBytesPerToken: v.facts.kvBytesPerToken, ...(v.facts.activeRatio ? { activeRatio: v.facts.activeRatio } : {}) } : {}) },
+  model: { ref: v.id, fileBytes: v.bytes, ...(v.facts ? { layers: v.facts.layers, kvBytesPerToken: v.facts.kvBytesPerToken, kvCacheType: 'f16' as const, ...(v.facts.activeRatio ? { activeRatio: v.facts.activeRatio } : {}) } : {}) },
 }));
 
 describe('同じモデルの、動く置き方を並べる', () => {

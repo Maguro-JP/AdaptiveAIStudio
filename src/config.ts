@@ -248,6 +248,8 @@ export interface RuntimeConfig {
    * 「GPU で読みます / CPU で読みます」の行と doctor に出る。
    */
   gpu?: 'auto' | 'cuda' | 'vulkan' | 'off';
+  /** KV の型。inproc のみ。既定 q8_0（KV が約半分になる）。f16 で元に戻す。 */
+  kvCacheType?: 'f16' | 'q8_0';
   /** 使う GGUF の名前（置き場の中の名前）。無ければ最初の一つ */
   model?: string;
   /**

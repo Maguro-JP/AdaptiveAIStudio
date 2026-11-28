@@ -19,6 +19,8 @@ export interface InProcHostOptions {
   sequences?: number;
   /** GPU を使うか。子へそのまま渡す。既定 auto。 */
   gpu?: GpuMode;
+  /** KV の型。子へそのまま渡す。既定 q8_0。 */
+  kvCacheType?: 'f16' | 'q8_0';
   /** nvidia-smi に GPU が見えているか。子へそのまま渡す。 */
   gpuSeen?: boolean;
   onLog?: (line: string) => void;
@@ -46,6 +48,7 @@ export function hostArgs(opts: InProcHostOptions): string[] {
   if (opts.contextSize !== undefined) args.push('--context-size', String(opts.contextSize));
   if (opts.sequences !== undefined) args.push('--sequences', String(opts.sequences));
   if (opts.gpu !== undefined) args.push('--gpu', opts.gpu);
+  if (opts.kvCacheType !== undefined) args.push('--kv-cache-type', opts.kvCacheType);
   if (opts.gpuSeen !== undefined) args.push('--gpu-seen', opts.gpuSeen ? '1' : '0');
   if (opts.lib) args.push('--lib', opts.lib);
   return args;
