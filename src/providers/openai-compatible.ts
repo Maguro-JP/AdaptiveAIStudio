@@ -240,6 +240,10 @@ export class OpenAiCompatibleProvider implements ChatProvider {
           stream_options: { include_usage: true },
           temperature: req.temperature,
           max_tokens: req.maxTokens,
+          // 答えの形。置いたときだけ送る（知らない項目を断る相手が居る。断られたら、呼ぶ側が形なしで頼み直す）
+          ...(req.jsonSchema && !(req.tools && req.tools.length > 0)
+            ? { response_format: { type: 'json_schema', json_schema: { name: 'answer', schema: req.jsonSchema } } }
+            : {}),
           ...(req.tools && req.tools.length > 0
             ? {
                 tools: req.tools.map((t) => ({

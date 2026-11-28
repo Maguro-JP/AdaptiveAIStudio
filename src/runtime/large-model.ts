@@ -42,3 +42,29 @@ export async function pickLargeModel(o: {
   for (const m of bigger) if (await o.canRun(m)) return { ref: m.ref };
   return { why: `大きいモデル（${bigger[0]!.ref}）は、この PC の計画では動きません` };
 }
+
+/**
+ * この PC に合うか: 置き方の計画で、速いメモリ（VRAM と RAM）に丸ごと入る（具合が「快適」か「動く（遅い）」）。
+ * SSD から読む・入らないものは合わない（読めても待ちが増える）。利用者の考え方（DECISIONS 2026-11-28）。
+ */
+export function suitsHere(fit: string | undefined, possible: boolean | undefined = true): boolean {
+  return possible !== false && (fit === 'comfortable' || fit === 'slow');
+}
+
+/**
+ * 一覧の各行に、この PC に合うか（`suits`）と、合うものの中でいちばん大きいものの勧め（`recommended`）を付ける。
+ * 勧めは 1 つだけ。合うものが無ければ、どれにも付けない。
+ */
+export function markSuits<T extends { fit?: string; possible?: boolean }>(
+  items: readonly T[], size: (t: T) => number,
+): Array<T & { suits: boolean; recommended: boolean }> {
+  const suits = items.map((t) => suitsHere(t.fit, t.possible));
+  let best = -1;
+  items.forEach((t, i) => { if (suits[i] && (best < 0 || size(t) > size(items[best]!))) best = i; });
+  return items.map((t, i) => ({ ...t, suits: suits[i]!, recommended: i === best }));
+}
+
+/** 指名されたモデルが速いメモリに入り切らないときの 1 行。止めない・聞き返さない（利用者の決め、DECISIONS 2026-11-28）。 */
+export function namedSlowNote(ref: string): string {
+  return `指名されたモデル（${ref}）を使います。この PC の速いメモリ（VRAM と RAM）に丸ごとは入らないので、待ちが増えます`;
+}

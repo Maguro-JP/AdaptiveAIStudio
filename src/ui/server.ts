@@ -11,7 +11,7 @@
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
 import { innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
-import { pickLargeModel } from '../runtime/large-model.ts';
+import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
 import { proposalHere, actionRequest } from '../agent/proposals.ts';
@@ -1853,11 +1853,12 @@ export class UiServer {
         runtime: runtime.id,
         localGguf,
         // GGUF を置く道では、絶対の道も返す。画面で開く・コピーするため（Ollama にはファイルが無い）。
-        installed: await Promise.all(installed.map(async (m) => ({
+        // この PC に合うか（速いメモリに丸ごと入る）と、合うものの中でいちばん大きいものの勧め（DECISIONS 2026-11-28）
+        installed: markSuits(await Promise.all(installed.map(async (m) => ({
           ref: m.ref, sizeBytes: m.sizeBytes,
           ...(usesGguf(runtime.id) ? { path: join(dir, m.ref) } : {}),
           ...(placing ? await this.#placementFor(dir, m.ref, m.sizeBytes, backend, installed.map((x) => x.ref)) : {}),
-        }))),
+        }))), (m) => m.sizeBytes ?? 0),
         // どの部品で動かすか（CUDA・Vulkan・CPU）。計画の前提なので、同じ所に出す
         engine: backend ? (backend.gpu === false ? 'CPU' : `${backend.gpu.toUpperCase()}${backend.devices[0] ? `（${backend.devices[0]}）` : ''}`) : null,
         llamaServer: llama ?? null,
@@ -1867,7 +1868,7 @@ export class UiServer {
         modelsDir: dir,
         // 取ってきている最中か、失敗したか。**押した板に出すために返す。**
         fetching: this.#fetching ?? null,
-        catalog: AVAILABLE_MODELS.map((m) => ({
+        catalog: markSuits(AVAILABLE_MODELS.map((m) => ({
           id: m.id, note: m.note, approxGB: m.approxGB,
           ...(machine ? (() => {
             const bytes = m.facts?.bytes ?? m.approxGB * 1024 ** 3;
@@ -1890,7 +1891,7 @@ export class UiServer {
           // GGUF を自分で置く道（llamacpp / inproc）では、保存先に入れる元を出す。
           // Ollama の名前を出しても、そちらでは使えない。
           ref: runtime.id === 'ollama' ? m.ollama : m.repo,
-        })),
+        })), (m) => m.approxGB),
       });
     }
 
@@ -3495,7 +3496,7 @@ export class UiServer {
     gguf: unknown[]; dirState: string; slow: boolean;
   }> {
     const read = (async () => ({
-      gguf: await Promise.all((await listGguf(liveDir)).map(async (m, _i, all) => ({
+      gguf: markSuits(await Promise.all((await listGguf(liveDir)).map(async (m, _i, all) => ({
         ...m,
         // 絶対の道。画面で開く・コピーするため。
         path: join(liveDir, m.ref),
@@ -3503,7 +3504,7 @@ export class UiServer {
         ...(await this.#placementFor(liveDir, m.ref, m.sizeBytes, undefined, all.map((x) => x.ref))),
         // 名前だけ .gguf の別物も、一覧で分かるように。
         notGguf: !(await looksLikeGguf(join(liveDir, m.ref))),
-      }))),
+      }))), (m) => m.sizeBytes ?? 0),
       // GGUF が0件のとき、保存先そのものが無いのか、空なのかで打つ手が違う。
       dirState: await inspectModelsDir(liveDir),
       slow: false,
@@ -4061,6 +4062,7 @@ export class UiServer {
     const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0]
       ?? await this.#modelToRead(models, backend);
     const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const ssd = new Set<string>();
     const picked = await pickLargeModel({
       models,
       ...(current ? { current } : {}),
@@ -4071,11 +4073,13 @@ export class UiServer {
           modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
           ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
         });
+        if (plan.possible && plan.fit === 'ssd') ssd.add(m.ref);
         return plan.possible;
       },
     });
     if (picked.ref === undefined) return { state: 'none', why: picked.why };
-    return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref };
+    // 回す先が速いメモリに入り切らず SSD から読むなら、そう言う（待ちが増える）
+    return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref, ...(ssd.has(picked.ref) ? { fromSsd: true } : {}) };
   }
 
   /** 何も読んでいないときに、送ったら読むモデル（`#readyToThink` と同じ `chooseModel`）。モデルのプロセスは起こさない。 */
@@ -4085,8 +4089,28 @@ export class UiServer {
     const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
     const picked = chooseModel(models, reportedRam(totalmem()), this.#opts.config.runtime?.model, {
       hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+      fast: await this.#fastRefs(models, backend),
     });
     return picked?.chosen.ref;
+  }
+
+  /**
+   * この PC の速いメモリ（VRAM と RAM）に丸ごと入るモデル（置き方の計画で「快適」か「動く（遅い）」）。
+   * 何も選んでいないときの既定は、この中でいちばん大きいもの（利用者の考え方、DECISIONS 2026-11-28）。計画を立てられないものは入れない。
+   */
+  async #fastRefs(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<Set<string>> {
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const fast = new Set<string>();
+    for (const m of models) {
+      try {
+        const { plan } = await planHere({
+          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
+          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+        });
+        if (suitsHere(plan.fit, plan.possible)) fast.add(m.ref);
+      } catch { /* 計画を立てられないものは、合うと言わない */ }
+    }
+    return fast;
   }
 
   /** 最後に分かった backend。一覧を出すだけのときは、これを使う（一覧のために、モデルのプロセスを起こさない）。 */
@@ -4222,8 +4246,14 @@ export class UiServer {
           const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
           const picked = chooseModel(models, reportedRam(totalmem()), wanted, {
             hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+            // 何も選んでいなければ、速いメモリに丸ごと入るもののうち、いちばん大きいもの（選んだものは変えない）
+            ...(wanted ? {} : { fast: await this.#fastRefs(models, backend) }),
           });
           if (!picked) return undefined;
+          // 利用者が指名したモデルは、合うかどうかに関わらずそのまま使う。合わない（速いメモリに入り切らない）ときは 1 行言うだけ
+          if (picked.why === 'named' && !(await this.#fastRefs([picked.chosen], backend)).has(picked.chosen.ref)) {
+            this.broadcast({ type: 'log', level: 'info', text: namedSlowNote(picked.chosen.ref) });
+          }
           const ref = picked.chosen.ref;
           // メモリより大きいだけでは断らない。GPU に載るだけ載せ、残りはメモリ、入り切らない分は SSD から読む（placement.ts）。
           // 断るのは、どう置いても入らないときだけ。そのときは、何があれば動くかを言う

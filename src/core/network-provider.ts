@@ -118,11 +118,16 @@ export type EscalateAnswer =
   /** 設定で切ってある。何も言わない。 */
   | { state: 'off' }
   /** 回す先が在る。`candidate` は `provider:モデル` の名前。 */
-  | { state: 'ready'; candidate: string; label: string }
+  | { state: 'ready'; candidate: string; label: string; fromSsd?: boolean }
   /** 回す先が無い（置いて無い・計画で動かない）。理由を 1 行で言う。 */
   | { state: 'none'; why: string };
 
 export type EscalateSource = (inner: readonly string[]) => Promise<EscalateAnswer>;
+
+/** 回す先が速いメモリ（VRAM と RAM）に入り切らないときの 1 行。 */
+export function ssdNote(label: string): string {
+  return `回す先（${label}）は、この PC の速いメモリ（VRAM と RAM）に入り切らず SSD から読むので、待ちが増えます`;
+}
 
 /** 押し戻しが、これだけ続いたら大きいモデルに回す（私の推測で決めた値。1 回の押し戻しは、小さいモデルでも直ることが多い）。 */
 export const ESCALATE_AFTER_NUDGES = 2;
@@ -215,10 +220,13 @@ export class NetworkProvider implements ChatProvider {
     const next = [answer.candidate, ...candidates.filter((c) => c !== answer.candidate)];
     if (!first) return { candidates: next, events: [] };
     this.#log('info', `ネットワーク: ${why}ので、大きいモデル（${answer.label}）に回します`);
-    return {
-      candidates: next,
-      events: [{ type: 'fallback', from: candidates[0] ?? '', to: answer.candidate, reason: `${why}ので、大きいモデルに回します` }],
-    };
+    const events: ChatEvent[] = [{ type: 'fallback', from: candidates[0] ?? '', to: answer.candidate, reason: `${why}ので、大きいモデルに回します` }];
+    if (answer.fromSsd) {
+      const text = ssdNote(answer.label);
+      this.#log('info', `ネットワーク: ${text}`);
+      events.push({ type: 'notice', text });
+    }
+    return { candidates: next, events };
   }
 
   /** 知識の蔵（呼ぶ側が経験を置くのに使う）。 */

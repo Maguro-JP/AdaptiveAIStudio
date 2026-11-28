@@ -2312,6 +2312,7 @@ async function loadCfg() {
       + (m.tooBig ? '　⚠ この機械の記憶に載りません' : '')
       // メモリより大きくても入るものは、どう動くかを言う（快適なものには何も足さない）
       + (!m.tooBig && m.fitLabel && m.fit !== 'comfortable' ? `　${m.fitLabel}` : '')
+      + suitsText(m)
       + (m.notGguf ? '　⚠ GGUF ではありません（中身が別物）' : '');
     // どれを使うかを、ここで決められる。決めなければ最初の一つ。
     const use = document.createElement('button');
@@ -2366,6 +2367,17 @@ async function loadCfg() {
   }
 }
 
+/**
+ * この PC に合うか（速いメモリの VRAM と RAM に丸ごと入る）を一言で。合う中でいちばん大きいものは勧め。
+ * SSD から読むものは、待ちが増えることを言う（DECISIONS 2026-11-28）。
+ */
+function suitsText(m) {
+  if (m.recommended) return '　★ この PC に合う中でいちばん大きい（勧め）';
+  if (m.suits) return '　✓ この PC に合う';
+  if (m.fit === 'ssd') return '　速いメモリに入り切らず、待ちが増えます';
+  return '';
+}
+
 /** 取ってこられるものを並べる。一覧は必ず古くなるので、名前も直に打てる。 */
 async function loadCatalog() {
   const d = await getJson('/api/models').catch(() => null);
@@ -2375,7 +2387,7 @@ async function loadCatalog() {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
     // この PC での具合を先に言う（選んでから「入りません」にしない）
-    o.textContent = `${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.note}）`;
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {

@@ -114,6 +114,11 @@ export interface ProviderRequest {
   priority?: Priority;
   /** 補助の呼び出し（会話の続きではない）。inproc は補助用の口で回し、会話の続きを壊さない。外の相手は見ない。 */
   aux?: boolean;
+  /**
+   * 答えの形（JSON Schema）。置くと、受ける側が文法で縛る（inproc は node-llama-cpp の JSON Schema の文法、
+   * OpenAI 互換の相手は `response_format`）。小さいモデルでも形が崩れない。ツールを渡すときは使わない。
+   */
+  jsonSchema?: Record<string, unknown>;
 }
 
 export type ProviderChunk =

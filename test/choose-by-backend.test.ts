@@ -85,8 +85,8 @@ async function firstLoaded(vram: number): Promise<string[]> {
 }
 
 describe('画面は、読む側の backend と VRAM でモデルを選ぶ', () => {
-  test('**VRAM に丸ごと載るもののうち大きい方**（2MB は 1MB の VRAM に載らない → small）', async () => {
-    assert.deepEqual(await firstLoaded(1 * MB), ['small.gguf']);
+  test('**VRAM と RAM に丸ごと入るもののうち大きい方**（2MB は 1MB の VRAM には載らないが、RAM と合わせて入る → big。DECISIONS 2026-11-28 の利用者の考え方）', async () => {
+    assert.deepEqual(await firstLoaded(1 * MB), ['big.gguf']);
   });
 
   test('VRAM が足りるなら、大きい方（対）', async () => {

@@ -191,6 +191,8 @@ export interface LlamaLike {
   cpuMathCores?: number;
   /** 使えるスレッドの上限。試験のモックには無い。 */
   maxThreads?: number;
+  /** JSON Schema から文法を作る（答えの形を縛る）。試験のモックには無いことがある（無ければ縛らない）。 */
+  createGrammarForJsonSchema?: (schema: unknown) => Promise<unknown>;
 }
 
 /** ライブラリが報じた CPU の素性。報じないものは持たない。 */
@@ -465,11 +467,22 @@ export function chooseModel(
   models: readonly AvailableModel[],
   ramBytes: number,
   wanted?: string,
-  opts: { hasGpu?: boolean; vramBytes?: number } = {},
+  opts: { hasGpu?: boolean; vramBytes?: number; fast?: ReadonlySet<string> } = {},
 ): { chosen: AvailableModel; fits: boolean; why: ChoiceReason } | undefined {
   if (models.length === 0) return undefined;
   const named = wanted ? models.find((m) => m.ref === wanted) : undefined;
   if (named) return { chosen: named, fits: !tooBigForRam(named.sizeBytes, ramBytes), why: 'named' };
+  /*
+   * **速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいもの。**（利用者の考え方、DECISIONS 2026-11-28）
+   * 入り切るなら、大きい方が賢い。入り切らないもの（SSD から読む）は待ちが増えるので、既定には選ばない。
+   * 置き方の計画（`fast`: 具合が「快適」か「動く（遅い）」のもの）を呼ぶ側が渡したときだけ、こちらで決める。
+   */
+  if (opts.fast && opts.fast.size > 0) {
+    const fast = models.filter((m) => opts.fast!.has(m.ref));
+    if (fast.length > 0) {
+      return { chosen: fast.reduce((a, b) => ((b.sizeBytes ?? 0) > (a.sizeBytes ?? 0) ? b : a)), fits: true, why: 'largest-fast' };
+    }
+  }
 
   const fitting = models.filter((m) => !tooBigForRam(m.sizeBytes, ramBytes));
   if (fitting.length > 0) {
@@ -500,10 +513,11 @@ export function chooseModel(
 
 /** なぜそれを選んだか。表示は `CHOICE_WHY` で引き直す。 */
 export type ChoiceReason =
-  | 'named' | 'gpu-largest-in-vram' | 'gpu-none-in-vram' | 'largest' | 'cpu-smallest' | 'none-fits-ram';
+  | 'named' | 'largest-fast' | 'gpu-largest-in-vram' | 'gpu-none-in-vram' | 'largest' | 'cpu-smallest' | 'none-fits-ram';
 
 export const CHOICE_WHY: Record<ChoiceReason, string> = {
   named: '設定で決めてあります',
+  'largest-fast': 'この PC の速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいもの',
   'gpu-largest-in-vram': 'VRAM に丸ごと載るもののうち大きい方',
   'gpu-none-in-vram': 'VRAM に丸ごと載るものが無いので、載るもののうち小さい方（大きいほど CPU に溢れて遅くなります）',
   largest: 'GPU があるので、載るもののうち大きい方',
@@ -1663,6 +1677,20 @@ export class InProcRuntime implements LocalRuntime {
     res.end('{"error":{"message":"切り替えています"}}');
   }
 
+  /** `response_format` の JSON Schema から文法を作る。無い・作れないときは undefined（縛らずに答える。作れなかったことは記録に出す）。 */
+  async #grammarFor(format: ChatRequest['response_format'], ref: string): Promise<unknown> {
+    const schema = format?.type === 'json_schema' ? format.json_schema?.schema : undefined;
+    if (!schema || typeof schema !== 'object' || !this.#llama) return undefined;
+    try {
+      const { llama } = await this.#llama;
+      if (typeof llama.createGrammarForJsonSchema !== 'function') return undefined;
+      return await llama.createGrammarForJsonSchema(schema);
+    } catch (e) {
+      this.#opts.onLog?.(`${ref}: 答えの形（JSON Schema）の文法を作れませんでした。縛らずに答えます（${e instanceof Error ? e.message : String(e)}）`);
+      return undefined;
+    }
+  }
+
   async #respond(
     held: Held, lane: ChatLane, ref: string, body: ChatRequest,
     res: ServerResponse, signal: AbortSignal, window: number = held.window,
@@ -1729,6 +1757,8 @@ export class InProcRuntime implements LocalRuntime {
       };
     }
     const useTools = Object.keys(functions).length > 0;
+    // 答えの形（JSON Schema）を文法で縛る。ツールを渡すときは縛らない（ライブラリは両方を一緒に受けない）。作れなければ縛らずに続ける
+    const grammar = useTools ? undefined : await this.#grammarFor(body.response_format, ref);
 
     // **窓に対して、出せる長さを決め直す。**
     //
@@ -1766,6 +1796,7 @@ export class InProcRuntime implements LocalRuntime {
       // 切ったときに投げられると、書けていた分まで例外に化けて消える。
       stopOnAbortSignal: true,
       ...(useTools ? { functions } : {}),
+      ...(grammar !== undefined ? { grammar } : {}),
     };
 
     if (body.stream === false) {
@@ -2018,6 +2049,8 @@ interface PromptOptions {
    * 何を呼ぼうとしたのかが例外に化けて消える。
    */
   stopOnAbortSignal?: boolean;
+  /** 答えの形を縛る文法（`createGrammarForJsonSchema` の結果）。ツールとは一緒に渡さない。 */
+  grammar?: unknown;
 }
 
 /** ライブラリに渡す道具ひとつ。 */
@@ -2275,6 +2308,8 @@ interface ChatRequest {
   max_tokens?: number;
   /** 使ってよい道具。**無視していたので、GGUF だけでは何も出来なかった。** */
   tools?: ToolSpec[];
+  /** 答えの形（OpenAI の `response_format`）。`json_schema` だけを見る。 */
+  response_format?: { type?: string; json_schema?: { schema?: unknown } };
 }
 
 /** ライブラリの履歴の一項目。 */
