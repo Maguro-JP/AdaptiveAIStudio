@@ -185,6 +185,22 @@ async function saveFeedsInSettings(urls) {
   return { note, status };
 }
 
+/** パネルで「別の札を出す」を押す。筋が開いている間は押せない（panels.js の more.disabled）ので、利用者と同じく「筋を閉じる」を先に押す。 */
+async function refreshCards() {
+  await panel().waitFor({ state: 'visible', timeout: 15_000 });
+  if (await page.locator('.ideas-thread').isVisible()) await page.click('.ideas-thread-close');
+  // 閉じたときに前の札が無いと、パネルが自分で札を出す。出し終わって、ボタンが押せるようになるまで待つ
+  await page.waitForFunction(() => {
+    const b = document.querySelector('.ideas-refresh');
+    return b && !b.disabled && !(document.querySelector('.ideas-state')?.textContent ?? '').includes('出しています');
+  }, null, { timeout: 20_000 });
+  const before = await page.locator('.ideas-board > .idea-card').evaluateAll((n) => n.map((x) => x.dataset.id).join(','));
+  await page.click('.ideas-refresh');
+  // 押した後の札に入れ替わったのを見る（前の札のままの「枚出しました」で通さない）
+  await page.waitForFunction((b) => (document.querySelector('.ideas-state')?.textContent ?? '').includes('枚出しました')
+    && [...document.querySelectorAll('.ideas-board > .idea-card')].map((x) => x.dataset.id).join(',') !== b, before, { timeout: 20_000 });
+}
+
 /* ---------- 確かめの一覧（足すだけ） ---------- */
 const CHECKS = [
   {
@@ -476,9 +492,7 @@ const CHECKS = [
     id: 'ideas-feed-source-shown',
     what: 'パネルで「別の札を出す」を押すと、見出しを材料にした札に「フィードから:」の行が出て、題・URL・日付が並ぶ。「なぜ」を押さなくても見える',
     async run() {
-      await panel().waitFor({ state: 'visible', timeout: 15_000 });
-      await page.click('.ideas-refresh');
-      await waitState('枚出しました');
+      await refreshCards();
       const lines = await page.locator('.ideas-board > .idea-card > .idea-source').allInnerTexts();
       await shot('ideas-feed-source.png');
       const line = lines[0] ?? '';
@@ -507,9 +521,7 @@ const CHECKS = [
     what: '取れない URL（fixture が 500 を返す）を入れて「保存して取る」を押すと、設定の欄とパネルに「取れなかった」が出て、札は手元のデータだけで出る（出典は付かない）',
     async run() {
       const { note, status } = await saveFeedsInSettings([`${feedBase}/broken.xml`]);
-      await panel().waitFor({ state: 'visible', timeout: 15_000 });
-      await page.click('.ideas-refresh');
-      await waitState('枚出しました');
+      await refreshCards();
       const said = await page.locator('.ideas-state').innerText();
       const n = await topCards().count();
       const sources = await page.locator('.ideas-board > .idea-card > .idea-source').count();
