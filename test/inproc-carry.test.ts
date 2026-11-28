@@ -1,0 +1,212 @@
+/**
+ * KV を途中から消せないモデルでも、続けて頼んだ会話を頭から読み直さないこと。
+ *
+ * 上の層は、決まり（system）の末尾に、回ごとに変わるもの（今の時刻・計算した値・知識の蔵から）を載せる。
+ * 履歴はその後ろに在るので、末尾が変わると、履歴の手前で前の回と食い違う。KV を途中から消せないモデル
+ * （qwen35 など。ライブラリの `needsCheckpoints`）は、チェックポイント（前の回の入力の終わり・答えの終わり）までしか戻れず、
+ * 食い違いがその手前に在ると全部読み直す（本物の 9B と 4B で、2 回目の入力 253 トークンを全部読んでいた）。
+ *
+ * ここで見るのは:
+ * - 消せないモデルでは、前の回に読ませた形を保ち、決まりの変わった分をいまの問いの直前に足す。読むのは新しい分だけ
+ * - 切る（`carry: false`）と、同じ流れで全部読み直す（対。直す前の形）
+ * - 消せるモデルには、上の層の形のまま渡す（今までどおり）
+ * - 続きでない・ツールが入っている・余計に持つ長さが上限を超えるときは、上の層の形のまま（`carryOver` が `undefined`）
+ */
+import { test, describe, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { tempDir } from './tmp.ts';
+import { CARRY_SHARE, InProcRuntime, carryOver, type ChatMessage } from '../src/runtime/inproc.ts';
+
+const running: InProcRuntime[] = [];
+afterEach(async () => { for (const r of running.splice(0)) await r.shutdown(); });
+
+type Msg = { role: 'system' | 'user' | 'assistant'; content: string };
+
+/**
+ * 本物の sequence の代わり。`hybrid` のときは、KV を途中から消せないモデルと同じに振る舞う:
+ * 次の入力が、読んである列の続きならそのまま足す。途中で食い違うなら、食い違いより手前のいちばん近いチェックポイント
+ * （前の回の入力の終わり・答えの終わり）まで戻り、チェックポイントが無ければ頭から全部読む。
+ * `hybrid` でなければ、食い違った所から先だけを読む。
+ */
+function lib(hybrid: boolean) {
+  const turns: Array<{ fresh: number; total: number; history: string[] }> = [];
+  const load = async () => ({
+    getLlama: async () => ({
+      loadModel: async () => ({
+        createContext: async () => ({ getSequence: () => ({ needsCheckpoints: hybrid }), dispose: async () => undefined }),
+      }),
+    }),
+    LlamaChatSession: class {
+      readonly sequence: { needsCheckpoints: boolean };
+      #held: string[] = [];
+      #marks: number[] = [];
+      #next: string[] = [];
+      constructor(o: { contextSequence: { needsCheckpoints: boolean } }) { this.sequence = o.contextSequence; }
+      setChatHistory(history: Array<{ type: string; text?: unknown; response?: unknown }>) {
+        this.#next = history.map((h) => `${h.type}:${JSON.stringify(h.text ?? h.response ?? '')}`);
+      }
+      async prompt(text: string, o: { onTextChunk?: (t: string) => void } = {}) {
+        const want = [...this.#next, `user:${JSON.stringify(text)}`];
+        let same = 0;
+        while (same < want.length && same < this.#held.length && want[same] === this.#held[same]) same += 1;
+        const kept = !hybrid || same === this.#held.length ? same : Math.max(0, ...this.#marks.filter((m) => m <= same));
+        turns.push({ fresh: want.length - kept, total: want.length, history: want });
+        const answer = `答え(${text})`;
+        this.#held = [...want, `model:${JSON.stringify([answer])}`];
+        this.#marks = [...this.#marks.filter((m) => m <= kept), want.length, want.length + 1];
+        o.onTextChunk?.(answer);
+        return answer;
+      }
+    },
+  });
+  return { load, turns };
+}
+
+async function send(url: string, ref: string, messages: Msg[]): Promise<string> {
+  const res = await fetch(`${url}/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-aas-priority': '0' },
+    body: JSON.stringify({ model: ref, messages, stream: false }),
+  });
+  const body = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
+  return body.choices?.[0]?.message?.content ?? '';
+}
+
+async function start(hybrid: boolean, opts: { carry?: boolean; contextSize?: number } = {}) {
+  const dir = await tempDir('aas-carry-');
+  const ref = 'a.gguf';
+  await writeFile(join(dir, ref), 'x');
+  const { load, turns } = lib(hybrid);
+  const logs: string[] = [];
+  const rt = new InProcRuntime({
+    modelsDir: dir, port: 0, load, sequences: 1, contextSize: opts.contextSize ?? 4096, onLog: (l) => logs.push(l),
+    ...(opts.carry === undefined ? {} : { carry: opts.carry }),
+  });
+  running.push(rt);
+  const { baseUrl } = await rt.ensureLoaded(ref);
+  return { url: baseUrl, ref, turns, logs };
+}
+
+const RULES = '決まり';
+const sys = (tail: string): Msg => ({ role: 'system', content: `${RULES}\n\n${tail}` });
+const MOVED = '決まりの変わった分';
+
+/** 3 回続けて頼む。決まりの末尾（時刻・計算した値）は、回ごとに変わる。 */
+async function threeTurns(url: string, ref: string): Promise<void> {
+  const a1 = await send(url, ref, [sys('## 今\n18:13\n\n## 計算\n- 1 + 1 = 2'), { role: 'user', content: '問い 1' }]);
+  const a2 = await send(url, ref, [sys('## 今\n18:14'), { role: 'user', content: '問い 1' }, { role: 'assistant', content: a1 }, { role: 'user', content: '問い 2' }]);
+  await send(url, ref, [
+    sys('## 今\n18:14'), { role: 'user', content: '問い 1' }, { role: 'assistant', content: a1 },
+    { role: 'user', content: '問い 2' }, { role: 'assistant', content: a2 }, { role: 'user', content: '問い 3' },
+  ]);
+}
+
+describe('KV を途中から消せないモデルでも、続きの頼みは新しい分だけを読む', () => {
+  test('前の回に読ませた形を保ち、決まりの変わった分は問いの直前に足す', async () => {
+    const { url, ref, turns, logs } = await start(true);
+    await threeTurns(url, ref);
+    assert.deepEqual(turns.map((t) => ({ fresh: t.fresh, total: t.total })), [
+      { fresh: 2, total: 2 },
+      // 決まり・問い 1・答え 1 は読んである。読むのは、変わった決まりと問い 2 だけ
+      { fresh: 2, total: 5 },
+      // 決まりは 2 回目と同じなので、足すものは無い。読むのは問い 3 だけ
+      { fresh: 1, total: 7 },
+    ]);
+    assert.deepEqual(turns[1]!.history, [
+      `system:${JSON.stringify(`${RULES}\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2`)}`,
+      `user:${JSON.stringify('問い 1')}`,
+      `model:${JSON.stringify(['答え(問い 1)'])}`,
+      `system:${JSON.stringify('## 今\n18:14')}`,
+      `user:${JSON.stringify('問い 2')}`,
+    ], '頭は 1 回目に読ませた決まりのまま。変わった段落から後ろだけを、問い 2 の直前に置く');
+    assert.equal(logs.filter((l) => l.includes(MOVED)).length, 1, '足したことが記録に出る（足した回だけ）');
+  });
+
+  test('切る（carry: false）と、2 回目も 3 回目も頭から全部読み直す（対。直す前の形）', async () => {
+    const { url, ref, turns, logs } = await start(true, { carry: false });
+    await threeTurns(url, ref);
+    assert.deepEqual(turns.map((t) => ({ fresh: t.fresh, total: t.total })), [
+      { fresh: 2, total: 2 },
+      // 決まりの末尾が変わったので、チェックポイント（1 回目の入力の終わり）より手前で食い違う。戻れるチェックポイントが無く、全部読む
+      { fresh: 4, total: 4 },
+      // 3 回目は決まりが同じなので、2 回目の答えの終わりのチェックポイントから続く
+      { fresh: 1, total: 6 },
+    ]);
+    assert.equal(logs.filter((l) => l.includes(MOVED)).length, 0);
+  });
+
+  test('KV を途中から消せるモデルには、上の層の形のまま渡す', async () => {
+    const { url, ref, turns, logs } = await start(false);
+    await threeTurns(url, ref);
+    assert.equal(turns[1]!.history[0], `system:${JSON.stringify(`${RULES}\n\n## 今\n18:14`)}`, '決まりは、その回に来たもの');
+    assert.deepEqual(turns.map((t) => t.total), [2, 4, 6]);
+    assert.equal(logs.filter((l) => l.includes(MOVED)).length, 0);
+  });
+
+  test('余計に持つ長さが上限を超えたら、上の層の形に戻して読み、そこから続ける', async () => {
+    const window = 64;
+    const cap = Math.floor(window / CARRY_SHARE);
+    const { url, ref, turns } = await start(true, { contextSize: window });
+    // 1 回目の決まりの末尾が長い。保つと、その分を余計に持つことになる
+    const long = 'あ'.repeat(cap + 1);
+    const a1 = await send(url, ref, [sys(long), { role: 'user', content: '問い 1' }]);
+    const a2 = await send(url, ref, [sys('今 2'), { role: 'user', content: '問い 1' }, { role: 'assistant', content: a1 }, { role: 'user', content: '問い 2' }]);
+    assert.equal(turns[1]!.history[0], `system:${JSON.stringify(`${RULES}\n\n今 2`)}`, '上の層の形のまま');
+    assert.deepEqual({ fresh: turns[1]!.fresh, total: turns[1]!.total }, { fresh: 4, total: 4 });
+    await send(url, ref, [
+      sys('今 2'), { role: 'user', content: '問い 1' }, { role: 'assistant', content: a1 },
+      { role: 'user', content: '問い 2' }, { role: 'assistant', content: a2 }, { role: 'user', content: '問い 3' },
+    ]);
+    assert.deepEqual({ fresh: turns[2]!.fresh, total: turns[2]!.total }, { fresh: 1, total: 6 }, '戻した形を元にして続く');
+  });
+});
+
+describe('carryOver', () => {
+  const S1: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2' };
+  const Q1: ChatMessage = { role: 'user', content: '問い 1' };
+  const A1: ChatMessage = { role: 'assistant', content: '答え 1' };
+  const Q2: ChatMessage = { role: 'user', content: '問い 2' };
+  const prev = { sent: [S1, Q1], plain: [S1, Q1] };
+
+  test('決まりが同じなら、何も足さない', () => {
+    assert.deepEqual(carryOver(prev, [S1, Q1, A1, Q2], 100), { messages: [S1, Q1, A1, Q2], moved: 0 });
+  });
+
+  test('末尾の段落が消えただけなら、何も足さない（前の回の決まりは、読ませたまま残る）', () => {
+    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:13' };
+    assert.deepEqual(carryOver(prev, [now, Q1, A1, Q2], 100), { messages: [S1, Q1, A1, Q2], moved: 0 });
+  });
+
+  test('最初に違う段落から後ろを、問いの直前に足す', () => {
+    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14\n\n## 知識の蔵から\n- x' };
+    const delta = '## 今\n18:14\n\n## 知識の蔵から\n- x';
+    assert.deepEqual(carryOver(prev, [now, Q1, A1, Q2], 100), {
+      messages: [S1, Q1, A1, { role: 'system', content: delta }, Q2], moved: delta.length,
+    });
+  });
+
+  test('前の回の続きでなければ、組まない', () => {
+    assert.equal(carryOver(undefined, [S1, Q1, A1, Q2], 100), undefined, '前の回が無い');
+    assert.equal(carryOver(prev, [S1, Q1], 100), undefined, '同じ頼みの送り直し');
+    assert.equal(carryOver(prev, [S1, { role: 'user', content: '別の問い' }, A1, Q2], 100), undefined, '別の会話');
+    assert.equal(carryOver(prev, [S1, A1, Q2], 100), undefined, '履歴が刈られた');
+    assert.equal(carryOver(prev, [S1, Q1, Q2, Q2], 100), undefined, '前の問いの次が答えでない');
+    assert.equal(carryOver(prev, [S1, Q1, A1, A1], 100), undefined, 'いちばん後ろが問いでない');
+    assert.equal(carryOver(prev, [Q1, Q1, A1, Q2], 100), undefined, '頭が決まりでない');
+  });
+
+  test('ツールの跡が入っていれば、組まない', () => {
+    const called: ChatMessage = { role: 'assistant', content: '', tool_calls: [{ id: 'call_0', function: { name: 'read_file', arguments: '{}' } }] };
+    assert.equal(carryOver(prev, [S1, Q1, called, { role: 'tool', content: '中身', tool_call_id: 'call_0' }, Q2], 100), undefined);
+    assert.equal(carryOver(prev, [S1, Q1, called, Q2], 100), undefined);
+  });
+
+  test('余計に持つ長さが上限を超えたら、組まない', () => {
+    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14' };
+    // 余計に持つのは、前の回の決まりの末尾（今 18:13 と計算）の分
+    const extra = S1.content.length + '## 今\n18:14'.length - now.content.length;
+    assert.notEqual(carryOver(prev, [now, Q1, A1, Q2], extra), undefined);
+    assert.equal(carryOver(prev, [now, Q1, A1, Q2], extra - 1), undefined);
+  });
+});

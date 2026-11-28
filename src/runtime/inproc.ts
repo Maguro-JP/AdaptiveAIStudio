@@ -366,6 +366,10 @@ export interface InProcOptions {
    */
   auxWindow?: number;
   /**
+   * 前の回に読ませた形を保つか（`carryOver`）。既定は保つ。`false` で切る（直す前の形。対の試験に使う）。
+   */
+  carry?: boolean;
+  /**
    * 別のプロセス（inproc-host）で動かすときの、操作の口を開けるか。
    * `/control/*` で一覧・読み込み・降ろす・止めるを受ける。
    * 画面のプロセスは、これ越しにしかモデルに触らない。
@@ -673,6 +677,47 @@ export const DEFAULT_SEQUENCES = 2;
  * これより長い補助の呼び出しは、会話の口へ回す（切り詰めて答えを変えるより、読み直すほうを取る）。
  */
 export const AUX_WINDOW = 1024;
+/** 前の回の形を保つために、上の層の形より余計に持ってよい長さ（文字）は、コンテキストウィンドウ（トークン）のこの分の 1 まで。 */
+export const CARRY_SHARE = 8;
+/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）。 */
+export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
+/**
+ * 続けて頼まれた会話を、前の回に読ませた形の続きとして組む。
+ *
+ * 上の層は、決まり（system）の末尾に、回ごとに変わるもの（今の時刻・計算した値・知識の蔵から）を載せる。会話の履歴はその後ろに
+ * 在るので、末尾が変わると履歴の手前で前の回と食い違う。KV を途中から消せるモデルは、食い違った所から先だけを読み直す。
+ * 消せないモデル（qwen35 など。ライブラリの `needsCheckpoints`）は、チェックポイント（前の回の入力の終わり）まで戻るしかなく、
+ * 食い違いがその手前に在ると、会話を頭から全部読み直す（実測: 9B で 2 回目の入力 253 トークンを全部）。
+ *
+ * だから、前の回の続きである間は、前の回に読ませた形（決まりも含めて）をそのまま置き、そこからの履歴を足し、
+ * 決まりの変わった分（段落で比べ、最初に違う段落から後ろ）を、いまの問いの直前に system として足す。
+ * 続きでない（履歴が刈られた・別の会話・ツールが入っている）とき、余計に持つ長さが `capChars` を超えるときは、
+ * `undefined` を返す（上の層の形のまま読む。読み直しになるだけで、答えは変わらない）。
+ */
+export function carryOver(
+  prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
+): { messages: ChatMessage[]; moved: number } | undefined {
+  if (!prev || prev.plain.length < 2 || incoming.length < prev.plain.length + 2) return undefined;
+  const plainTalk = (m: ChatMessage | undefined, at: number): boolean => m !== undefined && !m.tool_calls?.length
+    && (at === 0 ? m.role === 'system' : m.role === 'user' || m.role === 'assistant');
+  if (!incoming.every(plainTalk) || !prev.plain.every(plainTalk)) return undefined;
+  for (let i = 1; i < prev.plain.length; i += 1) {
+    if (incoming[i]!.role !== prev.plain[i]!.role || incoming[i]!.content !== prev.plain[i]!.content) return undefined;
+  }
+  if (incoming[prev.plain.length]!.role !== 'assistant' || incoming.at(-1)!.role !== 'user') return undefined;
+  const was = prev.plain[0]!.content.split(/\n{2,}/);
+  const now = incoming[0]!.content.split(/\n{2,}/);
+  let same = 0;
+  while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
+  const delta = now.slice(same).join('\n\n');
+  const messages = [
+    ...prev.sent, ...incoming.slice(prev.plain.length, -1),
+    ...(delta ? [{ role: 'system', content: delta }] : []), incoming.at(-1)!,
+  ];
+  const chars = (ms: ChatMessage[]): number => ms.reduce((n, m) => n + m.content.length, 0);
+  if (chars(messages) - chars(incoming) > capChars) return undefined;
+  return { messages, moved: delta.length };
+}
 /** 補助の呼び出しが補助の口に入るかの見当。日本語は 1 文字がおよそ 1 トークンなので、文字数で見て半分までを入るとする。 */
 export function fitsAux(chars: number, auxWindow: number): boolean {
   return auxWindow > 0 && chars <= auxWindow / 2;
@@ -1589,7 +1634,15 @@ export class InProcRuntime implements LocalRuntime {
     // 履歴から落ちて、モデルは同じ道具をもう一度呼ぶ。
     const fromUser = last?.role === 'user';
     const asked = fromUser ? last.content : CONTINUE;
-    lane.setChatHistory(toHistory(fromUser ? messages.slice(0, -1) : messages));
+    // KV を途中から消せないモデル（ライブラリの `needsCheckpoints`）では、前の回に読ませた形を保ち、変わった決まりは後ろに足す（`carryOver`）
+    const keeps = this.#opts.carry !== false && fromUser && (body.tools?.length ?? 0) === 0 && lane.sequence?.needsCheckpoints === true;
+    const carried = keeps ? carryOver(lane.carried, messages, Math.floor(window / CARRY_SHARE)) : undefined;
+    const shown = carried?.messages ?? messages;
+    lane.carried = keeps ? { sent: shown, plain: messages } : undefined;
+    if (carried && carried.moved > 0) {
+      this.#opts.onLog?.(`${ref}: 決まりの変わった分（${carried.moved} 字）を、会話の後ろに足しました（前の続きを読み直さないため）`);
+    }
+    lane.setChatHistory(toHistory(fromUser ? shown.slice(0, -1) : shown));
 
     // 道具。**受け口の中で止めて、呼ぼうとしたことを持ち帰る。**
     // ライブラリは受け口の返り値を答えとして続きを作るが、実際に道具を
@@ -1949,7 +2002,9 @@ export interface ChatLane {
   /** ライブラリが選んだ型。試験の差し替えには無いので、あってもなくてもよい。 */
   chatWrapper?: { wrapperName?: string };
   /** 読み終えた入力の数。試験のモックには無い。 */
-  sequence?: { nextTokenIndex?: number; tokenMeter?: { usedInputTokens?: number } };
+  sequence?: { nextTokenIndex?: number; tokenMeter?: { usedInputTokens?: number }; needsCheckpoints?: boolean };
+  /** この口が前の回に読ませた形（`carryOver`）。前の続きを使えるかを、次の回に見る。 */
+  carried?: Carried;
 }
 
 /** ここから下（高・中・低）は取り分 0。上に待ち手が居ないときだけ借りる。 */
