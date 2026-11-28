@@ -37,6 +37,7 @@ import { saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, 
 import { extensionById, extensionDataDir, extensionEnabled, extensionForPath, listExtensions, offPanelKinds } from '../extensions/registry.ts';
 import { IdeaService, IdeasError } from '../extensions/ideas/service.ts';
 import { autoThemes } from '../extensions/ideas/themes.ts';
+import { FeedError, FeedStore } from '../extensions/ideas/feeds.ts';
 import { POLISH_SYSTEM, parsePolish, polishPrompt } from '../extensions/ideas/polish.ts';
 import { DEFAULT_LOCATION, WeatherSource } from '../core/knowledge-source.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -3910,6 +3911,12 @@ export class UiServer {
     this.#ideas ??= new IdeaService(extensionDataDir('ideas'));
     return this.#ideas;
   }
+  /** アイデアの材料にするフィード（docs/IDEAS-DESIGN.md）。既定は切。拡張機能を切ってある間は、口ごと 404 なので取りに行かない。 */
+  #feeds: FeedStore | undefined;
+  #feedStore(): FeedStore {
+    this.#feeds ??= new FeedStore(extensionDataDir('ideas'));
+    return this.#feeds;
+  }
 
   /** 自動で採るテーマの語。今の作業場のフォルダの名前と、見ている会話の直近の依頼（新しいものが先）から採る。 */
   #ideaThemes(): string[] {
@@ -3935,6 +3942,7 @@ export class UiServer {
         if (name === 'browse') return send(res, 200, { saved: await ideas.browse() });
         if (name === 'threads') return send(res, 200, { threads: await ideas.threads() });
         if (name === 'stock_status') return send(res, 200, { ...(await ideas.status()), polish: await ideas.polishEnabled() });
+        if (name === 'feeds') return send(res, 200, await this.#feedStore().view());
         return send(res, 404, { error: 'その口はありません' });
       }
       if (req.method !== 'POST') return send(res, 405, { error: 'GET か POST で呼んでください' });
@@ -3945,8 +3953,18 @@ export class UiServer {
         const seed = seedOf(body.seed);
         const count = seedOf(body.count);
         const focus = text(body.focus);
-        const cards = await ideas.receive({ auto, ...(seed !== undefined ? { seed } : {}), ...(count !== undefined ? { count } : {}), ...(focus ? { focus } : {}) });
-        return send(res, 200, { cards, ...(await ideas.listThemes(auto)), polish: await ideas.polishEnabled() });
+        // フィードが入りなら、古いときだけ取り直してから、取ってある項目を材料に渡す。取れなくても、札は手元のデータだけで出す
+        const feeds = this.#feedStore();
+        await feeds.refreshIfStale();
+        const sparks = await feeds.items();
+        const cards = await ideas.receive({ auto, sparks, ...(seed !== undefined ? { seed } : {}), ...(count !== undefined ? { count } : {}), ...(focus ? { focus } : {}) });
+        return send(res, 200, { cards, ...(await ideas.listThemes(auto)), polish: await ideas.polishEnabled(), feeds: await feeds.view() });
+      }
+      if (name === 'feeds') return send(res, 200, await this.#feedStore().saveSettings({ enabled: body.enabled, urls: body.urls }));
+      if (name === 'feeds_fetch') {
+        const feeds = this.#feedStore();
+        await feeds.refresh();
+        return send(res, 200, await feeds.view());
       }
       // 思いつきを 1 行で置いて広げる・札を育てて筋に残す（筋は threads で開き直せる）
       if (name === 'plant') {
@@ -3987,7 +4005,7 @@ export class UiServer {
       return send(res, 404, { error: 'その口はありません' });
     } catch (e) {
       // 利用者に言える断り（語でない・札を覚えていない・上限）は、理由をそのまま返す
-      if (e instanceof IdeasError) return send(res, 400, { error: e.message });
+      if (e instanceof IdeasError || e instanceof FeedError) return send(res, 400, { error: e.message });
       throw e;
     }
   }

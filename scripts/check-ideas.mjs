@@ -16,6 +16,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:http';
 import { findAppBrowser } from '../src/core/app-window.ts';
 
 const argv = process.argv.slice(2);
@@ -70,7 +71,7 @@ const measured = {};
 async function startApp() {
   app = spawn(start, {
     shell: true, stdio: 'inherit', detached: process.platform !== 'win32',
-    env: { ...process.env, AAS_UI_PORT: String(port), AAS_UI_NO_OPEN: '1', LLM_HOME: emptyModels, AAS_KNOWLEDGE_FETCH: '0' },
+    env: { ...process.env, AAS_UI_PORT: String(port), AAS_UI_NO_OPEN: '1', LLM_HOME: emptyModels, AAS_KNOWLEDGE_FETCH: '0', AAS_FEEDS_ALLOW_LOOPBACK_HTTP: '1' },
   });
   for (let i = 0; ; i += 1) {
     if ((await api('/api/info')).pid) break;
@@ -148,6 +149,40 @@ async function openExtensionSettings() {
     await page.click('#settings .tabs-lite button[data-sec="ext"]');
   }
   await page.locator('#ext-ideas').waitFor({ state: 'visible', timeout: 15_000 });
+}
+
+/* ---------- フィードの fixture（手元に立てる HTTP サーバー。外のネットワークに頼らない） ---------- */
+const FEED_TITLE = 'サブスク解約の導線が見直される';
+const FEED_WORD = 'サブスク';
+const feedHits = { ok: 0, broken: 0 };
+const feedServer = createServer((req, res) => {
+  if (req.url === '/ok.xml') {
+    feedHits.ok += 1;
+    res.writeHead(200, { 'content-type': 'application/rss+xml; charset=utf-8' });
+    res.end(`<?xml version="1.0"?><rss version="2.0"><channel><title>fixture</title><item><title>${FEED_TITLE}</title><link>https://example.com/a1</link><pubDate>Fri, 27 Nov 2026 10:00:00 +0900</pubDate></item></channel></rss>`);
+    return;
+  }
+  feedHits.broken += 1;
+  res.writeHead(500);
+  res.end('no');
+});
+await new Promise((r) => feedServer.listen(0, '127.0.0.1', r));
+const feedBase = `http://127.0.0.1:${feedServer.address().port}`;
+/** 設定 → 拡張機能 のフィードの欄で、入れて、URL を入れて「保存して取る」を押す。 */
+async function saveFeedsInSettings(urls) {
+  await openExtensionSettings();
+  await page.locator('#ideasFeedOn').waitFor({ state: 'visible', timeout: 15_000 });
+  if (!(await page.locator('#ideasFeedOn').isChecked())) {
+    await page.locator('#ideasFeedOn').check();
+    await page.waitForFunction(() => /入れました/.test(document.getElementById('ideasFeedNote')?.textContent ?? ''), null, { timeout: 15_000 });
+  }
+  await page.locator('#ideasFeedUrls').fill(urls.join('\n'));
+  await page.click('#ideasFeedSave');
+  await page.waitForFunction(() => /保存しました/.test(document.getElementById('ideasFeedNote')?.textContent ?? ''), null, { timeout: 20_000 });
+  const note = await page.locator('#ideasFeedNote').innerText();
+  const status = await page.locator('#ideasFeedStatus li').allInnerTexts();
+  await page.keyboard.press('Escape');
+  return { note, status };
 }
 
 /* ---------- 確かめの一覧（足すだけ） ---------- */
@@ -425,6 +460,64 @@ const CHECKS = [
       return { ok, why: `閉じたあと筋の箱は${closed ? '隠れた' : '出たまま'} ／ 起こし直したあとの一覧: ${rowText.slice(0, 70)} ／ 開き直した筋 ${reopened.length} 枚（閉じる前と${reopened.join('｜') === steps.join('｜') ? '同じ' : '違う'}）・続きの札 ${cards.length} 枚 ／ 入力欄: ${value.replace(/\s+/g, ' ').slice(0, 90)}` };
     },
   },
+  {
+    id: 'ideas-feed-material-in-card',
+    what: '設定 → 拡張機能 でフィードを入れ、手元の fixture の RSS の URL を入れて「保存して取る」を押すと、取れた件数が出て、次に出す札の 1 枚目が見出しの語を材料にした札になる',
+    async run() {
+      const before = feedHits.ok;
+      const { note, status } = await saveFeedsInSettings([`${feedBase}/ok.xml`]);
+      const r = (await post('/api/ideas/receive', { seed: 11 })).body;
+      const first = (r.cards ?? [])[0] ?? {};
+      const ok = feedHits.ok > before && /見出し 1 件/.test(note) && status.some((t) => t.startsWith('取れた')) && first.material === FEED_WORD && (r.cards ?? []).length >= 3;
+      return { ok, why: `fixture への取得 ${feedHits.ok - before} 回 ／ 欄: ${note} ／ 様子: ${status.join('、')} ／ 1 枚目の材料: ${first.material ?? '（無い）'}（${first.text ?? ''}）` };
+    },
+  },
+  {
+    id: 'ideas-feed-source-shown',
+    what: 'パネルで「別の札を出す」を押すと、見出しを材料にした札に「フィードから:」の行が出て、題・URL・日付が並ぶ。「なぜ」を押さなくても見える',
+    async run() {
+      await panel().waitFor({ state: 'visible', timeout: 15_000 });
+      await page.click('.ideas-refresh');
+      await waitState('枚出しました');
+      const lines = await page.locator('.ideas-board > .idea-card > .idea-source').allInnerTexts();
+      await shot('ideas-feed-source.png');
+      const line = lines[0] ?? '';
+      const ok = lines.length === 1 && line.includes(FEED_TITLE) && line.includes('https://example.com/a1') && line.includes('2026-11-27');
+      return { ok, why: `出典の行 ${lines.length} 本: ${line}` };
+    },
+  },
+  {
+    id: 'ideas-feed-off-no-fetch',
+    what: 'フィードのチェックを外すと、取り直しを押しても fixture へ 1 度も取りに行かず、札に出典が付かない',
+    async run() {
+      await openExtensionSettings();
+      await page.locator('#ideasFeedOn').uncheck();
+      await page.waitForFunction(() => /切りました/.test(document.getElementById('ideasFeedNote')?.textContent ?? ''), null, { timeout: 15_000 });
+      await page.keyboard.press('Escape');
+      const before = feedHits.ok + feedHits.broken;
+      await post('/api/ideas/feeds_fetch', {});
+      const cards = (await post('/api/ideas/receive', { seed: 11 })).body.cards ?? [];
+      const hits = feedHits.ok + feedHits.broken - before;
+      const sourced = cards.filter((c) => c.source).length;
+      return { ok: hits === 0 && sourced === 0 && cards.length >= 3, why: `切ったあとの取得 ${hits} 回 ／ 出典の付いた札 ${sourced} 枚 ／ 札 ${cards.length} 枚` };
+    },
+  },
+  {
+    id: 'ideas-feed-unreachable-shows',
+    what: '取れない URL（fixture が 500 を返す）を入れて「保存して取る」を押すと、設定の欄とパネルに「取れなかった」が出て、札は手元のデータだけで出る（出典は付かない）',
+    async run() {
+      const { note, status } = await saveFeedsInSettings([`${feedBase}/broken.xml`]);
+      await panel().waitFor({ state: 'visible', timeout: 15_000 });
+      await page.click('.ideas-refresh');
+      await waitState('枚出しました');
+      const said = await page.locator('.ideas-state').innerText();
+      const n = await topCards().count();
+      const sources = await page.locator('.ideas-board > .idea-card > .idea-source').count();
+      await shot('ideas-feed-unreachable.png');
+      const ok = /取れなかった/.test(note) && status.some((t) => t.startsWith('取れなかった')) && /取れなかった/.test(said) && n >= 3 && sources === 0;
+      return { ok, why: `欄: ${note} ／ 様子: ${status.join('、')} ／ パネル: ${said} ／ 札 ${n} 枚・出典の行 ${sources} 本` };
+    },
+  },
 ];
 
 const results = [];
@@ -474,6 +567,7 @@ try {
   failed += 1;
 } finally {
   await browser?.close().catch(() => undefined);
+  feedServer.close();
   await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined);
   stopAll();
   try { setAutoFetch(autoFetchBefore); } catch { /* 設定を読めなかった回。変えていない */ }

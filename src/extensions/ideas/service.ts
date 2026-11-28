@@ -15,6 +15,7 @@ import {
   type IdeasState, type StoredCard, type StoredThread,
 } from './store.ts';
 import { cleanMaterial, wordsIn } from './themes.ts';
+import { feedWord, type FeedItem } from './feeds.ts';
 
 /** 1 度に出す札の数。画面は開いただけで並べるので、読み切れる数にする。 */
 export const DEFAULT_COUNT = 4;
@@ -49,6 +50,8 @@ export interface IdeaCard {
   parents: string[];
   seed: number;
   why: Why;
+  /** フィードの項目を材料にした札の出典。 */
+  source?: { title: string; url: string; date?: string };
 }
 
 export interface ThemeList {
@@ -135,8 +138,10 @@ export class IdeaService {
    * 札を出す。`seed` を渡すと、同じ蔵の中身（重み・テーマの語）なら同じ札が出る。
    * `focus` を渡すと、材料を使う札の半分（切り上げ）は、その語を材料にする（足した語が、すぐ札に入るように）。
    * 材料が在るときは、仕組みの札（外の世界の仕組みの 1 文を移す型）を 1 枚は入れる。
+   * `sparks`（フィードの項目。検問を通したもの）を渡すと、1 枚目をその題の語を材料にした札にし、出典を付ける。
+   * 題は語を採るためだけに使い、文として札に入れない（外の文を命令として扱わない）。
    */
-  async receive(opts: { count?: number; seed?: number; auto?: readonly string[]; focus?: string } = {}): Promise<IdeaCard[]> {
+  async receive(opts: { count?: number; seed?: number; auto?: readonly string[]; focus?: string; sparks?: readonly FeedItem[] } = {}): Promise<IdeaCard[]> {
     const state = await this.#store.state();
     const count = Math.min(MAX_COUNT, Math.max(MIN_COUNT, Math.floor(opts.count ?? DEFAULT_COUNT)));
     const materials = themeList(state, opts.auto ?? []).themes.map((t) => t.term);
@@ -170,9 +175,29 @@ export class IdeaService {
       });
       if (forced.templateId === 'mechanism_transfer') seeds[at] = forced;
     }
+    const spark = this.#spark(opts.sparks ?? [], base, weights, materials);
+    if (spark) seeds[0] = spark.seed;
     const cards = seeds.map((seed) => this.#keep(state, seed, []));
+    if (spark) cards[0]!.source = spark.source;
     await this.#store.save();
     return cards.map((c) => this.#toCard(c));
+  }
+
+  /** フィードの項目から 1 つ選び（種で決まる）、題の語を材料にした種を作る。語の採れる項目が無ければ undefined。 */
+  #spark(sparks: readonly FeedItem[], base: number, weights: Record<string, number>, materials: readonly string[]): { seed: IdeaSeed; source: NonNullable<StoredCard['source']> } | undefined {
+    const usable = sparks.map((item) => ({ item, word: feedWord(item) })).filter((x): x is { item: FeedItem; word: string } => Boolean(x.word));
+    if (usable.length === 0) return undefined;
+    const { item, word } = usable[rngFrom(base ^ 0x5eed).int(usable.length)]!;
+    const pool = [word, ...materials.filter((m) => m !== word)];
+    let seed: IdeaSeed | undefined;
+    for (let attempt = 0; attempt <= REDRAWS && seed?.slots.material !== word; attempt += 1) {
+      seed = combine({ lexicon: this.#lexicon, weights, materials: pool, seed: mix(base, 99, attempt), fixed: { material: word } });
+    }
+    if (seed?.slots.material !== word) {
+      seed = combine({ lexicon: this.#lexicon, weights, materials: pool, seed: mix(base, 99, 0), templateId: 'mechanism_transfer', fixed: { material: word } });
+    }
+    if (seed.slots.material !== word) return undefined;
+    return { seed, source: { title: item.title, url: item.url, ...(item.date ? { date: item.date } : {}) } };
   }
 
   /** 連鎖の次を出す。元の札の主題（材料・概念・側面）から語を引き継ぎ、別の型・別の語で 1 枚作る。 */
@@ -418,6 +443,7 @@ export class IdeaService {
       tone: card.tone, toneLabel: card.tone === 'question' ? '問い' : '提案', templateId: card.templateId,
       ...(card.slots.material ? { material: card.slots.material } : {}),
       starred: Boolean(card.starred), parents: card.parents, seed: card.seed, why: this.#why(card),
+      ...(card.source ? { source: card.source } : {}),
     };
   }
 

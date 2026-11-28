@@ -1413,6 +1413,10 @@ dialog.wide { width: min(46rem, 92vw); }
 .idea-why-box { border-top: 1px dashed var(--line); padding-top: var(--s2); font-size: .84rem; line-height: 1.6; display: flex; flex-direction: column; gap: var(--s1); overflow-wrap: anywhere; }
 .ext-row { display: grid; grid-template-columns: auto 1fr; column-gap: var(--s3); row-gap: 2px; align-items: baseline; margin-bottom: var(--s3); }
 .ext-row .ext-desc, .ext-row .ext-status { grid-column: 2; font-size: .84rem; }
+.ext-feeds { display: grid; gap: var(--s2); margin: 0 0 var(--s3) var(--s5, 24px); }
+.ext-feeds textarea { width: 100%; font: inherit; }
+.ext-feed-status { margin: 0; padding-left: 1.2em; font-size: .84rem; }
+.idea-source { font-size: .8rem; margin-top: 2px; overflow-wrap: anywhere; }
 .ideas-plant-row { display: flex; gap: var(--s2); align-items: center; }
 .ideas-thought-input { flex: 1 1 auto; min-width: 0; }
 .ideas-thread { border: 1px solid color-mix(in oklab, var(--accent) 45%, var(--line)); border-radius: var(--radius); padding: var(--s2) var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
