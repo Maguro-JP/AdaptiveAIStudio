@@ -2578,7 +2578,75 @@ function drawExtensions(list) {
     tick.onchange = () => void toggleExtension(e, tick);
     row.append(tick, name, desc, status);
     box.append(row);
+    if (e.id === 'ideas' && e.enabled) box.append(feedBox());
   }
+}
+
+/**
+ * アイデアの材料にするフィード（docs/IDEAS-DESIGN.md）。https の URL を 1 行に 1 本。既定は切。
+ * チェックを押すとその場で保存する。「保存して取る」で、保存してすぐ取り、URL ごとに取れたか・取れなかったかを出す。
+ * URL の欄は保存した中身に戻せる（「元に戻す」）。
+ */
+function feedBox() {
+  const wrap = Object.assign(document.createElement('div'), { className: 'ext-feeds', id: 'ideasFeeds' });
+  const on = Object.assign(document.createElement('input'), { type: 'checkbox', id: 'ideasFeedOn' });
+  const onLabel = Object.assign(document.createElement('label'), { textContent: 'フィード（RSS・Atom）の見出しを、アイデアの材料にする' });
+  onLabel.htmlFor = on.id;
+  const urls = Object.assign(document.createElement('textarea'), {
+    id: 'ideasFeedUrls', rows: 3, placeholder: 'https://example.com/feed.xml（1 行に 1 本。https だけ。10 本まで）',
+  });
+  urls.setAttribute('aria-label', 'フィードの URL（1 行に 1 本）');
+  const save = Object.assign(document.createElement('button'), { type: 'button', className: 'primary', id: 'ideasFeedSave', textContent: '保存して取る' });
+  const reset = Object.assign(document.createElement('button'), { type: 'button', id: 'ideasFeedReset', textContent: '元に戻す' });
+  const note = Object.assign(document.createElement('div'), { className: 'dim', id: 'ideasFeedNote' });
+  note.setAttribute('role', 'status');
+  const list = Object.assign(document.createElement('ul'), { className: 'ext-feed-status', id: 'ideasFeedStatus' });
+  let saved = { enabled: false, urls: [] };
+  const draw = (v) => {
+    saved = { enabled: Boolean(v.enabled), urls: v.urls ?? [] };
+    on.checked = saved.enabled;
+    urls.value = saved.urls.join('\n');
+    urls.disabled = !saved.enabled;
+    save.disabled = !saved.enabled;
+    list.replaceChildren(...(v.status ?? []).map((st) => Object.assign(document.createElement('li'), {
+      className: st.ok ? '' : 'repairs',
+      textContent: st.ok ? `取れた: ${st.url}（${st.items} 件${st.blocked ? `、検問で ${st.blocked} 件を捨てた` : ''}）` : `取れなかった: ${st.url}（${st.error ?? '理由が分かりません'}）`,
+    })));
+  };
+  const post = async (path, data, failText) => {
+    const r = await ask(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data ?? {}) }, failText);
+    if (!r || !r.ok) { note.textContent = r?.body?.error ?? failText; return undefined; }
+    return r.body;
+  };
+  on.onchange = async () => {
+    on.disabled = true;
+    const v = await post('/api/ideas/feeds', { enabled: on.checked }, '保存できませんでした');
+    on.disabled = false;
+    if (!v) { on.checked = saved.enabled; return; }
+    draw({ ...v, status: [] });
+    note.textContent = v.enabled ? 'フィードを入れました。URL を入れて「保存して取る」を押してください。' : 'フィードを切りました。取りに行かず、札にも使いません（URL は残っています）。';
+  };
+  save.onclick = async () => {
+    save.disabled = true;
+    note.textContent = '保存して、取っています…';
+    const list = urls.value.split('\n').map((x) => x.trim()).filter(Boolean);
+    const v = await post('/api/ideas/feeds', { urls: list }, '保存できませんでした');
+    if (!v) { save.disabled = false; return; }
+    const got = await post('/api/ideas/feeds_fetch', {}, '取れませんでした');
+    save.disabled = false;
+    if (!got) return;
+    draw(got);
+    const bad = (got.status ?? []).filter((x) => !x.ok).length;
+    note.textContent = bad > 0 ? `保存しました。${bad} 本は取れなかったので、札は取れた分と手元のデータで出します。` : `保存しました。見出し ${got.items} 件を材料にします。`;
+  };
+  reset.onclick = () => { urls.value = saved.urls.join('\n'); note.textContent = '保存してある URL に戻しました。'; };
+  const row = document.createElement('div');
+  row.append(on, onLabel);
+  const acts = document.createElement('div');
+  acts.append(save, reset);
+  wrap.append(row, urls, acts, note, list);
+  void getJson('/api/ideas/feeds').then(draw).catch(() => { note.textContent = 'フィードの設定を読めませんでした'; });
+  return wrap;
 }
 async function loadExtensions() {
   const r = await getJson('/api/extensions').catch(() => null);

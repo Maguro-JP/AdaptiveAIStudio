@@ -41,6 +41,8 @@ export interface StoredCard {
   starred?: boolean;
   /** 手元のモデルが磨いた文。元の文は `text` に残す。 */
   polished?: string;
+  /** フィードの項目を材料にした札の出典（題・URL・日付）。 */
+  source?: { title: string; url: string; date?: string };
 }
 
 /** 筋。利用者が置いた思いつき 1 行と、そこから選んで育てた札の流れ。 */
@@ -74,6 +76,12 @@ export function emptyState(): IdeasState {
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
+function sourceFrom(v: unknown): { source?: { title: string; url: string; date?: string } } {
+  const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  if (typeof o.title !== 'string' || typeof o.url !== 'string') return {};
+  return { source: { title: o.title.slice(0, 200), url: o.url.slice(0, 500), ...(typeof o.date === 'string' ? { date: o.date } : {}) } };
+}
+
 function cardFrom(v: unknown): StoredCard | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const o = v as Record<string, unknown>;
@@ -94,6 +102,7 @@ function cardFrom(v: unknown): StoredCard | undefined {
     createdAt: typeof o.createdAt === 'number' ? o.createdAt : 0,
     ...(o.starred === true ? { starred: true } : {}),
     ...(typeof o.polished === 'string' && o.polished ? { polished: o.polished } : {}),
+    ...(sourceFrom(o.source)),
   };
 }
 

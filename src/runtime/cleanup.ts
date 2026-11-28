@@ -106,6 +106,8 @@ export async function findRemovable(opts: {
    * 呼ぶ側が、設定を読んで渡す（ここは設定を読まない）。
    */
   offExtensions?: ReadonlyArray<{ name: string; dir: string }>;
+  /** 入っている拡張機能の、取り直せるキャッシュのファイル（アイデアのフィードの `feed-cache.json`）。消しても、次に取るときに戻る。 */
+  caches?: ReadonlyArray<{ name: string; path: string }>;
 } ): Promise<Removable[]> {
   const found: Removable[] = [];
   const now = opts.now ?? Date.now();
@@ -320,6 +322,11 @@ export async function findRemovable(opts: {
   for (const ext of opts.offExtensions ?? []) {
     if (!existsSync(ext.dir)) continue;
     found.push({ path: ext.dir, bytes: await sizeOf(ext.dir), why: `切ってある拡張機能「${ext.name}」のデータ（消すと、入れ直しても戻りません）` });
+  }
+
+  for (const cache of opts.caches ?? []) {
+    if (!existsSync(cache.path)) continue;
+    found.push({ path: cache.path, bytes: await sizeOf(cache.path), why: `${cache.name}（消しても、次に取るときに取り直します。設定の URL は残ります）` });
   }
 
   return found.sort((a, b) => b.bytes - a.bytes);

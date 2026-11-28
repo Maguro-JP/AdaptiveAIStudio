@@ -3928,6 +3928,11 @@ export const PANELS = {
       else if (card.parents?.length === 1) head.append(el('span', 'dim idea-from', '「もっと」で伸びた札'));
       if (card.best) head.append(el('span', 'chip idea-best', 'モデルのおすすめ'));
       const text = el('div', 'idea-text', card.showOriginal ? card.original : card.text);
+      // フィードの見出しを材料にした札は、出典（題・URL・日付）を札の上に出す。題は文字として出すだけ
+      const src = card.source ? el('div', 'dim idea-source') : undefined;
+      if (src) {
+        src.append(document.createTextNode('フィードから: '), linkify(card.source.url), document.createTextNode(`「${card.source.title}」${card.source.date ? `（${card.source.date.slice(0, 10)}）` : ''}`));
+      }
       const acts = el('div', 'idea-acts');
       const btn = (cls, label, title, run) => {
         const b = el('button', cls, label);
@@ -3953,7 +3958,7 @@ export const PANELS = {
       if (card.polished) {
         btn('ghost idea-original', card.showOriginal ? '磨いた文' : '元の文', '磨く前の文と、磨いた文を切り替えます', () => { card.showOriginal = !card.showOriginal; draw(); });
       }
-      node.append(head, text, acts);
+      node.append(head, text, ...(src ? [src] : []), acts);
       if (card.whyOpen) node.append(whyBox(card));
       for (const child of card.children ?? []) node.append(cardNode(child, depth + 1));
       return node;
@@ -4063,7 +4068,11 @@ export const PANELS = {
       if (!alive()) return;
       if (cards.length > 0 && !showSaved) { before.push(cards); if (before.length > 10) before.shift(); }
       showSaved = false;
-      show(r, note ?? { text: `${(r.cards ?? []).length} 枚出しました。` });
+      // フィードが入りで取れなかった URL があれば、そう言う（札は手元のデータだけで出ている）
+      const bad = (r.feeds?.enabled ? r.feeds.status ?? [] : []).filter((x) => !x.ok);
+      const feedNote = bad.length > 0 ? ` フィードは ${bad.length} 本取れなかったので、手元のデータで出しました。` : '';
+      const n = note ?? { text: `${(r.cards ?? []).length} 枚出しました。` };
+      show(r, { ...n, text: n.text + feedNote });
     };
 
     const addTheme = async (raw) => {
