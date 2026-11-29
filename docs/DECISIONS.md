@@ -14422,4 +14422,5 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 測った結果（`scripts/perf.mjs`、この機械（Linux、CPU だけ）・Qwen3-0.6B-Q4_K_M、3 回の中央値。前は f16、後は Q8_0）: 読み込みで増える RSS 8155MB → 4797MB、冷えた回の最初の 1 トークンまで 5690ms → 4092ms、温まった回 137ms → 117ms、tok/s 39.8 → 34.8（約 13% 落ちた）、補助の口で増える RSS 147MB → 96MB（KV の目安 112MB → 60MB）
 - 止める試験: `test/kv-cache-type.test.ts`（既定が Q8_0、両方の口に Q8_0 を渡す、f16 なら渡さない、計画と fitWindow が Q8_0 の大きさで数える）。既定を f16 に戻すと 4 件、計画の比を外すと 1 件落ちるのを見た。f16 の大きさを確かめていた既存の試験（perf-guards、placement、placement-options、inproc、large-integration、large-load、model-runtime-gaps）は、試験のモデルか InProcRuntime を `kvCacheType: 'f16'` に固定して、同じものを確かめ続ける
 - 確かめていないこと: 手元の `check-large.mjs` は、画面の段が時間切れで落ちた（Q8_0 で 3/13）。変える前の版（f16）でも同じ所で落ちたので、この環境の問題として扱った。答えが Q8_0 で変わるかは見ていない。本物の確かめは CI の `large`（Windows、9B）で行う。GPU、大きいモデル
+- 追記（2026-11-29）: CI の `large` で `large-escalates-when-pushed-back` だけ落ちた（12/13）。9B の答えも計画も変わっておらず、回した先の tiny-gguf（ヘッドの次元 8）で llama.cpp が「K cache type q8_0 with block size 32 does not divide n_embd_head_k=8」で context を作れなかった（node-llama-cpp 3.22.4 で再現）。K・V のヘッドの次元が 32 で割り切れないモデルだけ f16 にする（`kvCacheTypeFor`、計画の数え方も同じ型で）。試験 `test/kv-cache-type.test.ts`
 

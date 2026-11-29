@@ -156,6 +156,23 @@ export type KvCacheType = 'f16' | 'q8_0';
 export const DEFAULT_KV_CACHE_TYPE: KvCacheType = 'q8_0';
 /** f16 に対する大きさの比。Q8_0 は 32 要素を 34 バイト（f16 は 64 バイト）。 */
 export const KV_CACHE_RATIO: Record<KvCacheType, number> = { f16: 1, q8_0: 34 / 64 };
+/** Q8_0 の一つの塊の要素数。llama.cpp は、ヘッドの次元がこれで割り切れないと Q8_0 の KV を作れない。 */
+export const Q8_0_BLOCK = 32;
+/**
+ * そのモデルで実際に使う KV の型。望んだ型が Q8_0 でも、K・V のヘッドの次元が 32 で割り切れない
+ * なら f16 にする。llama.cpp は
+ * 「K cache type q8_0 with block size 32 does not divide n_embd_head_k=8」で context を作れず、答えが出ない。
+ */
+export function kvCacheTypeFor(want: KvCacheType, dims: { keyLength?: number; valueLength?: number; embeddingLength?: number; headCount?: number }): KvCacheType {
+  if (want !== 'q8_0') return want;
+  const even = dims.embeddingLength && dims.headCount ? dims.embeddingLength / dims.headCount : undefined;
+  const k = dims.keyLength && dims.keyLength > 0 ? dims.keyLength : even;
+  const v = dims.valueLength && dims.valueLength > 0 ? dims.valueLength : even;
+  // 次元が読めないときは望んだ型のまま（読めない GGUF は、型より前に読み込みで止まる）
+  if (k === undefined || v === undefined) return want;
+  const ok = (n: number) => Number.isInteger(n) && n > 0 && n % Q8_0_BLOCK === 0;
+  return ok(k) && ok(v) ? 'q8_0' : 'f16';
+}
 
 /** GGUF から読めないときの、層の数の見当。 */
 const GUESSED_LAYERS = 32;

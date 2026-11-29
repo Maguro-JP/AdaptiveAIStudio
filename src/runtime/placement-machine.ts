@@ -17,7 +17,7 @@ import { readFile, stat, statfs } from 'node:fs/promises';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import {
-  describePlacement, planPlacement, retryLadder, reportedRam,
+  DEFAULT_KV_CACHE_TYPE, describePlacement, kvCacheTypeFor, planPlacement, retryLadder, reportedRam,
   type LadderStep, type PlacementGpu, type PlacementMachine, type PlacementModel, type PlacementPlan, type PlacementWant,
 } from './placement.ts';
 
@@ -125,6 +125,7 @@ export async function placementModelOf(path: string, ref: string, sizeBytes?: nu
     const headDim = headDimOf(facts) ?? (facts.embeddingLength && facts.headCount ? Math.floor(facts.embeddingLength / facts.headCount) : undefined);
     const kvHeads = facts.headCountKv || facts.headCount;
     if (facts.layers && headDim && kvHeads) model.kvBytesPerToken = 2 * facts.layers * kvHeads * headDim * 2;
+    model.kvCacheType = kvCacheTypeFor(DEFAULT_KV_CACHE_TYPE, facts);
     // MoE は、1 トークンで使うエキスパートが一部だけ。エキスパートの外（注意・埋め込み）は毎回使うので、その分を 15% と見る（私の推測）
     if (facts.expertCount && facts.expertUsedCount && facts.expertCount > facts.expertUsedCount) {
       model.activeRatio = 0.15 + 0.85 * (facts.expertUsedCount / facts.expertCount);

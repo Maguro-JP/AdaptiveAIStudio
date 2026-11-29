@@ -99,3 +99,36 @@ test('設定で f16 に戻すと、KV の型を渡さない（ライブラリの
     await rt.shutdown();
   }
 });
+
+// ヘッドの次元が 32 で割り切れないモデルでは、llama.cpp が Q8_0 の KV を作れない
+// （「K cache type q8_0 with block size 32 does not divide n_embd_head_k=8」）。
+// CI の large で、tiny-gguf（次元 32・ヘッド 4 → 8）に回した頼みが答えを返さなかった。
+test('ヘッドの次元が 32 で割り切れないモデルは f16、割り切れるものは Q8_0', async () => {
+  const { kvCacheTypeFor } = await import('../src/runtime/placement.ts');
+  assert.equal(kvCacheTypeFor('q8_0', { embeddingLength: 32, headCount: 4 }), 'f16');
+  assert.equal(kvCacheTypeFor('q8_0', { keyLength: 80, valueLength: 80 }), 'f16');
+  assert.equal(kvCacheTypeFor('q8_0', { keyLength: 128, valueLength: 128 }), 'q8_0');
+  assert.equal(kvCacheTypeFor('q8_0', { embeddingLength: 4096, headCount: 32 }), 'q8_0');
+  assert.equal(kvCacheTypeFor('f16', { keyLength: 128, valueLength: 128 }), 'f16');
+});
+
+test('inproc は、ヘッドの次元が 8 の GGUF（tiny-gguf）には Q8_0 を渡さない（会話の口も補助の口も）', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = await tempDir('aas-kv-tiny-');
+  execFileSync(process.execPath, [join(import.meta.dirname, '..', 'scripts', 'tiny-gguf.mjs'), join(dir, 'tiny.gguf'), '--seed', '7'], { stdio: 'pipe' });
+  const { load, contexts } = fakeLib();
+  const logs: string[] = [];
+  const rt = new InProcRuntime({ modelsDir: dir, port: 0, load, sequences: 1, contextSize: 4096, onLog: (l: string) => logs.push(l) });
+  try {
+    const { baseUrl } = await rt.ensureLoaded('tiny.gguf');
+    await askAux(baseUrl, 'tiny.gguf');
+    assert.equal(contexts.length, 2);
+    for (const c of contexts) {
+      assert.equal('experimentalKvCacheKeyType' in c, false, JSON.stringify(c));
+      assert.equal('experimentalKvCacheValueType' in c, false);
+    }
+    assert.ok(logs.some((l) => l.includes('KV は f16 で持ちます')), logs.join('\n'));
+  } finally {
+    await rt.shutdown();
+  }
+});

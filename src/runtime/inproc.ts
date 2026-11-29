@@ -36,7 +36,7 @@ import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPrior
 import { findRunaway, runawayNote } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
 import {
-  DEFAULT_KV_CACHE_TYPE, KV_CACHE_RATIO, describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
+  DEFAULT_KV_CACHE_TYPE, KV_CACHE_RATIO, kvCacheTypeFor, describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
   type KvCacheType, type LadderStep, type PlacementMachine, type PlacementModel, type PlacementPlan,
 } from './placement.ts';
 import { chosenOption } from './placement-choice.ts';
@@ -786,6 +786,19 @@ export class InProcRuntime implements LocalRuntime {
   #switching: Promise<void> = Promise.resolve();
   /** KV の型。既定 Q8_0。設定 runtime.kvCacheType で f16 に戻せる。 */
   get #kvType(): KvCacheType { return this.#opts.kvCacheType ?? DEFAULT_KV_CACHE_TYPE; }
+  /** モデルごとに実際に使う KV の型（ヘッドの次元が 32 で割り切れないモデルは f16）。 */
+  readonly #kvTypes = new Map<string, KvCacheType>();
+  async #kvTypeOf(ref: string): Promise<KvCacheType> {
+    const want = this.#kvType;
+    if (want === 'f16') return want;
+    const known = this.#kvTypes.get(ref);
+    if (known) return known;
+    const facts = await readGguf(modelPath(this.#opts.modelsDir, ref)).then(extractFacts).catch(() => undefined);
+    const type = facts ? kvCacheTypeFor(want, facts) : want;
+    if (type !== want) this.#opts.onLog?.(`${ref}: ヘッドの次元が 32 で割り切れないので、KV は f16 で持ちます（Q8_0 では context を作れません）`);
+    this.#kvTypes.set(ref, type);
+    return type;
+  }
   /**
    * ライブラリの本体（`getLlama` の結果）と、選ばれた backend。**一度だけ作る。**
    * モデルごとに作ると、backend の初期化（CUDA なら数秒）を毎回やり直す。
@@ -969,7 +982,8 @@ export class InProcRuntime implements LocalRuntime {
       ...(backend.cpu?.cores ? { cores: backend.cpu.cores } : {}),
     });
     const facts = await placementModelOf(at, ref);
-    facts.kvCacheType = this.#kvType;
+    const kvType = await this.#kvTypeOf(ref);
+    facts.kvCacheType = kvType;
     // コンテキストウィンドウを利用者が決めたなら、縮めない（本人の選択）。モデルの長さでも切らない
     const fixed = this.#opts.contextSize;
     if (fixed) facts.trainedContext = Math.max(facts.trainedContext ?? 0, fixed);
@@ -1089,7 +1103,7 @@ export class InProcRuntime implements LocalRuntime {
         contextSize: plan.contextSize, sequences: plan.sequences,
         ...(plan.batchSize !== usual ? { batchSize: plan.batchSize } : {}),
         ...(plan.ignoreMemorySafetyChecks ? { ignoreMemorySafetyChecks: true } : {}),
-        ...kvCacheOptions(this.#kvType),
+        ...kvCacheOptions(kvType),
       });
       return { model, context, plan };
     };
@@ -1219,10 +1233,11 @@ export class InProcRuntime implements LocalRuntime {
     const size = Math.min(window, Math.max(0, Math.floor(this.#opts.auxWindow ?? AUX_WINDOW)));
     if (size <= 0) return undefined;
     let context: Awaited<ReturnType<typeof model.createContext>> | undefined;
+    const kvType = await this.#kvTypeOf(ref);
     try {
-      context = await model.createContext({ contextSize: size, sequences: 1, ...kvCacheOptions(this.#kvType) });
+      context = await model.createContext({ contextSize: size, sequences: 1, ...kvCacheOptions(kvType) });
       const lane = new lib.LlamaChatSession({ contextSequence: context.getSequence() }) as ChatLane;
-      const kv = kvBytesPerToken && kvBytesPerToken > 0 ? `・KV の目安 ${Math.max(1, Math.round((kvBytesPerToken * KV_CACHE_RATIO[this.#kvType] * size) / 1024 ** 2))}MB` : '';
+      const kv = kvBytesPerToken && kvBytesPerToken > 0 ? `・KV の目安 ${Math.max(1, Math.round((kvBytesPerToken * KV_CACHE_RATIO[kvType] * size) / 1024 ** 2))}MB` : '';
       this.#opts.onLog?.(`${ref}: 補助の口を開きました（コンテキストウィンドウ ${size}${kv}）。補助の呼び出しは、会話の続きを上書きしません`);
       return { context, lanes: new LanePool([lane]), window: size };
     } catch (e) {
@@ -1275,7 +1290,7 @@ export class InProcRuntime implements LocalRuntime {
           ...(weightBytes !== undefined ? { weightBytes } : {}),
           ramBytes: onVram ? backend.vramBytes : reportedRam(totalmem()),
           sequences: wanted,
-          kvCacheType: this.#kvType,
+          kvCacheType: kvCacheTypeFor(this.#kvType, facts),
         });
         const where = onVram ? `。KV は VRAM（${(backend.vramBytes / 1024 ** 3).toFixed(1)}GB）で数えました` : '';
         this.#opts.onLog?.(fit.why
