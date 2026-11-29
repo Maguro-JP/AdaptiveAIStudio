@@ -8,8 +8,9 @@
 import { inspectInbound } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
 import { builtinModules } from 'node:module';
-import { setDefaultResultOrder } from 'node:dns';
-import { setDefaultAutoSelectFamily } from 'node:net';
+import { lookup as dnsLookup } from 'node:dns';
+import { request as httpsRequest } from 'node:https';
+import { request as httpRequest } from 'node:http';
 import { checkHost } from '../agent/tools/network.ts';
 import type { KnowledgeEntry, KnowledgeShelf } from './knowledge.ts';
 
@@ -192,36 +193,60 @@ function weatherWord(code: number): string {
   return '雷雨';
 }
 
+type LookupFn = typeof dnsLookup;
+/**
+ * IPv4 を先に返す lookup。その接続にだけ渡す（プロセス全体の DNS の既定は変えない）。
+ * Windows のランナーで、確かめの側（IPv4 を先に引く）は Open-Meteo を取れたのに、本体だけが 3 回とも
+ * `fetch failed` になった（run 46239178171）。
+ */
+export function ipv4FirstLookup(base: LookupFn = dnsLookup): LookupFn {
+  return ((host: string, opts: unknown, cb: unknown) => {
+    const o = typeof opts === 'object' && opts !== null ? opts : typeof opts === 'number' ? { family: opts } : {};
+    const done = (typeof opts === 'function' ? opts : cb) as never;
+    return (base as unknown as (h: string, o: object, c: never) => void)(host, { ...o, order: 'ipv4first' }, done);
+  }) as unknown as LookupFn;
+}
+
+/** その接続だけの設定。IPv4 を先に引き、IPv6 で詰まれば切り替える（`autoSelectFamily`）。 */
+export function ipv4FirstConnect(base?: LookupFn): { autoSelectFamily: true; lookup: LookupFn } {
+  return { autoSelectFamily: true, lookup: ipv4FirstLookup(base) };
+}
+
+/** 天気の取得に使う GET。Node の http(s) に、その接続だけの `ipv4FirstConnect` を渡す。 */
+export const ipv4FirstFetch = ((input: string | URL, init: RequestInit = {}): Promise<Response> => new Promise((resolve, reject) => {
+  const url = new URL(String(input));
+  const req = (url.protocol === 'http:' ? httpRequest : httpsRequest)(url, {
+    method: init.method ?? 'GET', headers: init.headers as Record<string, string> | undefined,
+    signal: init.signal ?? undefined, ...ipv4FirstConnect(),
+  }, (res) => {
+    const chunks: Buffer[] = [];
+    res.on('data', (c: Buffer) => chunks.push(c));
+    res.on('error', reject);
+    res.on('end', () => {
+      const status = res.statusCode ?? 0;
+      if (init.redirect === 'error' && status >= 300 && status < 400) { reject(new TypeError('fetch failed: redirect')); return; }
+      resolve(new Response(status === 204 || status === 304 ? null : Buffer.concat(chunks), { status }));
+    });
+  });
+  req.on('error', reject);
+  req.end();
+})) as typeof fetch;
+
 /**
  * 天気。Open-Meteo（鍵が要らない）。場所の名前を緯度経度にし、日ごとの予報から指定の日を取る。日本時間で日を切る。
  * 今の事実なので、蔵に残さない（`ephemeral`）。
  */
-let ipv4Set = false;
-/**
- * 外へ取りに行く前に、IPv4 を先に引き、IPv6 で詰まったら IPv4 へ切り替える（`autoSelectFamily`）。
- * Windows のランナーで、確かめの側（IPv4 を先に引く）は Open-Meteo を取れたのに、本体だけが 3 回とも
- * `fetch failed` になった（run 46239178171）。確かめの側の `preferIpv4`（scripts/work-judge.mjs）と同じ設定。
- */
-export function preferIpv4(): boolean {
-  if (ipv4Set) return false;
-  ipv4Set = true;
-  setDefaultResultOrder('ipv4first');
-  setDefaultAutoSelectFamily(true);
-  return true;
-}
-
 export class WeatherSource implements KnowledgeSource {
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
   readonly #location: () => string;
   constructor(opts: { fetchImpl?: typeof fetch; timeoutMs?: number; location?: () => string } = {}) {
-    this.#fetch = opts.fetchImpl ?? fetch;
+    this.#fetch = opts.fetchImpl ?? ipv4FirstFetch;
     this.#timeoutMs = opts.timeoutMs ?? 8000;
     this.#location = opts.location ?? (() => DEFAULT_LOCATION);
   }
 
   async #get(url: string, signal: AbortSignal, timeoutMs = this.#timeoutMs): Promise<unknown> {
-    preferIpv4();
     checkHost(url, new Set(SOURCE_ALLOWED_HOSTS));
     const res = await this.#fetch(url, {
       method: 'GET', credentials: 'omit', redirect: 'error',

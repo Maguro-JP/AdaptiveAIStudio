@@ -14480,3 +14480,4 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 ## 2026-11-29  本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
 
 - 決めたこと: 本体の `WeatherSource` も、取りに行く前に `dns.setDefaultResultOrder('ipv4first')` と `net.setDefaultAutoSelectFamily(true)` を入れる（`preferIpv4`、`src/core/knowledge-source.ts`。確かめの側の `scripts/work-judge.mjs` と同じ設定）。ブロックの画面は、向きの PUT を `S.dirSaving` に持ち、動かすときに「動かしています…」を出してから待つ（`src/ui/web/blocks.js`）。理由: run 46239178171 の `blocks / Windows` で、確かめの側は予報を取れたのに本体だけが `fetch failed` になった。`blocks-direction-same-output` は、ltr を押した後に読んだ覚えた向きが wrap のまま（PUT の前に読んだ）だった。確かめていないこと: Windows の回線で IPv6 が詰まっていたのか、この直しで Windows の CI が通るか
+- 直したこと: プロセス全体の既定を変えると MCP・モデルの取得・スマホの LAN の口・ほかの知識の取得にも効くため、`preferIpv4` をやめ、天気の取得の接続にだけ `autoSelectFamily: true` と `order: 'ipv4first'` の lookup を渡す（`ipv4FirstFetch`、Node の `node:https`。Node 22 の組み込みの undici は `Agent` を公開していないため）。
