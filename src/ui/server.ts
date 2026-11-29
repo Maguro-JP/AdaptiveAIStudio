@@ -11,7 +11,7 @@
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
 import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
-import { innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
+import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
 import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
@@ -2277,7 +2277,8 @@ export class UiServer {
       const place = typeof body.place === 'string' && body.place.trim() ? body.place.trim().slice(0, 60) : (this.#opts.config.location ?? DEFAULT_LOCATION);
       const day = body.day === 0 ? '今日' : body.day === 2 ? 'あさって' : '明日';
       try {
-        const got = await new WeatherSource({ location: () => place }).fetch(`${day}の${place}の天気`, AbortSignal.timeout(15_000));
+        // 会話と同じく、取り直すたびに時間切れを延ばす（8・16・32 秒）。全体は画面が待てる 1 分の内に収める
+        const got = await fetchLiveWithRetry(new WeatherSource({ location: () => place }), `${day}の${place}の天気`, AbortSignal.timeout(58_000));
         if (!got) return send(res, 200, { error: '天気を取れませんでした（予報が返りませんでした）' });
         const word = /天気は([^、（]+)/.exec(got.answer)?.[1] ?? '';
         return send(res, 200, { text: got.answer, rain: /雨|雪/.test(word) });

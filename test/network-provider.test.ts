@@ -115,3 +115,34 @@ describe('候補の並び', { timeout: 120_000 }, () => {
     }
   });
 });
+
+test('ブロックの「天気を取る」も、取り直すたびに時間切れを 2 倍にして、3 回目で取れれば返す', async () => {
+  const { fetchLiveWithRetry } = await import('../src/core/network-provider.ts');
+  const seen: (number | undefined)[] = [];
+  const source = {
+    async fetch(_q: string, _s: AbortSignal, opts?: { timeoutMs?: number }) {
+      seen.push(opts?.timeoutMs);
+      if (seen.length < 3) throw new Error('The operation was aborted due to timeout');
+      return { answer: '明日の東京の天気は晴れ', sourceUrl: 'https://example.test/' };
+    },
+  };
+  const got = await fetchLiveWithRetry(source as never, '明日の東京の天気', new AbortController().signal, 10);
+  assert.equal(got?.answer, '明日の東京の天気は晴れ');
+  assert.deepEqual(seen, [10, 20, 40]);
+});
+
+test('ブロックの「天気を取る」は、3 回とも落ちたら最後の失敗を投げる', async () => {
+  const { fetchLiveWithRetry } = await import('../src/core/network-provider.ts');
+  let n = 0;
+  const source = { async fetch() { n += 1; throw new Error(`timeout ${n}`); } };
+  await assert.rejects(fetchLiveWithRetry(source as never, 'q', new AbortController().signal, 1), /timeout 3/);
+});
+
+test('画面の /api/blocks/weather は、取り直しのある fetchLiveWithRetry を通して取る', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/ui/server.ts', import.meta.url), 'utf8');
+  const at = src.indexOf("path === '/api/blocks/weather'");
+  const body = src.slice(at, src.indexOf("path === '/api/blocks/ask'", at));
+  assert.match(body, /fetchLiveWithRetry\(/);
+  assert.doesNotMatch(body, /\)\.fetch\(/);
+});

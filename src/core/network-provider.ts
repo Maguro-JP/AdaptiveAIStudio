@@ -17,7 +17,7 @@ import type { ChatProvider, HealthStatus, ModelDescriptor, ProviderChunk, Provid
 import { ChatOrchestrator, type ChatEvent, type ChatInput } from './orchestrator.ts';
 import type { ProviderRegistry } from './registry.ts';
 import { KnowledgeShelf, knowledgeBlock, type KnowledgeEntry } from './knowledge.ts';
-import { gather, isLiveQuestion, type KnowledgeSource } from './knowledge-source.ts';
+import { gather, isLiveQuestion, type Fetched, type KnowledgeSource } from './knowledge-source.ts';
 import type { Inspector } from '../harness/inspector.ts';
 import { arithmeticBlock } from './arithmetic.ts';
 import {
@@ -189,6 +189,32 @@ export const LIVE_FETCH_TRIES = 3;
  * 「明日の東京の天気は?」で 8 秒の時間切れが 6 回続き、約 1 分後の「明日の天気は?」は 1 秒で取れた）。
  */
 export const LIVE_FETCH_TIMEOUT_MS = 8000;
+
+/** `i` 回目（0 から）の取得の時間切れ。会話とブロックの「天気を取る」が同じ延ばし方を使う。 */
+export function liveTimeoutAt(i: number, firstMs: number = LIVE_FETCH_TIMEOUT_MS): number {
+  return firstMs * 2 ** i;
+}
+
+/**
+ * ブロックの「天気を取る」の取得。会話と同じく `LIVE_FETCH_TRIES` 回まで、取り直すたびに時間切れを 2 倍にする
+ * （Windows のランナーで、一度の 15 秒の時間切れで止まった。run 46234556618）。投げられた失敗も、返らなかったも取り直す。
+ * 最後の失敗は投げる（画面に理由を出すため）。
+ */
+export async function fetchLiveWithRetry(source: KnowledgeSource, question: string, signal: AbortSignal, firstMs: number = LIVE_FETCH_TIMEOUT_MS): Promise<Fetched | undefined> {
+  let last: unknown;
+  for (let i = 0; i < LIVE_FETCH_TRIES; i++) {
+    if (signal.aborted) break;
+    try {
+      const got = await source.fetch(question, signal, { timeoutMs: liveTimeoutAt(i, firstMs) });
+      if (got) return got;
+      last = undefined;
+    } catch (e) {
+      last = e;
+    }
+  }
+  if (last !== undefined) throw last;
+  return undefined;
+}
 
 export class NetworkProvider implements ChatProvider {
   readonly id = NETWORK_PROVIDER_ID;
@@ -437,7 +463,7 @@ export class NetworkProvider implements ChatProvider {
     for (let i = 0; i < LIVE_FETCH_TRIES; i++) {
       if (signal.aborted) return undefined;
       // 取り直すたびに時間切れを延ばす（遅い回線で、同じ長さのまま落ち続けないように）
-      const timeoutMs = this.#liveTimeoutMs * 2 ** i;
+      const timeoutMs = liveTimeoutAt(i, this.#liveTimeoutMs);
       const got = await gather(question, this.#source!, this.#shelf, signal, { timeoutMs, ...(this.#inspector ? { inspector: this.#inspector } : {}) })
         .catch((err: unknown) => ({ status: 'failed' as const, reason: errorText(err) }));
       if (got.status === 'stored') {

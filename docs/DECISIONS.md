@@ -157,6 +157,7 @@
 - 今の事実の取り直しで時間切れを 8・16・32 秒と延ばす
 - 作業の頼みで、ツールの後の空の返事を押し戻す
 - edit_file の replace に混ざった引数（all と空の edits）を書き込まない
+- ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14470,3 +14471,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 ## 2026-11-29  edit_file の replace に混ざった引数（all と空の edits）を書き込まない
 
 - 決めたこと: replace が文の終わり（; か }）の後ろに引数の名前と値の組（all・edits・find・replace・path）を 2 つ以上並べて終わるとき、混ざりと読み、前に置き換えた後の文字があればそれだけを当て、無ければ書かずに「引数が混ざっています」と返す（`leakedArgs`、`src/agent/tools/fs.ts`）。理由: run 46229831694 の user / Windows（task-fix-calc）で、モデルが `replace: "return a + b; all: true, edits: []"` を渡し、今までの確かめ（引用符つきの find が要る、all で終わる形だけ）をすり抜けて calc.js が構文から壊れた。会話の記録では、引数は JSON として正しく読めていて、崩れていたのはモデルが出した replace の値そのもの（解釈する側の寛容さや new_string の終わりの取り違えではない）。確かめていないこと: inproc の文法や押し戻しがこの崩れを招いたか、Windows の CI で通るか。試験 `test/edit-file.test.ts`
+
+## 2026-11-29  ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
+
+- 決めたこと: 画面の `/api/blocks/weather` を、一度の取得（全体 15 秒）から、会話と同じ 3 回・8・16・32 秒の取り直し（`fetchLiveWithRetry`、`liveTimeoutAt`、`src/core/network-provider.ts`）に替える。全体は確かめが待つ 60 秒の内の 58 秒で切る（私の推測で決めた値）。理由: run 46234556618 の `blocks / Windows` で、ブロックの「天気を取る」が一度の時間切れで止まった。確かめていないこと: 延ばした時間で Windows の CI が通るか
