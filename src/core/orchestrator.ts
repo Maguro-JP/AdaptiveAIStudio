@@ -34,6 +34,8 @@ export interface ChatInput {
   priority?: Priority;
   /** 補助の呼び出し（会話の続きではない）。provider へそのまま渡す。 */
   aux?: boolean;
+  /** 答えの形（JSON Schema）。provider へそのまま渡す。 */
+  jsonSchema?: Record<string, unknown>;
 }
 
 /** 待つ。止めるボタン（signal）で抜ける。抜けた後は、呼ぶ側が `signal.aborted` を見て終わる。 */
@@ -154,7 +156,8 @@ export class ChatOrchestrator {
               temperature: input.temperature, maxTokens: input.maxTokens,
               tools: input.tools,
               ...(input.priority !== undefined ? { priority: input.priority } : {}),
-              ...(input.aux ? { aux: true } : {}) },
+              ...(input.aux ? { aux: true } : {}),
+              ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : {}) },
             signal,
           )) {
             if (chunk.type === 'text') {

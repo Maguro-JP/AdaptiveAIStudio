@@ -2224,6 +2224,7 @@ const DIR_NOTES = {
 async function loadCfg() {
   // 回す先は、選んであるモデルで変わる。一覧を読み直すたびに、こちらも読み直す
   void loadEscalate();
+  void loadAbilities();
   // 返ってくるまでの間、空欄のまま黙らない。**読んでいることを出す。**
   $('cfgNote').style.whiteSpace = 'pre-line';
   $('cfgNote').textContent = '読んでいます…';
@@ -2312,6 +2313,7 @@ async function loadCfg() {
       + (m.tooBig ? '　⚠ この機械の記憶に載りません' : '')
       // メモリより大きくても入るものは、どう動くかを言う（快適なものには何も足さない）
       + (!m.tooBig && m.fitLabel && m.fit !== 'comfortable' ? `　${m.fitLabel}` : '')
+      + suitsText(m)
       + (m.notGguf ? '　⚠ GGUF ではありません（中身が別物）' : '');
     // どれを使うかを、ここで決められる。決めなければ最初の一つ。
     const use = document.createElement('button');
@@ -2366,6 +2368,17 @@ async function loadCfg() {
   }
 }
 
+/**
+ * この PC に合うか（速いメモリの VRAM と RAM に丸ごと入る）を一言で。合う中でいちばん大きいものは勧め。
+ * SSD から読むものは、待ちが増えることを言う（DECISIONS 2026-11-28）。
+ */
+function suitsText(m) {
+  if (m.recommended) return '　★ この PC に合う中でいちばん大きい（勧め）';
+  if (m.suits) return '　✓ この PC に合う';
+  if (m.fit === 'ssd') return '　速いメモリに入り切らず、待ちが増えます';
+  return '';
+}
+
 /** 取ってこられるものを並べる。一覧は必ず古くなるので、名前も直に打てる。 */
 async function loadCatalog() {
   const d = await getJson('/api/models').catch(() => null);
@@ -2375,7 +2388,7 @@ async function loadCatalog() {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
     // この PC での具合を先に言う（選んでから「入りません」にしない）
-    o.textContent = `${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.note}）`;
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {
@@ -2855,6 +2868,46 @@ $('escalateOn').onchange = async () => {
   }
   showEscalate(r.body);
 };
+/**
+ * 足しの力の入り切り。1 つずつチェックで切り替え、その場で保存して結果を言う。保存できなければ押す前に戻す。
+ * 批評は、大きいモデルが無いと動かないので、そのときは理由を添える。
+ */
+function showAbilities(r) {
+  const box = $('abilityList');
+  box.replaceChildren();
+  for (const a of r.abilities ?? []) {
+    const label = document.createElement('label');
+    label.className = 'field-row';
+    const box1 = document.createElement('input');
+    box1.type = 'checkbox';
+    box1.checked = a.enabled;
+    box1.onchange = async () => {
+      const want = box1.checked;
+      box1.disabled = true;
+      const res = await ask('/api/abilities', {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, enabled: want }),
+      }, '保存できませんでした');
+      box1.disabled = false;
+      if (!res || !res.ok) {
+        box1.checked = !want;
+        $('abilityStatus').textContent = res?.body?.error ?? '保存できませんでした';
+        return;
+      }
+      showAbilities(res.body);
+      $('abilityStatus').textContent = `${want ? '入れました' : '切りました'}: ${a.label}`;
+    };
+    const span = document.createElement('span');
+    span.textContent = a.label
+      + (a.id === 'critique' && a.enabled && !r.critic?.ready ? `（いまは批評しません: ${r.critic?.why || '大きいモデルがありません'}）` : '')
+      + (a.id === 'critique' && r.critic?.ready ? `（批評する: ${r.critic.label}）` : '');
+    label.append(box1, span);
+    box.append(label);
+  }
+}
+async function loadAbilities() {
+  const r = await getJson('/api/abilities').catch(() => null);
+  if (r) showAbilities(r);
+}
 $('locationSave').onclick = () => void saveLocationNow();
 $('locationInput').addEventListener('keydown', (e) => { if (isPlainEnter(e)) { e.preventDefault(); void saveLocationNow(); } });
 
