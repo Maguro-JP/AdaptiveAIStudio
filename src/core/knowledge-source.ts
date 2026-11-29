@@ -8,6 +8,8 @@
 import { inspectInbound } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
 import { builtinModules } from 'node:module';
+import { setDefaultResultOrder } from 'node:dns';
+import { setDefaultAutoSelectFamily } from 'node:net';
 import { checkHost } from '../agent/tools/network.ts';
 import type { KnowledgeEntry, KnowledgeShelf } from './knowledge.ts';
 
@@ -194,6 +196,20 @@ function weatherWord(code: number): string {
  * 天気。Open-Meteo（鍵が要らない）。場所の名前を緯度経度にし、日ごとの予報から指定の日を取る。日本時間で日を切る。
  * 今の事実なので、蔵に残さない（`ephemeral`）。
  */
+let ipv4Set = false;
+/**
+ * 外へ取りに行く前に、IPv4 を先に引き、IPv6 で詰まったら IPv4 へ切り替える（`autoSelectFamily`）。
+ * Windows のランナーで、確かめの側（IPv4 を先に引く）は Open-Meteo を取れたのに、本体だけが 3 回とも
+ * `fetch failed` になった（run 46239178171）。確かめの側の `preferIpv4`（scripts/work-judge.mjs）と同じ設定。
+ */
+export function preferIpv4(): boolean {
+  if (ipv4Set) return false;
+  ipv4Set = true;
+  setDefaultResultOrder('ipv4first');
+  setDefaultAutoSelectFamily(true);
+  return true;
+}
+
 export class WeatherSource implements KnowledgeSource {
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
@@ -205,6 +221,7 @@ export class WeatherSource implements KnowledgeSource {
   }
 
   async #get(url: string, signal: AbortSignal, timeoutMs = this.#timeoutMs): Promise<unknown> {
+    preferIpv4();
     checkHost(url, new Set(SOURCE_ALLOWED_HOSTS));
     const res = await this.#fetch(url, {
       method: 'GET', credentials: 'omit', redirect: 'error',

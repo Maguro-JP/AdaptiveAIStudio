@@ -158,6 +158,7 @@
 - 作業の頼みで、ツールの後の空の返事を押し戻す
 - edit_file の replace に混ざった引数（all と空の edits）を書き込まない
 - ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
+- 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14475,3 +14476,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 ## 2026-11-29  ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 
 - 決めたこと: 画面の `/api/blocks/weather` を、一度の取得（全体 15 秒）から、会話と同じ 3 回・8・16・32 秒の取り直し（`fetchLiveWithRetry`、`liveTimeoutAt`、`src/core/network-provider.ts`）に替える。全体は確かめが待つ 60 秒の内の 58 秒で切る（私の推測で決めた値）。理由: run 46234556618 の `blocks / Windows` で、ブロックの「天気を取る」が一度の時間切れで止まった。確かめていないこと: 延ばした時間で Windows の CI が通るか
+
+## 2026-11-29  本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
+
+- 決めたこと: 本体の `WeatherSource` も、取りに行く前に `dns.setDefaultResultOrder('ipv4first')` と `net.setDefaultAutoSelectFamily(true)` を入れる（`preferIpv4`、`src/core/knowledge-source.ts`。確かめの側の `scripts/work-judge.mjs` と同じ設定）。ブロックの画面は、向きの PUT を `S.dirSaving` に持ち、動かすときに「動かしています…」を出してから待つ（`src/ui/web/blocks.js`）。理由: run 46239178171 の `blocks / Windows` で、確かめの側は予報を取れたのに本体だけが `fetch failed` になった。`blocks-direction-same-output` は、ltr を押した後に読んだ覚えた向きが wrap のまま（PUT の前に読んだ）だった。確かめていないこと: Windows の回線で IPv6 が詰まっていたのか、この直しで Windows の CI が通るか

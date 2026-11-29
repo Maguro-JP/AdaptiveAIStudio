@@ -146,3 +146,22 @@ test('画面の /api/blocks/weather は、取り直しのある fetchLiveWithRet
   assert.match(body, /fetchLiveWithRetry\(/);
   assert.doesNotMatch(body, /\)\.fetch\(/);
 });
+
+test('天気を取る前に、IPv4 を先に引き、IPv6 で詰まれば切り替える設定を入れる（確かめの側と同じ）', async () => {
+  const { WeatherSource } = await import('../src/core/knowledge-source.ts');
+  const net = await import('node:net');
+  const dns = await import('node:dns');
+  net.setDefaultAutoSelectFamily(false);
+  const source = new WeatherSource({ fetchImpl: (async () => { throw new Error('fetch failed'); }) as never });
+  await source.forecast('東京', 1, new AbortController().signal).catch(() => undefined);
+  assert.equal(net.getDefaultAutoSelectFamily(), true);
+  assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+});
+
+test('ブロックの画面は、向きを覚え終えてから動かす（動かした後に読む覚えた向きが、今の向きに揃う）', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/ui/web/blocks.js', import.meta.url), 'utf8');
+  const run = src.slice(src.indexOf('async function runNow'), src.indexOf('const got = S.view', src.indexOf('async function runNow')));
+  assert.match(run, /動かしています…[\s\S]*await S\.dirSaving/);
+  assert.match(src, /S\.dirSaving = api\('\/api\/blocks\/direction', \{ method: 'PUT'/);
+});

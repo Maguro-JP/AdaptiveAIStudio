@@ -833,6 +833,7 @@ async function runNow(why = '', opts = {}) {
   S.seen.clear();
   S.failed = undefined;
   $('runState').textContent = `${why ? `${why}、` : ''}動かしています…`;
+  await S.dirSaving;
   const t0 = performance.now();
   const got = S.view !== 'graph' ? await runWorkflow(S.workflow, runtime) : await run(S.graph, runtime);
   const ms = Math.round(performance.now() - t0);
@@ -923,7 +924,8 @@ async function setDir(d, save = true) {
   d = normalizeDirection(d);
   if (!d) return;
   S.dir = d;
-  if (save) await api('/api/blocks/direction', { method: 'PUT', body: JSON.stringify({ direction: d }) }).catch(() => undefined);
+  // 覚えるのを待てるように持っておく（動かす・読み直す前に、覚えた向きが今の向きに揃う）
+  if (save) { S.dirSaving = api('/api/blocks/direction', { method: 'PUT', body: JSON.stringify({ direction: d }) }).catch(() => undefined); await S.dirSaving; }
   renderAll();
 }
 
