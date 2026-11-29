@@ -52,6 +52,22 @@ describe('一部だけ差し替える', () => {
     });
   }
 
+  test('末尾に all と空の edits が混ざった形（Windows の check-user、5f68925 の引数そのまま）は、混ざる前までを当てる', async () => {
+    const { root, path } = await fixture('function add(a, b) {\n  return a - b;\n}\nconsole.log(add(2, 3));\n', 'calc.js');
+    const r = await editFileTool.run({
+      path, find: 'return a - b;', replace: 'return a + b; all: true, edits: []', all: true, edits: [],
+    }, await ctxAt(root));
+    assert.equal(r.isError, undefined, r.content);
+    assert.equal(await readFile(join(root, path), 'utf8'), 'function add(a, b) {\n  return a + b;\n}\nconsole.log(add(2, 3));\n');
+  });
+
+  test('普通のコードの { path: …, all: true } は混ざりと読まない', async () => {
+    const { root, path } = await fixture('const o = 1;\n', 'o.js');
+    const r = await editFileTool.run({ path, find: 'const o = 1;', replace: "const o = { path: 'a', all: true };" }, await ctxAt(root));
+    assert.equal(r.isError, undefined, r.content);
+    assert.equal(await readFile(join(root, path), 'utf8'), "const o = { path: 'a', all: true };\n");
+  });
+
   test('普通のコードの { all: true } は混ざりと読まない', async () => {
     const { root, path } = await fixture('const o = { all: false };\n', 'o.js');
     const r = await editFileTool.run({ path, find: 'const o = { all: false };', replace: 'const o = { all: true };' }, await ctxAt(root));
