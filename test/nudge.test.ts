@@ -23,7 +23,7 @@ import { Agent, type AgentEvent } from '../src/agent/loop.ts';
 import { readFileTool, writeFileTool } from '../src/agent/tools/fs.ts';
 import { DONE_MARK } from '../src/agent/done.ts';
 
-type Step = { text: string } | { tool: string; args: unknown };
+type Step = { text: string; finish?: string } | { tool: string; args: unknown };
 
 /** 台本どおりに返す偽モデル。最後の手は繰り返す（本物も同じ返事を繰り返す）。 */
 async function scripted(script: Step[]) {
@@ -44,7 +44,7 @@ async function scripted(script: Step[]) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if ('text' in step) {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: step.text } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: step.finish ?? 'stop' }] })}\n\n`);
       } else {
         const args = JSON.stringify(step.args);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `c${turn}`, function: { name: step.tool, arguments: args } }] } }] })}\n\n`);
@@ -84,6 +84,46 @@ async function run(script: Step[], maxNudges?: number, expectsWork?: boolean, as
 }
 
 describe('途中で手を止めたら、押し戻す', () => {
+  // work（run 46225635501）の task-fix-calc: read_file の後の回が、ツールの呼び出しを組んだまま上限で切れて空になり、直さずに終わった
+  test('作業の頼みで、ファイルを読んだ後に空の返事が上限で切れたら、押し戻して直させる', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: '', finish: 'length' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(r.asked.some((a) => a.includes('出力の上限で切れ')), '切れたと言って押し戻していない');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+      assert.ok(!r.events.some((e) => e.type === 'finished' && e.reason === 'noProgress'), '空の返事で終えた');
+    } finally { await r.close(); }
+  });
+
+  test('作業の頼みで、ファイルを読んだ後に空の返事で止まったら、押し戻して次の一手を求める', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: '' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(r.events.some((e) => e.type === 'nudged'), '押し戻していない');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await r.close(); }
+  });
+
+  test('空の返事が続けば、押し戻しを使い切って「動かなかった」と言う（完了にしない）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: '' },
+    ], undefined, true);
+    try {
+      const fin = r.events.find((e) => e.type === 'finished');
+      assert.ok(fin && fin.type === 'finished' && fin.reason === 'noProgress', `終わり方が違う: ${JSON.stringify(fin)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
   test('作業の頼みで、コードを文で書いて止まったら押し戻し、ファイルを書かせる', async () => {
     // 本物の重み（Qwen3.5-4B）で実際に起きた形。ツールを一度も呼ばず、コードの塊を返して「済んだ」になっていた
     const r = await run([

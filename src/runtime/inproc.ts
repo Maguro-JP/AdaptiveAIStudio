@@ -2019,6 +2019,15 @@ export class InProcRuntime implements LocalRuntime {
       // **速さを数字で残す。**「遅い」が、読む側（入力）なのか書く側（出力）なのか、
       // GPU が効いているのか、記録だけで分かるようにする。
       const ended = Date.now();
+      /*
+       * 上限で切れたこと、本文に出ない分（ツールの呼び出しを組んだ分）を残す。work（run 46225635501）で、出力 2 トークンに
+       * 633 秒かかり、上限で切れたのか記録から言えなかった（呼び出しを組む分は onResponseChunk に来ない）
+       */
+      if (cutOff) {
+        const at = lane.sequence?.nextTokenIndex;
+        const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : undefined;
+        this.#opts.onLog?.(`出力の上限（${capped} トークン）で切れました` + (hidden ? `（本文に出ない分 ${hidden} トークン。ツールの呼び出しを組んでいた分）` : ''));
+      }
       this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated }));
       // 生成の速さを覚える（次の計画の目安を、実測で置き換える）。数トークンの生成は入れない
       if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, generated, (ended - firstAt) / 1000);

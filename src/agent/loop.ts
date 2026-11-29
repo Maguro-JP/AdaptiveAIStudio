@@ -13,7 +13,7 @@ import type { ChatOrchestrator, ChatEvent } from '../core/orchestrator.ts';
 import type { Tool, ToolContext, ApprovalRequest, ApprovalAnswer, RequestScope } from './tools/types.ts';
 import { ToolTextFilter } from './tool-text.ts';
 import { DoneMark, DONE_MARK } from './done.ts';
-import { ANNOUNCE_NUDGE, announcesAction, claimsVerified, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
+import { ANNOUNCE_NUDGE, EMPTY_CUTOFF_NUDGE, announcesAction, claimsVerified, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
 
 export type AgentEvent =
@@ -312,9 +312,21 @@ export class Agent {
         // **何も返していないのに「完了」と言わない。**
         // 考えごとだけで予算を使い切ると、本文が空のまま止まる。
         // それを完了と出していた（実機で 18 分かけて出力 0 の「完了」）。
-        if (text.trim() === '' && !declaredDone) {
+        /*
+         * ただし、作業の頼みでツールを使った後の空の返事と、上限で切れた空の返事は、押し戻しに回す。work（run 46225635501）で、
+         * read_file の後の回が、本文に出ないツールの呼び出しを組んだまま出力の上限（4096）で切れ（出力 2 トークンに 633 秒）、
+         * 空の返事として終わり、calc.js を直さないまま「修正します」だけが残った
+         */
+        const emptyCanRetry = nudges < maxNudges && (cutOff || (Boolean(this.#opts.expectsWork) && usedTools));
+        if (text.trim() === '' && !declaredDone && !emptyCanRetry) {
           yield { type: 'finished', reason: 'noProgress', detail: '返事が空でした（モデルが本文を書かずに止まりました）' };
           return;
+        }
+        if (text.trim() === '' && !declaredDone && cutOff) {
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: EMPTY_CUTOFF_NUDGE });
+          continue;
         }
         /*
          * **出力の上限で切れた返事を、答え終えたことにしない。**ツールを使っていない返事は、ここで「完了」になる。
