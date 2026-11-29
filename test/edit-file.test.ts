@@ -61,6 +61,15 @@ describe('一部だけ差し替える', () => {
     assert.equal(await readFile(join(root, path), 'utf8'), 'function add(a, b) {\n  return a + b;\n}\nconsole.log(add(2, 3));\n');
   });
 
+  test('混ざった引数の後ろに }{ が残った形（Windows の check-user、755581f）も、混ざる前までを当てる', async () => {
+    const { root, path } = await fixture('function add(a, b) {\n  return a - b;\n}\nconsole.log(add(2, 3));\n', 'calc.js');
+    const r = await editFileTool.run({
+      path, find: '  return a - b;', replace: '  return a + b; all: true, edits: []}{',
+    }, await ctxAt(root));
+    assert.equal(r.isError, undefined, r.content);
+    assert.equal(await readFile(join(root, path), 'utf8'), 'function add(a, b) {\n  return a + b;\n}\nconsole.log(add(2, 3));\n');
+  });
+
   test('普通のコードの { path: …, all: true } は混ざりと読まない', async () => {
     const { root, path } = await fixture('const o = 1;\n', 'o.js');
     const r = await editFileTool.run({ path, find: 'const o = 1;', replace: "const o = { path: 'a', all: true };" }, await ctxAt(root));

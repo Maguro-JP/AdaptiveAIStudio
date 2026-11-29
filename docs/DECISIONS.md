@@ -157,6 +157,7 @@
 - 今の事実の取り直しで時間切れを 8・16・32 秒と延ばす
 - 作業の頼みで、ツールの後の空の返事を押し戻す
 - edit_file の replace に混ざった引数（all と空の edits）を書き込まない
+- edit_file の replace に混ざった引数の後ろに `}{` が残った形も書き込まない
 - ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 - 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
 - C: 直下を汚さない
@@ -14472,6 +14473,10 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 ## 2026-11-29  edit_file の replace に混ざった引数（all と空の edits）を書き込まない
 
 - 決めたこと: replace が文の終わり（; か }）の後ろに引数の名前と値の組（all・edits・find・replace・path）を 2 つ以上並べて終わるとき、混ざりと読み、前に置き換えた後の文字があればそれだけを当て、無ければ書かずに「引数が混ざっています」と返す（`leakedArgs`、`src/agent/tools/fs.ts`）。理由: run 46229831694 の user / Windows（task-fix-calc）で、モデルが `replace: "return a + b; all: true, edits: []"` を渡し、今までの確かめ（引用符つきの find が要る、all で終わる形だけ）をすり抜けて calc.js が構文から壊れた。会話の記録では、引数は JSON として正しく読めていて、崩れていたのはモデルが出した replace の値そのもの（解釈する側の寛容さや new_string の終わりの取り違えではない）。確かめていないこと: inproc の文法や押し戻しがこの崩れを招いたか、Windows の CI で通るか。試験 `test/edit-file.test.ts`
+
+## 2026-11-29  edit_file の replace に混ざった引数の後ろに `}{` が残った形も書き込まない
+
+- 決めたこと: 引数の名前と値の組の後ろに `{` `}` `[` `]` `,` と空白だけが残って終わる形も混ざりと読む（`leakedArgs`、`src/agent/tools/fs.ts`）。理由: run 46246371034 の user / Windows（job 141295056055）で、モデルが `replace: "  return a + b; all: true, edits: []}{"` を渡し、末尾の `}{` で `$` の確かめをすり抜けて calc.js が構文から壊れた。755581f の変更（IPv4・ブロックの画面）とは関わらない。確かめていないこと: Windows の CI で通るか。試験 `test/edit-file.test.ts`
 
 ## 2026-11-29  ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 
