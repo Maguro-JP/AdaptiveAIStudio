@@ -154,6 +154,7 @@
 - KV を Q8_0 に下げる
 - PC に合う中でいちばん大きいモデルを既定にする（指名したモデルは置き換えない）
 - 足しの力（答えの形を文法で縛る・長い文を区切って読む・批評させてから出す）と、作らなかった 3 つ
+- 今の事実の取り直しで時間切れを 8・16・32 秒と延ばす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14455,3 +14456,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 触る場所: `src/core/abilities.ts`、`src/core/network-provider.ts`（`InnerNeedLister`、`#readLong`、`#criticFor`、`#critique`）、`src/providers/contract.ts`・`src/core/orchestrator.ts`（`jsonSchema`）、`src/providers/openai-compatible.ts`、`src/runtime/inproc.ts`（`#grammarFor`）、`src/config.ts`、`src/ui/settings.ts`（`saveAbility`）、`src/ui/server.ts`（`/api/abilities`）、`src/ui/web/index.html`・`app.js`（足しの力）。試験は `test/abilities.test.ts`、`test/inproc-grammar.test.ts`
 - 選ばなかった案: 批評を既定で入りにする（答えを出し切るまで見せないので待ちが増える）。長い文の抜き書きだけで置き換える（0.6B では 0/3）。同じ小さいモデルに自分の答えを批評させる（小さいモデルの批評は当てにならず、待ちだけ増える。私の推測で、測っていない）
 - 確かめていないこと: 大きいモデルでの批評、GPU、Windows の実機、OpenAI 互換の相手（llama-server など）が `response_format` を受けるか
+
+## 2026-11-29  今の事実の取り直しで時間切れを 8・16・32 秒と延ばす
+
+- 決めたこと: 天気・Node.js の版を取り直すたびに、一回の取得の時間切れを 2 倍にする（`LIVE_FETCH_TIMEOUT_MS`、`src/core/network-provider.ts`）。理由: run 46219196308 の ui.log で、場所つきの問いも取りに行っていたが 8 秒の時間切れが 6 回続き、約 1 分後の場所の無い問いは 1 秒で取れた（挙げる段の JSON Schema と場所の拾い方は原因ではなかった。`placeOf('明日の東京の天気は?')` は「東京」）。確かめていないこと: Windows の回線が遅かった理由と、延ばした時間で CI が通るか

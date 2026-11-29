@@ -128,6 +128,8 @@ export interface NetworkOptions {
   log?: (level: 'info' | 'warn', message: string) => void;
   /** 今の事実（天気など）を取り損ねたときの、取り直しまでの間（ミリ秒）。1・2 倍と延ばす。試験では 0。 */
   liveRetryWaitMs?: number;
+  /** 今の事実の一回目の取得の時間切れ（ミリ秒）。取り直すたびに 2 倍にする。既定 `LIVE_FETCH_TIMEOUT_MS`。 */
+  liveTimeoutMs?: number;
   /**
    * 確かめで押し戻された頼みを回す、大きいモデル。置かなければ回さない（今までどおり）。
    * 押し戻しが続いたときに訊く。今の中の候補を渡し、回す先（候補の名前）か、回せない理由を返させる。
@@ -181,6 +183,13 @@ export function pushedBack(messages: ChatInput['messages'], env: Record<string, 
 /** 今の事実を取りに行く回数（最初の 1 回を含む）。私の推測で決めた値。 */
 export const LIVE_FETCH_TRIES = 3;
 
+/**
+ * 今の事実の一回目の取得の時間切れ。取り直すたびに 2 倍（8・16・32 秒）。私の推測で決めた値。
+ * 同じ 8 秒で取り直すと、つながるまでに 8 秒より掛かる回線では何度やっても落ちる（Windows の work、run 46219196308:
+ * 「明日の東京の天気は?」で 8 秒の時間切れが 6 回続き、約 1 分後の「明日の天気は?」は 1 秒で取れた）。
+ */
+export const LIVE_FETCH_TIMEOUT_MS = 8000;
+
 export class NetworkProvider implements ChatProvider {
   readonly id = NETWORK_PROVIDER_ID;
   /** この機械の中で回す口として扱う（失敗で冷やさない。冷やすのは中の外の口）。 */
@@ -196,6 +205,7 @@ export class NetworkProvider implements ChatProvider {
   readonly #pending = new Set<string>();
   readonly #log: (level: 'info' | 'warn', message: string) => void;
   readonly #liveRetryWaitMs: number;
+  readonly #liveTimeoutMs: number;
   readonly #escalate: EscalateSource | undefined;
   /** 回した・回さなかった、を言った頼み（最後の利用者の一言の位置と中身）。同じ頼みの中で、同じ一行を繰り返さない。 */
   #saidFor = '';
@@ -219,6 +229,7 @@ export class NetworkProvider implements ChatProvider {
     this.#settleAtEnd = opts.settleAtEnd ?? false;
     this.#log = opts.log ?? (() => undefined);
     this.#liveRetryWaitMs = opts.liveRetryWaitMs ?? 1000;
+    this.#liveTimeoutMs = opts.liveTimeoutMs ?? LIVE_FETCH_TIMEOUT_MS;
     this.#escalate = opts.escalate;
   }
 
@@ -425,7 +436,9 @@ export class NetworkProvider implements ChatProvider {
   async #fetchLive(question: string, signal: AbortSignal): Promise<KnowledgeEntry | undefined> {
     for (let i = 0; i < LIVE_FETCH_TRIES; i++) {
       if (signal.aborted) return undefined;
-      const got = await gather(question, this.#source!, this.#shelf, signal, this.#inspector ? { inspector: this.#inspector } : {})
+      // 取り直すたびに時間切れを延ばす（遅い回線で、同じ長さのまま落ち続けないように）
+      const timeoutMs = this.#liveTimeoutMs * 2 ** i;
+      const got = await gather(question, this.#source!, this.#shelf, signal, { timeoutMs, ...(this.#inspector ? { inspector: this.#inspector } : {}) })
         .catch((err: unknown) => ({ status: 'failed' as const, reason: errorText(err) }));
       if (got.status === 'stored') {
         this.#log('info', `ネットワーク: 今の事実を取りました（${i + 1} 回目）: ${got.entry.sourceUrl}`);

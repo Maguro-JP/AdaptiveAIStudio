@@ -357,6 +357,45 @@ describe('天気の一言は毎回取りに行き、この回に載せる', () =
     assert.ok(s.logs.some((l) => /載せた事実 \d+ 件: "明日の天気は\?"/.test(l)), s.logs.join("\n"));
   });
 
+  test('つながるのが遅い回線でも、取り直すたびに時間切れを延ばして取る（run 46219196308）', async () => {
+    // Windows の work: 「明日の東京の天気は?」で 8 秒の時間切れが 6 回続き、蔵だけを見て「無い」と答えた。
+    // 一回の取得が一回目の時間切れより掛かる回線を、偽の Open-Meteo の遅れで作る（一回目の時間切れ 40ms、応答 60ms）
+    const om = fakeOpenMeteo();
+    const slow = (async (input: string | URL, init?: RequestInit) => {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 60);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); reject(init.signal!.reason); }, { once: true });
+      });
+      return om.impl(input, init);
+    }) as typeof fetch;
+    const systems: string[] = [];
+    const logs: string[] = [];
+    const inner: ChatProvider = {
+      id: 'fake', locality: 'local',
+      async health() { return { ok: true }; },
+      async listModels() { return [{ id: 'fake:m', providerId: 'fake', model: 'm', displayName: 'm', locality: 'local' }]; },
+      async *chat(req): AsyncIterable<ProviderChunk> {
+        systems.push(String(req.system ?? ''));
+        yield { type: 'text', delta: '答え' };
+        yield { type: 'done', finishReason: 'stop' };
+      },
+    };
+    const registry = new ProviderRegistry();
+    registry.register(inner);
+    registry.register(new NetworkProvider(registry, () => ['fake:m'], {
+      shelf: new KnowledgeShelf(join(await tempDir('wx-slow-'), 'k')),
+      lister: { list: async () => [] },
+      source: new DefaultSource({ fetchImpl: slow }),
+      log: (level, m) => logs.push(`${level} ${m}`),
+      liveRetryWaitMs: 0,
+      liveTimeoutMs: 40,
+    }));
+    for await (const ev of new ChatOrchestrator(registry).run({ candidates: ['network:network'], messages: [{ role: 'user', content: '明日の東京の天気は?' }] } as never, new AbortController().signal)) void ev;
+    assert.match(systems.join('|'), /東京の2026-11-08.*雨/, logs.join('\n'));
+    assert.ok(logs.some((l) => /^warn ネットワーク: 今の事実を取れませんでした（1 回目）: failed/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /^info ネットワーク: 今の事実を取りました（2 回目）/.test(l)), logs.join('\n'));
+  });
+
   test('取り直しても取れなければ、取れなかったと記録に書く（黙って捨てない）', async () => {
     const s = await session({ failFirst: 99 });
     await s.ask({ role: 'user', content: '明日の東京の天気は?' });

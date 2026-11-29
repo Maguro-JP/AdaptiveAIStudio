@@ -22,8 +22,12 @@ export interface Fetched {
 
 /** 配布元。試験では偽物を渡す。 */
 export interface KnowledgeSource {
-  fetch(question: string, signal: AbortSignal): Promise<Fetched | undefined>;
+  /** `timeoutMs` は一回の取得の時間切れ。渡さなければ、その取り先の既定。取り直しで延ばすのに使う。 */
+  fetch(question: string, signal: AbortSignal, opts?: FetchOptions): Promise<Fetched | undefined>;
 }
+
+/** 一回の取得の決まり（取り直しのたびに時間切れを延ばす。`NetworkProvider` の今の事実）。 */
+export interface FetchOptions { timeoutMs?: number }
 
 /** 取りに行ってよい行き先。公式文書と npm の登録先、天気（Open-Meteo。鍵が要らない）。 */
 export const SOURCE_ALLOWED_HOSTS = ['registry.npmjs.org', 'nodejs.org', 'geocoding-api.open-meteo.com', 'api.open-meteo.com'];
@@ -200,21 +204,21 @@ export class WeatherSource implements KnowledgeSource {
     this.#location = opts.location ?? (() => DEFAULT_LOCATION);
   }
 
-  async #get(url: string, signal: AbortSignal): Promise<unknown> {
+  async #get(url: string, signal: AbortSignal, timeoutMs = this.#timeoutMs): Promise<unknown> {
     checkHost(url, new Set(SOURCE_ALLOWED_HOSTS));
     const res = await this.#fetch(url, {
       method: 'GET', credentials: 'omit', redirect: 'error',
       headers: { accept: 'application/json' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(this.#timeoutMs)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
     });
     if (!res.ok) throw new Error(`${new URL(url).host} が ${res.status} を返しました`);
     return res.json();
   }
 
-  async fetch(question: string, signal: AbortSignal): Promise<Fetched | undefined> {
+  async fetch(question: string, signal: AbortSignal, opts: FetchOptions = {}): Promise<Fetched | undefined> {
     if (!isWeatherQuestion(question)) return undefined;
     const place = placeOf(question) ?? (this.#location().trim() || DEFAULT_LOCATION);
-    const f = await this.forecast(place, dayOffsetOf(question), signal);
+    const f = await this.forecast(place, dayOffsetOf(question), signal, opts);
     if (!f) return undefined;
     const parts = [`${f.name}の${f.day}（日本時間）の天気は${weatherWord(f.code)}`];
     if (typeof f.max === 'number' && typeof f.min === 'number') parts.push(`最高 ${f.max}℃・最低 ${f.min}℃`);
@@ -227,14 +231,15 @@ export class WeatherSource implements KnowledgeSource {
    * 働くかの確かめ（scripts/work-judge.mjs）も、正解をここから取る（場所の引き方を二か所に書かない。書き分けると、
    * 本体は引けるのに確かめだけ引けない、が起きる）。
    */
-  async forecast(place: string, offset: number, signal: AbortSignal): Promise<Forecast | undefined> {
+  async forecast(place: string, offset: number, signal: AbortSignal, opts: FetchOptions = {}): Promise<Forecast | undefined> {
+    const t = opts.timeoutMs ?? this.#timeoutMs;
     type Geo = { results?: { name?: unknown; latitude?: unknown; longitude?: unknown }[] };
     // Open-Meteo は日本語の名前を「東京都」「大阪市」の形でしか引けない。書かれた形、市・都・府・県を足した形の順に引く
     const tries = /[\p{Script=Han}]$/u.test(place) && !/[市都府県町村区]$/.test(place)
       ? [place, `${place}市`, `${place}都`, `${place}府`, `${place}県`] : [place];
     let hit: NonNullable<Geo['results']>[number] | undefined;
     for (const name of tries) {
-      const geo = await this.#get(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ja&format=json`, signal) as Geo;
+      const geo = await this.#get(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ja&format=json`, signal, t) as Geo;
       hit = geo.results?.[0];
       if (hit) break;
     }
@@ -244,7 +249,7 @@ export class WeatherSource implements KnowledgeSource {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${hit.latitude}&longitude=${hit.longitude}`
       + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
       + `&timezone=Asia%2FTokyo&forecast_days=${offset + 1}`;
-    const body = await this.#get(url, signal) as { daily?: Record<string, unknown[] | undefined> };
+    const body = await this.#get(url, signal, t) as { daily?: Record<string, unknown[] | undefined> };
     const d = body.daily ?? {};
     const day = d.time?.[offset];
     const code = d.weather_code?.[offset];
@@ -283,13 +288,13 @@ export class NodeReleaseSource implements KnowledgeSource {
     this.#timeoutMs = opts.timeoutMs ?? 8000;
   }
 
-  async fetch(question: string, signal: AbortSignal): Promise<Fetched | undefined> {
+  async fetch(question: string, signal: AbortSignal, opts: FetchOptions = {}): Promise<Fetched | undefined> {
     if (!isNodeReleaseQuestion(question)) return undefined;
     const url = 'https://nodejs.org/dist/index.json';
     checkHost(url, new Set(SOURCE_ALLOWED_HOSTS));
     const res = await this.#fetch(url, {
       method: 'GET', credentials: 'omit', redirect: 'error', headers: { accept: 'application/json' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(this.#timeoutMs)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs)]),
     });
     if (!res.ok) throw new Error(`nodejs.org が ${res.status} を返しました`);
     const list = await res.json() as { version?: unknown; date?: unknown; lts?: unknown }[];
@@ -318,10 +323,10 @@ export class DefaultSource implements KnowledgeSource {
     this.#weather = new WeatherSource({ ...f, ...(opts.location ? { location: opts.location } : {}) });
   }
 
-  async fetch(question: string, signal: AbortSignal): Promise<Fetched | undefined> {
+  async fetch(question: string, signal: AbortSignal, opts: FetchOptions = {}): Promise<Fetched | undefined> {
     // 天気を npm へ回さない（「天気」の語から包みの名前を拾ってしまう）
-    if (isWeatherQuestion(question)) return this.#weather.fetch(question, signal);
-    if (isNodeReleaseQuestion(question)) return this.#release.fetch(question, signal);
+    if (isWeatherQuestion(question)) return this.#weather.fetch(question, signal, opts);
+    if (isNodeReleaseQuestion(question)) return this.#release.fetch(question, signal, opts);
     // 組み込みの話を npm へ回さない（「node」という包みの版を、組み込みの知識として入れてしまう）
     if (nodeApiOf(question)) return this.#node.fetch(question, signal);
     return this.#npm.fetch(question, signal);
@@ -343,10 +348,10 @@ export type GatherResult =
 /** 取って、検問を通して、蔵に入れる。 */
 export async function gather(
   question: string, source: KnowledgeSource, shelf: KnowledgeShelf, signal: AbortSignal,
-  opts: { inspector?: Inspector; now?: () => Date } = {},
+  opts: { inspector?: Inspector; now?: () => Date; timeoutMs?: number } = {},
 ): Promise<GatherResult> {
   let got: Fetched | undefined;
-  try { got = await source.fetch(question, signal); } catch (e) {
+  try { got = await source.fetch(question, signal, opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : undefined); } catch (e) {
     return { status: 'failed', reason: `取れませんでした: ${(e as Error).message}` };
   }
   if (!got || typeof got.answer !== 'string' || !got.answer.trim()) return { status: 'none', reason: '答えがありませんでした' };
