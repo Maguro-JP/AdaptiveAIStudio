@@ -165,7 +165,8 @@ export type CodingAnswer =
   /** 指名されたモデルを使えない。理由を 1 行で言う。 */
   | { state: 'none'; why: string };
 
-export type CodingSource = (inner: readonly string[]) => Promise<CodingAnswer>;
+/** `narrow` は、狭く切った 1 つの仕事（段取りの担当の 1 件）か。 */
+export type CodingSource = (inner: readonly string[], about?: { narrow?: boolean }) => Promise<CodingAnswer>;
 
 /** コードの作業に使うモデルが速いメモリ（VRAM と RAM）に入り切らないときの 1 行。断らない。 */
 export function codingSsdNote(label: string): string {
@@ -297,7 +298,7 @@ export class NetworkProvider implements ChatProvider {
    */
   async #routeCoding(input: ChatInput, candidates: string[]): Promise<{ candidates: string[]; events: ChatEvent[] }> {
     if (!this.#coding || !isCodingWork(input)) return { candidates, events: [] };
-    const answer = await this.#coding(candidates).catch((e: unknown): CodingAnswer => ({ state: 'none', why: `コードの作業に使うモデルを調べられませんでした（${errorText(e)}）` }));
+    const answer = await this.#coding(candidates, input.narrow ? { narrow: true } : undefined).catch((e: unknown): CodingAnswer => ({ state: 'none', why: `コードの作業に使うモデルを調べられませんでした（${errorText(e)}）` }));
     if (answer.state === 'off' || answer.state === 'keep') return { candidates, events: [] };
     let at = input.messages.length;
     for (let i = input.messages.length - 1; i >= 0; i--) {

@@ -16,6 +16,9 @@ import {
 } from '../src/core/network-provider.ts';
 import { codingFitLabel, codingLine, codingMode, looksCoding, pickCodingModel } from '../src/runtime/coding-model.ts';
 import type { ProviderMessage as ChatMessage, ChatProvider, ProviderChunk, ToolSchema } from '../src/providers/contract.ts';
+import { Agent } from '../src/agent/loop.ts';
+import { Team } from '../src/agent/team.ts';
+import { readFileTool } from '../src/agent/tools/fs.ts';
 
 // 設定と覚えを、試験専用の場所へ移してから画面の本体を読み込む
 const HOME = await tempDir('aas-coding-home-');
@@ -107,6 +110,24 @@ describe('どのモデルを、コードの作業に使うか', () => {
     assert.equal((await pickCodingModel({ models: more, current: 'small-4b.gguf', config: { model: 'bad-30b.gguf' }, plan: fits, tier })).state, 'ready');
   });
 
+  test('**狭く切った 1 つの仕事は、「サブエージェントなら使える」段の今のモデルに任せる。**何手も続く作業は、エージェントの段へ回す（対）', async () => {
+    const tiers: Record<string, string> = { 'small-4b.gguf': 'subagent', 'mid-9b.gguf': 'agent', 'tiny-1b.gguf': 'useless' };
+    const tier = (ref: string): string => tiers[ref] ?? 'unmeasured';
+    const more = [...models, { ref: 'mid-9b.gguf', sizeBytes: 6 * GB }, { ref: 'tiny-1b.gguf', sizeBytes: GB / 2 }, { ref: 'plain-2b.gguf', sizeBytes: GB }];
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'small-4b.gguf', plan: fits, tier, narrow: true }),
+      { state: 'keep', why: '狭く切った 1 つの仕事なので、測って「サブエージェントなら使える」段の今のモデルで行います' });
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'small-4b.gguf', plan: fits, tier }),
+      { state: 'ready', ref: 'mid-9b.gguf', named: false, fit: 'comfortable' });
+    // 今のモデルが「使い物にならない」段・測っていないなら、狭い仕事でも上の段へ回す
+    for (const current of ['tiny-1b.gguf', 'plain-2b.gguf']) {
+      assert.deepEqual(await pickCodingModel({ models: more, current, plan: fits, tier, narrow: true }),
+        { state: 'ready', ref: 'mid-9b.gguf', named: false, fit: 'comfortable' }, current);
+    }
+    // 指名は、狭い仕事でもそのまま使う
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'small-4b.gguf', config: { model: 'coding-35b.gguf' }, plan: fits, tier, narrow: true }),
+      { state: 'ready', ref: 'coding-35b.gguf', named: true, fit: 'comfortable' });
+  });
+
   test('**指名: そのモデルをそのまま使う**（会話のモデルを指名していても、今より小さくても、SSD から読むものでも）', async () => {
     const got = await pickCodingModel({
       models, current: 'general-27b.gguf', chatNamed: true, config: { model: 'coding-35b.gguf' }, plan: async () => ({ possible: true, fit: 'ssd' }),
@@ -195,6 +216,24 @@ describe('行き先を、ネットワークの送り口が選ぶ', () => {
     // 次の頼みでは、もう一度言う
     const next = await r.ask([user('calc.js を直して'), said('直しました'), user('次は sum.js を作って')], { tools: TOOLS });
     assert.equal(next.filter((e) => e.type === 'fallback').length, 1);
+  });
+
+  test('**段取りの担当の 1 件は、狭く切った 1 つの仕事として選ぶ所に届く。**一人で最後まで行う作業は、そうでないものとして届く（対）', async () => {
+    const about: unknown[] = [];
+    const registry = new ProviderRegistry();
+    registry.register(fakeInner());
+    registry.register(new NetworkProvider(registry, () => ['p:small'], {
+      coding: async (_inner, a) => { about.push(a); return { state: 'keep' }; },
+    }));
+    const orchestrator = new ChatOrchestrator(registry);
+    const root = await tempDir('aas-coding-team-');
+    const base = { system: 'test', tools: [readFileTool], root, maxTurns: 1, approve: async () => true };
+    const team = new Team(orchestrator, { ...base, lanes: [{ id: 'coder', candidates: [NETWORK_MODEL_ID, 'p:small'], parallel: 1 }] });
+    for await (const _ of team.run([{ id: 't1', laneId: 'coder', instruction: 'seed.txt を読んでください。' }], new AbortController().signal)) { /* 進みは見ない */ }
+    assert.deepEqual(about, [{ narrow: true }]);
+    about.length = 0;
+    for await (const _ of new Agent(orchestrator, { ...base, candidates: [NETWORK_MODEL_ID, 'p:small'] }).run([user('seed.txt を読んでください。')], new AbortController().signal)) { /* 進みは見ない */ }
+    assert.deepEqual(about, [undefined]);
   });
 
   test('**会話（ツールを渡さない問いかけ）と裏の問い合わせは、今までどおりのモデルが答える**（対）', async () => {

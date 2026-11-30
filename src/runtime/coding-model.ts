@@ -13,6 +13,8 @@
  * おまかせは、測った段（`coding-fitness.ts`）も使う: 今のモデルが「エージェントに使える」段なら置き換えない。
  * 置いてある中に「エージェントに使える」段のモデルが在れば、それを先に使う（今のモデルより小さくても）。
  * 「全く使い物にならない」段のモデルには回さない。段の分からないもの（測っていない）は、今までどおり大きさで選ぶ。
+ * 狭く切った 1 つの仕事（段取りの担当の 1 件。`narrow`）は、今のモデルが「サブエージェントなら使える」段なら置き換えない
+ * （エージェントの段を何手も続く作業に、サブエージェントの段を小分けの仕事に）。
  * **ここは選ぶだけ。**ファイルも機械も読まない（動くか・どの具合かは、呼ぶ側が `plan` で答える）。
  */
 export interface CodingCandidate {
@@ -64,6 +66,8 @@ export async function pickCodingModel(o: {
   plan: (m: CodingCandidate) => Promise<CodingPlan>;
   /** 測った段（`agent`・`subagent`・`useless`・`unmeasured`）。渡さなければ、どれも測っていないものとして選ぶ。 */
   tier?: (ref: string) => string;
+  /** 狭く切った 1 つの仕事（段取りの担当の 1 件）か。おまかせのとき、「サブエージェントなら使える」段の今のモデルを置き換えない。 */
+  narrow?: boolean;
 }): Promise<CodingPick> {
   const mode = codingMode(o.config);
   if (mode === 'off') return { state: 'off' };
@@ -85,6 +89,8 @@ export async function pickCodingModel(o: {
   const isAgent = (m: CodingCandidate): number => Number(tier(m) === 'agent');
   // 今のモデルが、測って「エージェントに使える」段なら、そのまま使う（大きいモデルに替えて待ちを増やさない）
   if (tier(now) === 'agent') return { state: 'keep', why: '今のモデルは、測って「エージェントに使える」段のモデルです' };
+  // 狭く切った 1 つの仕事は、「サブエージェントなら使える」段の今のモデルに任せる（何手も続く作業だけを、上の段のモデルに回す）
+  if (o.narrow && tier(now) === 'subagent') return { state: 'keep', why: '狭く切った 1 つの仕事なので、測って「サブエージェントなら使える」段の今のモデルで行います' };
   // 回す先: 「エージェントに使える」段のもの（大きさを問わない）と、今のモデルより大きいもの。「使い物にならない」段のものは外す
   const bigger = o.models
     .filter((m) => m.ref !== o.current && tier(m) !== 'useless' && (isAgent(m) === 1 || size(m) > size(now)))

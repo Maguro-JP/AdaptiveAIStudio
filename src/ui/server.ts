@@ -767,7 +767,7 @@ export class UiServer {
       // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
       escalate: (inner) => this.#escalateTarget(inner),
       // コードの作業に使うモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
-      coding: (inner) => this.#codingAnswer(inner),
+      coding: (inner, about) => this.#codingAnswer(inner, about),
       // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
       abilities: () => this.#opts.config.abilities,
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
@@ -4121,7 +4121,7 @@ export class UiServer {
    * コードの作業を、どのモデルで行うか（docs/CODING.md）。選ぶのは `pickCodingModel`、動くか・具合は置き方の計画（`planHere`）。
    * 返すのは、選んだ結果と、いま会話に使っているモデル（設定の画面の 1 行に使う）。
    */
-  async #codingTarget(inner: readonly string[]): Promise<{ pick: CodingPick; current: string | undefined; provider: string }> {
+  async #codingTarget(inner: readonly string[], about?: { narrow?: boolean }): Promise<{ pick: CodingPick; current: string | undefined; provider: string }> {
     const cfg = this.#opts.config.coding;
     const head = inner[0];
     const cut = head ? head.indexOf(':') : -1;
@@ -4139,6 +4139,7 @@ export class UiServer {
       ...(current ? { current } : {}),
       ...(cfg ? { config: cfg } : {}),
       chatNamed: Boolean(this.#opts.config.runtime?.model),
+      ...(about?.narrow ? { narrow: true } : {}),
       // 測った段（数字の在るモデルだけ。docs/CODING.md）
       tier: (ref) => codingFitness(ref).tier,
       plan: async (m) => {
@@ -4154,8 +4155,8 @@ export class UiServer {
   }
 
   /** ネットワークの送り口に返す形にする。 */
-  async #codingAnswer(inner: readonly string[]): Promise<CodingAnswer> {
-    const { pick, provider } = await this.#codingTarget(inner);
+  async #codingAnswer(inner: readonly string[], about?: { narrow?: boolean }): Promise<CodingAnswer> {
+    const { pick, provider } = await this.#codingTarget(inner, about);
     if (pick.state === 'off') return { state: 'off' };
     if (pick.state === 'keep') return { state: 'keep' };
     if (pick.state === 'none') return { state: 'none', why: pick.why };

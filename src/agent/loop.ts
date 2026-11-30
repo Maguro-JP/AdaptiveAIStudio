@@ -66,6 +66,11 @@ export interface AgentOptions {
    * コードを文で書いて終わる（ファイルは出来ていない）を、済んだと言わないため。普通の答えは押し戻さない。
    */
   expectsWork?: boolean;
+  /**
+   * 狭く切った 1 つの仕事として送るか（段取りの担当の 1 件）。送り口へそのまま渡す。
+   * ネットワークの送り口は、測って「サブエージェントなら使える」段の今のモデルを、この仕事では置き換えない（docs/CODING.md）。
+   */
+  narrow?: boolean;
   maxNudges?: number;
   temperature?: number;
   maxTokens?: number;
@@ -214,6 +219,7 @@ export class Agent {
           maxTokens: this.#opts.maxTokens,
           ...(this.#opts.priority !== undefined ? { priority: this.#opts.priority } : {}),
           ...(this.#opts.onProgress ? { onProgress: this.#opts.onProgress } : {}),
+          ...(this.#opts.narrow ? { narrow: true } : {}),
           tools,
         },
         signal,

@@ -34,6 +34,8 @@ export interface ChatInput {
   priority?: Priority;
   /** 補助の呼び出し（会話の続きではない）。provider へそのまま渡す。 */
   aux?: boolean;
+  /** 狭く切った 1 つの仕事（段取りの担当の 1 件）。provider へそのまま渡す。 */
+  narrow?: boolean;
   /** 回している間の進み（何トークン目か）。provider へそのまま渡す。 */
   onProgress?: (tokens: number) => void;
   /** 答えの形（JSON Schema）。provider へそのまま渡す。 */
@@ -159,6 +161,7 @@ export class ChatOrchestrator {
               tools: input.tools,
               ...(input.priority !== undefined ? { priority: input.priority } : {}),
               ...(input.aux ? { aux: true } : {}),
+              ...(input.narrow ? { narrow: true } : {}),
               ...(input.onProgress ? { onProgress: input.onProgress } : {}),
               ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : {}) },
             signal,
