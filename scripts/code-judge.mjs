@@ -33,7 +33,8 @@ export function prepare(dir, check) {
 /** 落ちた理由の 1 行（assert の文か、最初の意味のある行）。 */
 function firstLine(text) {
   const lines = String(text ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const hit = lines.find((l) => /Error|assert|が .* を出していません/i.test(l)) ?? lines[0] ?? '';
+  // 誤りの名前の付いた行（`AssertionError [ERR_ASSERTION]: …`・`SyntaxError: …`）を先に。場所の行（`node:assert:150`）は理由にならない
+  const hit = lines.find((l) => /^\w*Error\b/.test(l)) ?? lines.find((l) => /を出していません/.test(l)) ?? lines[0] ?? '';
   return hit.slice(0, 200);
 }
 

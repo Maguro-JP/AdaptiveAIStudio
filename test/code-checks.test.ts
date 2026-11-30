@@ -85,8 +85,17 @@ describe('判定（動かした結果で見る）', () => {
     writeFileSync(join(dir, 'slug.js'), 'function slugify(text) { return text.\n');
     const got = judgeCode(dir, c);
     assert.equal(got.ok, false);
-    assert.match(got.why, /判定が落ちました/);
+    assert.match(got.why, /判定が落ちました: SyntaxError/);
     assert.equal(got.why.includes('\n'), false);
+  });
+  test('答えが違うときは、何が違ったか（assert の文）を言う。場所の行（node:assert:…）を理由にしない', async () => {
+    const c = list.find((x) => x.id === 'code-fix-median')!;
+    const dir = join(await fresh(), 'w');
+    prepare(dir, c);
+    const got = judgeCode(dir, c);
+    assert.equal(got.ok, false);
+    assert.match(got.why, /判定が落ちました: AssertionError/);
+    assert.equal(/node:assert:\d+$/.test(got.why), false, got.why);
   });
   test('終わらないコードは、待たずに落とす', async () => {
     const dir = join(await fresh(), 'w');
