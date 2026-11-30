@@ -86,6 +86,27 @@ describe('どのモデルを、コードの作業に使うか', () => {
     assert.equal((await pickCodingModel({ models, current: 'gone.gguf', plan: fits })).state, 'keep');
   });
 
+  test('**おまかせは、測った段を使う**: 「エージェントに使える」段のモデルを先に（今より小さくても）。「使い物にならない」段には回さない', async () => {
+    const tiers: Record<string, string> = { 'small-4b.gguf': 'subagent', 'general-27b.gguf': 'unmeasured', 'coding-35b.gguf': 'unmeasured', 'mid-9b.gguf': 'agent', 'bad-30b.gguf': 'useless' };
+    const tier = (ref: string): string => tiers[ref] ?? 'unmeasured';
+    const more = [...models, { ref: 'mid-9b.gguf', sizeBytes: 6 * GB }, { ref: 'bad-30b.gguf', sizeBytes: 30 * GB }];
+    // エージェントの段のものが在れば、もっと大きいコード向きのものより先
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'small-4b.gguf', plan: fits, tier }),
+      { state: 'ready', ref: 'mid-9b.gguf', named: false, fit: 'comfortable' });
+    // 今のモデルより小さくても、エージェントの段なら使う
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'general-27b.gguf', plan: fits, tier }),
+      { state: 'ready', ref: 'mid-9b.gguf', named: false, fit: 'comfortable' });
+    // 今のモデルがエージェントの段なら、置き換えない
+    assert.deepEqual(await pickCodingModel({ models: more, current: 'mid-9b.gguf', plan: fits, tier }),
+      { state: 'keep', why: '今のモデルは、測って「エージェントに使える」段のモデルです' });
+    // 使い物にならない段のものは、いちばん大きくても選ばない
+    const noAgent = more.filter((m) => m.ref !== 'mid-9b.gguf' && m.ref !== 'coding-35b.gguf');
+    assert.deepEqual(await pickCodingModel({ models: noAgent, current: 'small-4b.gguf', plan: fits, tier }),
+      { state: 'ready', ref: 'general-27b.gguf', named: false, fit: 'comfortable' });
+    // 指名は、段に関わらずそのまま使う
+    assert.equal((await pickCodingModel({ models: more, current: 'small-4b.gguf', config: { model: 'bad-30b.gguf' }, plan: fits, tier })).state, 'ready');
+  });
+
   test('**指名: そのモデルをそのまま使う**（会話のモデルを指名していても、今より小さくても、SSD から読むものでも）', async () => {
     const got = await pickCodingModel({
       models, current: 'general-27b.gguf', chatNamed: true, config: { model: 'coding-35b.gguf' }, plan: async () => ({ possible: true, fit: 'ssd' }),

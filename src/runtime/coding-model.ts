@@ -10,6 +10,9 @@
  *   ・`model`（指名）: そのモデルをそのまま使う。速いメモリに入り切らなくても断らない（待ちが増えることは、呼ぶ側が 1 行で言う）
  *   ・`enabled: false`（使わない）: 回さない
  * おまかせのとき、利用者が会話のモデルを指名していれば置き換えない（指名されたものをそのまま使う）。
+ * おまかせは、測った段（`coding-fitness.ts`）も使う: 今のモデルが「エージェントに使える」段なら置き換えない。
+ * 置いてある中に「エージェントに使える」段のモデルが在れば、それを先に使う（今のモデルより小さくても）。
+ * 「全く使い物にならない」段のモデルには回さない。段の分からないもの（測っていない）は、今までどおり大きさで選ぶ。
  * **ここは選ぶだけ。**ファイルも機械も読まない（動くか・どの具合かは、呼ぶ側が `plan` で答える）。
  */
 export interface CodingCandidate {
@@ -59,6 +62,8 @@ export async function pickCodingModel(o: {
   /** 利用者が会話のモデルを指名しているか（設定 `runtime.model`）。 */
   chatNamed?: boolean;
   plan: (m: CodingCandidate) => Promise<CodingPlan>;
+  /** 測った段（`agent`・`subagent`・`useless`・`unmeasured`）。渡さなければ、どれも測っていないものとして選ぶ。 */
+  tier?: (ref: string) => string;
 }): Promise<CodingPick> {
   const mode = codingMode(o.config);
   if (mode === 'off') return { state: 'off' };
@@ -76,9 +81,14 @@ export async function pickCodingModel(o: {
   const now = o.models.find((m) => m.ref === o.current);
   if (!now) return { state: 'keep', why: `今のモデル（${o.current}）が置いてある一覧に無いので、コードの作業に使うモデルを選べません` };
   const size = (m: CodingCandidate): number => m.sizeBytes ?? 0;
+  const tier = (m: CodingCandidate): string => o.tier?.(m.ref) ?? 'unmeasured';
+  const isAgent = (m: CodingCandidate): number => Number(tier(m) === 'agent');
+  // 今のモデルが、測って「エージェントに使える」段なら、そのまま使う（大きいモデルに替えて待ちを増やさない）
+  if (tier(now) === 'agent') return { state: 'keep', why: '今のモデルは、測って「エージェントに使える」段のモデルです' };
+  // 回す先: 「エージェントに使える」段のもの（大きさを問わない）と、今のモデルより大きいもの。「使い物にならない」段のものは外す
   const bigger = o.models
-    .filter((m) => m.ref !== o.current && size(m) > size(now))
-    .sort((a, b) => (Number(looksCoding(b.ref)) - Number(looksCoding(a.ref))) || (size(b) - size(a)));
+    .filter((m) => m.ref !== o.current && tier(m) !== 'useless' && (isAgent(m) === 1 || size(m) > size(now)))
+    .sort((a, b) => (isAgent(b) - isAgent(a)) || (Number(looksCoding(b.ref)) - Number(looksCoding(a.ref))) || (size(b) - size(a)));
   if (bigger.length === 0) return { state: 'keep', why: '今のモデルが、置いてある中でいちばん大きいモデルです' };
   for (const m of bigger) {
     const plan = await o.plan(m);

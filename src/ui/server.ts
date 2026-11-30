@@ -4139,6 +4139,8 @@ export class UiServer {
       ...(current ? { current } : {}),
       ...(cfg ? { config: cfg } : {}),
       chatNamed: Boolean(this.#opts.config.runtime?.model),
+      // 測った段（数字の在るモデルだけ。docs/CODING.md）
+      tier: (ref) => codingFitness(ref).tier,
       plan: async (m) => {
         if (!(await looksLikeGguf(modelPath(dir, m.ref)))) return { possible: false };
         const { plan } = await planHere({
