@@ -160,6 +160,7 @@
 - edit_file の replace に混ざった引数の後ろに `}{` が残った形も書き込まない
 - ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 - 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
+- 221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14486,3 +14487,10 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 
 - 決めたこと: 本体の `WeatherSource` も、取りに行く前に `dns.setDefaultResultOrder('ipv4first')` と `net.setDefaultAutoSelectFamily(true)` を入れる（`preferIpv4`、`src/core/knowledge-source.ts`。確かめの側の `scripts/work-judge.mjs` と同じ設定）。ブロックの画面は、向きの PUT を `S.dirSaving` に持ち、動かすときに「動かしています…」を出してから待つ（`src/ui/web/blocks.js`）。理由: run 46239178171 の `blocks / Windows` で、確かめの側は予報を取れたのに本体だけが `fetch failed` になった。`blocks-direction-same-output` は、ltr を押した後に読んだ覚えた向きが wrap のまま（PUT の前に読んだ）だった。確かめていないこと: Windows の回線で IPv6 が詰まっていたのか、この直しで Windows の CI が通るか
 - 直したこと: プロセス全体の既定を変えると MCP・モデルの取得・スマホの LAN の口・ほかの知識の取得にも効くため、`preferIpv4` をやめ、天気の取得の接続にだけ `autoSelectFamily: true` と `order: 'ipv4first'` の lookup を渡す（`ipv4FirstFetch`、Node の `node:https`。Node 22 の組み込みの undici は `Agent` を公開していないため）。
+## 2026-11-27  221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
+
+- 決めたこと: IDEAMAN の生成エンジン（材料と語彙の衝突で種を作り、文型で文章にし、モデルで磨く）を、`src/agent/ideas.ts` と語彙 `src/agent/idea-lexicon.ts` に移し、待機中の思考に時間きっかけのモード IDEA（発想）として足した。出たアイデアは新しい置き場を作らず、既存の提案キューに `question` として積み、採否はほかの提案と同じ流れ（`/proposals`・`/do`・`/reject`）で扱う。磨きは IDEAMAN の自前ランナーではなく、この道具の送り口（ChatOrchestrator）に一番小さい依頼として出す
+- 理由: 利用者が決めたこと（安定化より先に、IDEAMAN のアイデア機能を AdaptiveAIStudio へ移植する。受け口は既存の initiative）。磨きの検問（空・長すぎ・タグや箇条書きの漏れ・句点の多さは採用せず素の文章に倒す）も IDEAMAN と同じにした
+- 移していないもの: 語の重みを評価で育てる仕組み、直前のアイデアの語を引き継ぐ連想の連鎖、外から仕組みの一文を採る採取（mechanisms）。仕組みを使う文型は、語彙に仕組みが無い間は自動で選ばれない
+- 語彙の調整: IDEAMAN の語彙 169 語のうち 2 語は、この置き場で別の意味に使う語（repo map、パネル）を含むため除いた（`test/wording.test.ts` の上限は上げない決まりに従う）
+- 触る場所: `src/agent/ideas.ts`・`src/agent/idea-lexicon.ts`（新規）、`src/harness/idle-modes.ts`、`src/core/session.ts`、`test/agent-ideas.test.ts`（新規。main では `test/ideas.test.ts`。取り込みで、拡張機能の試験と名前が重なったので変えた）、`docs/INITIATIVE.md`
