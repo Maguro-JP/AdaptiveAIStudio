@@ -2324,6 +2324,8 @@ async function loadCfg() {
       // メモリより大きくても入るものは、どう動くかを言う（快適なものには何も足さない）
       + (!m.tooBig && m.fitLabel && m.fit !== 'comfortable' ? `　${m.fitLabel}` : '')
       + suitsText(m)
+      // コードの作業がまともに通るか（測った数字が根拠。数字の無いモデルは「測っていない」）
+      + (m.coding ? `　${m.coding}` : '')
       + (m.notGguf ? '　⚠ GGUF ではありません（中身が別物）' : '');
     // どれを使うかを、ここで決められる。決めなければ最初の一つ。
     const use = document.createElement('button');
@@ -2398,7 +2400,7 @@ async function loadCatalog() {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
     // この PC での具合を先に言う（選んでから「入りません」にしない）
-    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}）`;
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}${m.coding ? `・${m.coding}` : ''}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {

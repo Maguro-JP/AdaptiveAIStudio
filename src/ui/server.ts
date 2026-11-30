@@ -13,6 +13,7 @@
 import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
 import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type CodingAnswer, type EscalateAnswer } from '../core/network-provider.ts';
 import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
+import { codingFitness } from '../runtime/coding-fitness.ts';
 import { codingLine, codingMode, pickCodingModel, type CodingPick } from '../runtime/coding-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
@@ -1866,6 +1867,8 @@ export class UiServer {
         // この PC に合うか（速いメモリに丸ごと入る）と、合うものの中でいちばん大きいものの勧め（DECISIONS 2026-11-28）
         installed: markSuits(await Promise.all(installed.map(async (m) => ({
           ref: m.ref, sizeBytes: m.sizeBytes,
+          // コードの作業がまともに通るか（測った数字が在るものだけ。無ければ「測っていない」。docs/CODING.md）
+          coding: codingFitness(m.ref).line,
           ...(usesGguf(runtime.id) ? { path: join(dir, m.ref) } : {}),
           ...(placing ? await this.#placementFor(dir, m.ref, m.sizeBytes, backend, installed.map((x) => x.ref)) : {}),
         }))), (m) => m.sizeBytes ?? 0),
@@ -1880,6 +1883,7 @@ export class UiServer {
         fetching: this.#fetching ?? null,
         catalog: markSuits(AVAILABLE_MODELS.map((m) => ({
           id: m.id, note: m.note, approxGB: m.approxGB,
+          coding: codingFitness(m.id).line,
           ...(machine ? (() => {
             const bytes = m.facts?.bytes ?? m.approxGB * 1024 ** 3;
             // もう手元に在るものは、ディスクの空きを数えない
@@ -3562,6 +3566,8 @@ export class UiServer {
     const read = (async () => ({
       gguf: markSuits(await Promise.all((await listGguf(liveDir)).map(async (m, _i, all) => ({
         ...m,
+        // コードの作業がまともに通るか（測った数字が在るものだけ。無ければ「測っていない」）
+        coding: codingFitness(m.ref).line,
         // 絶対の道。画面で開く・コピーするため。
         path: join(liveDir, m.ref),
         // どう置いても入らないときだけ付く（メモリより大きいだけなら、SSD から読む計画になる）。計画は `plan` に一行で
