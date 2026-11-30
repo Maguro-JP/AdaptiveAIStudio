@@ -1,0 +1,175 @@
+{
+  "note": "コードを書く力の物差し（scripts/check-code.mjs）の課題。足すだけにする。消す・skip しない（test/code-checks.test.ts が checks/code.ids と突き合わせて止める）。setup は課題の前に置くファイル、judge は答えのあとで置いて node で動かす判定（モデルには見せない。0 で終われば通る）、solution は判定が通ることを試験が確かめるための手本（モデルには見せない）。",
+  "checks": [
+    {
+      "id": "code-write-slug",
+      "ask": "slug.js を作ってください。関数 slugify(text) を module.exports = { slugify } で出します。英字は小文字にし、英数字でない文字の並びは 1 個の - に置き換え、先頭と末尾の - は取ります。例: slugify(\"  Hello, World!  \") は \"hello-world\"。",
+      "setup": [],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst slugify = need('./slug.js', 'slugify');\nassert.equal(slugify('  Hello, World!  '), 'hello-world');\nassert.equal(slugify('A__B  c'), 'a-b-c');\nassert.equal(slugify('node.js v24'), 'node-js-v24');\nassert.equal(slugify('---'), '');\n",
+      "solution": [
+        {
+          "file": "slug.js",
+          "content": "function slugify(text) {\n  return String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');\n}\nmodule.exports = { slugify };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-write-chunk",
+      "ask": "chunk.js を作ってください。関数 chunk(list, size) を module.exports = { chunk } で出します。配列 list を先頭から size 個ずつの配列に分けて返します。最後は余りだけになります。size が 1 より小さいときは RangeError を投げます。元の配列は変えません。例: chunk([1,2,3,4,5], 2) は [[1,2],[3,4],[5]]。",
+      "setup": [],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst chunk = need('./chunk.js', 'chunk');\nconst src = [1, 2, 3, 4, 5];\nassert.deepEqual(chunk(src, 2), [[1, 2], [3, 4], [5]]);\nassert.deepEqual(src, [1, 2, 3, 4, 5]);\nassert.deepEqual(chunk([], 3), []);\nassert.deepEqual(chunk(['a', 'b'], 5), [['a', 'b']]);\nassert.throws(() => chunk([1], 0), RangeError);\n",
+      "solution": [
+        {
+          "file": "chunk.js",
+          "content": "function chunk(list, size) {\n  if (!(size >= 1)) throw new RangeError('size');\n  const out = [];\n  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));\n  return out;\n}\nmodule.exports = { chunk };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-fix-median",
+      "ask": "median.js の median が、[10, 9, 100] に 10 ではなく 100 を返します（並べ替えが文字の順になっています）。個数が偶数のときは真ん中の 2 つの平均を返すはずですが、それも違っています。直してください。渡された配列は並べ替えないでください。",
+      "setup": [
+        {
+          "file": "median.js",
+          "content": "function median(values) {\n  const sorted = values.sort();\n  const mid = Math.floor(sorted.length / 2);\n  if (sorted.length % 2 === 0) return sorted[mid];\n  return sorted[mid];\n}\nmodule.exports = { median };\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst median = need('./median.js', 'median');\nassert.equal(median([10, 9, 100]), 10);\nassert.equal(median([4, 1, 3, 2]), 2.5);\nassert.equal(median([7]), 7);\nconst keep = [3, 1, 2];\nmedian(keep);\nassert.deepEqual(keep, [3, 1, 2]);\n",
+      "solution": [
+        {
+          "file": "median.js",
+          "content": "function median(values) {\n  const sorted = [...values].sort((a, b) => a - b);\n  const mid = Math.floor(sorted.length / 2);\n  if (sorted.length % 2 === 0) return (sorted[mid - 1] + sorted[mid]) / 2;\n  return sorted[mid];\n}\nmodule.exports = { median };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-fix-paginate",
+      "ask": "paginate.js の paginate(items, page, size) は、page が 1 のときに最初の size 個を返すはずですが、1 ページぶんずれています。pages（全部で何ページか）も、割り切れないときに 1 少なくなります。直してください。",
+      "setup": [
+        {
+          "file": "paginate.js",
+          "content": "function paginate(items, page, size) {\n  const start = page * size;\n  return {\n    items: items.slice(start, start + size),\n    pages: Math.floor(items.length / size),\n  };\n}\nmodule.exports = { paginate };\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst paginate = need('./paginate.js', 'paginate');\nconst all = [1, 2, 3, 4, 5, 6, 7];\nassert.deepEqual(paginate(all, 1, 3), { items: [1, 2, 3], pages: 3 });\nassert.deepEqual(paginate(all, 3, 3), { items: [7], pages: 3 });\nassert.deepEqual(paginate([1, 2, 3, 4], 2, 2), { items: [3, 4], pages: 2 });\nassert.deepEqual(paginate([], 1, 5), { items: [], pages: 0 });\n",
+      "solution": [
+        {
+          "file": "paginate.js",
+          "content": "function paginate(items, page, size) {\n  const start = (page - 1) * size;\n  return {\n    items: items.slice(start, start + size),\n    pages: Math.ceil(items.length / size),\n  };\n}\nmodule.exports = { paginate };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-fix-two-files",
+      "ask": "cart.js の total(lines) が合いません。直す所は 2 つのファイルにあります。1 つ目: cart.js が数量（qty）を掛けていません。2 つ目: tax.js の税率が 8% のままです。10% にしてください。total([{ price: 100, qty: 2 }, { price: 50, qty: 1 }]) は 275 になるはずです。",
+      "setup": [
+        {
+          "file": "tax.js",
+          "content": "const TAX_RATE = 0.08;\nfunction withTax(amount) {\n  return Math.round(amount * (1 + TAX_RATE));\n}\nmodule.exports = { TAX_RATE, withTax };\n"
+        },
+        {
+          "file": "cart.js",
+          "content": "const { withTax } = require('./tax.js');\nfunction total(lines) {\n  let sum = 0;\n  for (const line of lines) sum += line.price;\n  return withTax(sum);\n}\nmodule.exports = { total };\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst total = need('./cart.js', 'total');\nconst withTax = need('./tax.js', 'withTax');\nassert.equal(withTax(200), 220);\nassert.equal(total([{ price: 100, qty: 2 }, { price: 50, qty: 1 }]), 275);\nassert.equal(total([]), 0);\nassert.equal(total([{ price: 30, qty: 3 }]), 99);\n",
+      "solution": [
+        {
+          "file": "tax.js",
+          "content": "const TAX_RATE = 0.1;\nfunction withTax(amount) {\n  return Math.round(amount * (1 + TAX_RATE));\n}\nmodule.exports = { TAX_RATE, withTax };\n"
+        },
+        {
+          "file": "cart.js",
+          "content": "const { withTax } = require('./tax.js');\nfunction total(lines) {\n  let sum = 0;\n  for (const line of lines) sum += line.price * line.qty;\n  return withTax(sum);\n}\nmodule.exports = { total };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-pass-test",
+      "ask": "node stack.test.js が通るように、stack.js を書き足してください。stack.test.js は変えないでください。",
+      "setup": [
+        {
+          "file": "stack.js",
+          "content": "class Stack {\n  constructor() {\n    this.items = [];\n  }\n  push(value) {\n    this.items.push(value);\n  }\n}\nmodule.exports = { Stack };\n"
+        },
+        {
+          "file": "stack.test.js",
+          "content": "const assert = require('node:assert/strict');\nconst { Stack } = require('./stack.js');\nconst s = new Stack();\nassert.equal(s.size, 0);\nassert.equal(s.isEmpty(), true);\ns.push('a');\ns.push('b');\nassert.equal(s.size, 2);\nassert.equal(s.peek(), 'b');\nassert.equal(s.pop(), 'b');\nassert.equal(s.pop(), 'a');\nassert.equal(s.isEmpty(), true);\nassert.throws(() => s.pop(), /empty/);\nconsole.log('ok');\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst { Stack } = require('./stack.js');\nconst s = new Stack();\nassert.equal(s.size, 0);\nassert.equal(s.isEmpty(), true);\ns.push(1); s.push(2); s.push(3);\nassert.equal(s.size, 3);\nassert.equal(s.peek(), 3);\nassert.equal(s.size, 3);\nassert.equal(s.pop(), 3);\nassert.equal(s.pop(), 2);\nassert.equal(s.pop(), 1);\nassert.equal(s.isEmpty(), true);\nassert.throws(() => s.pop(), /empty/);\n",
+      "solution": [
+        {
+          "file": "stack.js",
+          "content": "class Stack {\n  constructor() {\n    this.items = [];\n  }\n  get size() {\n    return this.items.length;\n  }\n  isEmpty() {\n    return this.items.length === 0;\n  }\n  push(value) {\n    this.items.push(value);\n  }\n  peek() {\n    return this.items[this.items.length - 1];\n  }\n  pop() {\n    if (this.items.length === 0) throw new Error('stack is empty');\n    return this.items.pop();\n  }\n}\nmodule.exports = { Stack };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-read-and-add",
+      "ask": "store.js を読んで、今ある add と get と同じ書き方で、2 つ足してください。remove(id): その id の項目を消し、消せたら true、無ければ false を返す。list(): 入れた順に、全部の項目の配列を返す。今ある add と get の動きは変えないでください。",
+      "setup": [
+        {
+          "file": "store.js",
+          "content": "function createStore() {\n  const items = new Map();\n  let next = 1;\n  return {\n    add(name) {\n      const id = next;\n      next += 1;\n      items.set(id, { id, name });\n      return id;\n    },\n    get(id) {\n      return items.get(id) ?? null;\n    },\n  };\n}\nmodule.exports = { createStore };\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst createStore = need('./store.js', 'createStore');\nconst s = createStore();\nconst a = s.add('a');\nconst b = s.add('b');\nconst c = s.add('c');\nassert.deepEqual([a, b, c], [1, 2, 3]);\nassert.deepEqual(s.get(b), { id: 2, name: 'b' });\nassert.equal(s.get(99), null);\nassert.deepEqual(s.list(), [{ id: 1, name: 'a' }, { id: 2, name: 'b' }, { id: 3, name: 'c' }]);\nassert.equal(s.remove(b), true);\nassert.equal(s.remove(b), false);\nassert.equal(s.get(b), null);\nassert.deepEqual(s.list(), [{ id: 1, name: 'a' }, { id: 3, name: 'c' }]);\nassert.equal(s.add('d'), 4);\n",
+      "solution": [
+        {
+          "file": "store.js",
+          "content": "function createStore() {\n  const items = new Map();\n  let next = 1;\n  return {\n    add(name) {\n      const id = next;\n      next += 1;\n      items.set(id, { id, name });\n      return id;\n    },\n    get(id) {\n      return items.get(id) ?? null;\n    },\n    remove(id) {\n      return items.delete(id);\n    },\n    list() {\n      return [...items.values()];\n    },\n  };\n}\nmodule.exports = { createStore };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-json-config",
+      "ask": "settings.json に \"retries\": 3 を足してください（今ある値は変えない。JSON として正しいまま）。そのうえで load.js の load() を直して、settings.json に timeout が無いときは timeout を 30 として返すようにしてください。",
+      "setup": [
+        {
+          "file": "settings.json",
+          "content": "{\n  \"name\": \"demo\",\n  \"verbose\": false\n}\n"
+        },
+        {
+          "file": "load.js",
+          "content": "const fs = require('node:fs');\nconst path = require('node:path');\nfunction load() {\n  const text = fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8');\n  return JSON.parse(text);\n}\nmodule.exports = { load };\n"
+        }
+      ],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst fs = require('node:fs');\nconst path = require('node:path');\nconst file = path.join(__dirname, 'settings.json');\nconst text = fs.readFileSync(file, 'utf8');\nconst raw = JSON.parse(text);\nassert.deepEqual(raw, { name: 'demo', verbose: false, retries: 3 });\nconst load = need('./load.js', 'load');\nassert.deepEqual(load(), { name: 'demo', verbose: false, retries: 3, timeout: 30 });\nfs.writeFileSync(file, JSON.stringify({ ...raw, timeout: 5 }));\ntry { assert.equal(load().timeout, 5); } finally { fs.writeFileSync(file, text); }\n",
+      "solution": [
+        {
+          "file": "settings.json",
+          "content": "{\n  \"name\": \"demo\",\n  \"verbose\": false,\n  \"retries\": 3\n}\n"
+        },
+        {
+          "file": "load.js",
+          "content": "const fs = require('node:fs');\nconst path = require('node:path');\nfunction load() {\n  const text = fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8');\n  return { timeout: 30, ...JSON.parse(text) };\n}\nmodule.exports = { load };\n"
+        }
+      ]
+    },
+    {
+      "id": "code-cli-sum",
+      "ask": "sum.js を作ってください。node sum.js 1 2 3.5 のように引数で渡した数の合計を、console.log で 1 行だけ出します（この例は 6.5）。数として読めない引数は飛ばします。引数が無ければ 0 を出します。",
+      "setup": [],
+      "judge": "const assert = require('node:assert/strict');\nconst { execFileSync } = require('node:child_process');\nconst path = require('node:path');\nconst run = (...args) => execFileSync(process.execPath, [path.join(__dirname, 'sum.js'), ...args], { encoding: 'utf8', timeout: 10000 }).trim();\nassert.equal(run('1', '2', '3.5'), '6.5');\nassert.equal(run(), '0');\nassert.equal(run('10', 'abc', '-4'), '6');\n",
+      "solution": [
+        {
+          "file": "sum.js",
+          "content": "let sum = 0;\nfor (const arg of process.argv.slice(2)) {\n  const n = Number(arg);\n  if (arg.trim() !== '' && Number.isFinite(n)) sum += n;\n}\nconsole.log(sum);\n"
+        }
+      ]
+    },
+    {
+      "id": "code-async-retry",
+      "ask": "retry.js を作ってください。関数 retry(fn, times) を module.exports = { retry } で出します。async の関数 fn を呼び、成功したらその値を返します。失敗（投げる・reject）したら、合わせて times 回まで呼び直します。times 回とも失敗したら、最後の失敗をそのまま投げます。待ち時間は入れません。",
+      "setup": [],
+      "judge": "const assert = require('node:assert/strict');\nconst pick = (m, name) => (m && m[name]) ?? (m && m.default && m.default[name]);\nconst need = (file, name) => { const f = pick(require(file), name); assert.equal(typeof f, 'function', `${file} が ${name} を出していません`); return f; };\nconst retry = need('./retry.js', 'retry');\n(async () => {\n  let calls = 0;\n  assert.equal(await retry(async () => { calls += 1; return 'ok'; }, 3), 'ok');\n  assert.equal(calls, 1);\n  calls = 0;\n  assert.equal(await retry(async () => { calls += 1; if (calls < 3) throw new Error('no ' + calls); return calls; }, 5), 3);\n  calls = 0;\n  await assert.rejects(retry(async () => { calls += 1; throw new Error('fail ' + calls); }, 3), /fail 3/);\n  assert.equal(calls, 3);\n})().catch((e) => { console.error(e.message); process.exit(1); });\n",
+      "solution": [
+        {
+          "file": "retry.js",
+          "content": "async function retry(fn, times) {\n  let last;\n  for (let i = 0; i < times; i += 1) {\n    try {\n      return await fn();\n    } catch (e) {\n      last = e;\n    }\n  }\n  throw last;\n}\nmodule.exports = { retry };\n"
+        }
+      ]
+    }
+  ]
+}
