@@ -87,6 +87,7 @@ PR の現在の `head.sha` と、見ているチェックの `head_sha` が一�
 
 **基のブランチで再現するかを確認する。** 自分の差分が原因でないものを
 直そうとして時間を溶かさない。
+main ブランチで落ちているテストは、その PR の問題でなくても、バグの帳簿に書く（`python3 .claude/skills/bug-first/scripts/bugs.py --add`。bug-first）。黙って残さない。
 
 ### 7. 待つ
 
@@ -139,3 +140,4 @@ CI: 1件失敗
 
 状態の値の意味、ログの取り方、コマンドの対応は
 `references/reading-checks.md` を読む。
+- 通知を必ず受け取り、終わる前に確認を出さず、終わったら結果を書く順番: `actions-watch`
