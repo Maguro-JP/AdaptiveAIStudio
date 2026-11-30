@@ -10,7 +10,9 @@
  * 数年で作法が変わるものに画面を預けたくない。
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
-import { innerCandidates, isNetworkModel } from '../core/network-provider.ts';
+import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
+import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
+import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
 import { proposalHere, actionRequest } from '../agent/proposals.ts';
@@ -32,12 +34,19 @@ import { revertLines, type RevertPick } from '../agent/hunks.ts';
 import { buildCompletionInput, cleanCompletion } from '../core/completion.ts';
 import { writeEnvValue } from '../core/env.ts';
 import { canRun } from '../core/which.ts';
-import { saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
+import { saveAbility, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
+import { extensionById, extensionDataDir, extensionEnabled, extensionForPath, listExtensions, offPanelKinds } from '../extensions/registry.ts';
+import { IdeaService, IdeasError } from '../extensions/ideas/service.ts';
+import { autoThemes } from '../extensions/ideas/themes.ts';
+import { FeedError, FeedStore } from '../extensions/ideas/feeds.ts';
+import { POLISH_SYSTEM, parsePolish, polishPrompt } from '../extensions/ideas/polish.ts';
+import { DEFAULT_LOCATION, WeatherSource } from '../core/knowledge-source.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, writeFile, mkdir, realpath, rename, rm, chmod } from 'node:fs/promises';
 import { protectedHit, isGitPattern } from '../core/harness-setup.ts';
 import { readJournal, writeWhole, type JournalRead } from '../core/journal-file.ts';
 import { createHash, randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { revealCommand } from '../core/opener.ts';
 import { join, dirname, basename, extname, normalize, resolve as resolvePath, relative, isAbsolute } from 'node:path';
@@ -51,7 +60,14 @@ import { LogFile } from '../core/logfile.ts';
 import { checkUpdate, applyUpdate } from '../core/update.ts';
 import { findInstalled } from '../runtime/llama-install.ts';
 import { findNewerOllama, findNewerGguf } from '../runtime/model-updates.ts';
-import { AVAILABLE_MODELS, lookupCatalog, STARTER_ID } from '../runtime/model-catalog.ts';
+import { AVAILABLE_MODELS, catalogMatch, catalogVersions, lookupCatalog, lookupVariant, STARTER_ID } from '../runtime/model-catalog.ts';
+import {
+  describePlacement, isOptionId, pickOption, placementAlternatives, placementDetail, placementOptions, planPlacement, reportedRam,
+  type OptionId, type PlacementAlternative, type PlacementCandidate, type PlacementMachine, type PlacementOption, type PlacementPlan, type PlanTune,
+} from '../runtime/placement.ts';
+import { applyHistory, readHistory } from '../runtime/placement-history.ts';
+import { chosenOption, setChoice } from '../runtime/placement-choice.ts';
+import { detectPlacementMachine, placementModelOf, planHere, refusalText } from '../runtime/placement-machine.ts';
 import { installModel, describeFetch, type FetchStatus } from '../runtime/model-install.ts';
 import { buildRuntime } from '../core/runtime-setup.ts';
 import { MachineCache } from '../runtime/machine.ts';
@@ -75,12 +91,14 @@ import { TaskRunner } from './tasks.ts';
 import { describeServers, deliverableCount } from '../mcp/tools.ts';
 import { listenOrExplain } from '../core/listen.ts';
 import { crossSiteReason } from './origin.ts';
+import { PhoneAccess, isLoopback, isPrivateAddress, canListenOn, lanAddresses, openWithoutToken, cookieFor } from './phone.ts';
+import { qrSvg } from './qr.ts';
 import {
   RUNTIME_KINDS, KIND_LABELS, isRuntimeKind, readSavedRuntime, saveRuntime,
   inspectModelsDir, ensureDefaultModelsDir, savedModelsDir, unquotePath, readSavedMcpServers,
 } from './settings.ts';
 import {
-  listGguf, chooseModel, tooBigForRam, looksLikeGguf, freePortFrom, INPROC_PORT, headsUp, CHOICE_WHY,
+  listGguf, chooseModel, looksLikeGguf, freePortFrom, INPROC_PORT, headsUp, CHOICE_WHY,
   type Backend,
 } from '../runtime/inproc.ts';
 import { totalmem } from 'node:os';
@@ -114,6 +132,7 @@ const TYPES: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
 /**
@@ -201,6 +220,13 @@ export interface UiServerOptions {
   config: AasConfig;
   port?: number;
   host?: string;
+  /**
+   * スマホから使うときに開ける LAN の住所（docs/PHONE.md）。既定はこの PC の私用の範囲の住所（`AAS_PHONE_ADDRESS` で名指しもできる）。
+   * 試験では 127.0.0.1 を渡す（ネットワークの形に頼らないため）。私用の範囲と自分の機械の中のほかは開けない。
+   */
+  phoneAddresses?: string[];
+  /** LAN の口の番号。既定は画面の口と同じ番号。試験では 0（空いているもの）。 */
+  phonePort?: number;
 }
 
 /** 画面へ流す出来事。CLI 側から呼んで、動いているものを見せる。 */
@@ -267,6 +293,17 @@ export interface Job {
 /** 段・続きを進めた結果。走らせた（started）・走らせずに済ませた（取り消された・止めた・閉じた・読めない。settled） */
 type StepOutcome = 'started' | 'settled';
 
+/**
+ * 画面と確かめ（check-work）が読む「本体が動いているか」。
+ *
+ * 本体（Session）がまだ無い間も、支度（モデルの読み込み・本体の組み立て）をしていれば動いている。ここは本体がある
+ * ときだけ見ていたので、作業場を変えた直後（本体を畳んだ直後）に送った依頼が、モデルを読んでいる 1 分のあいだ
+ * 「空いている」と返していた。Windows の check-work で、最初の質問を送って 5 秒で空の答えを読み、落ちた（答えは 1 分後に出ていた）。
+ */
+export function screenBusy(session: { busy: boolean } | undefined, thinking: boolean, prep: number): boolean {
+  return Boolean(session?.busy) || thinking || prep > 0;
+}
+
 export class UiServer {
   readonly #opts: UiServerOptions;
   readonly #clients = new Set<ServerResponse>();
@@ -294,6 +331,13 @@ export class UiServer {
   /** 立ち上げた時刻。やめたやり残しのうち、これより後の分を「戻す」に並べる */
   readonly #bootAt = Date.now();
   #server?: ReturnType<typeof createServer>;
+  /** スマホから使うときのパスフレーズとトークン（docs/PHONE.md）。立ち上げで読む。 */
+  #phone?: PhoneAccess;
+  /** LAN に開けた口。閉じているときは空。 */
+  #phoneServers: Array<ReturnType<typeof createServer>> = [];
+  /** LAN に開けた住所と番号（スマホに見せる URL を組むため）。 */
+  #phoneWhere: Array<{ host: string; port: number }> = [];
+  #phoneProblem = '';
   /** 点検を回す係。状態（走っている子）はそちらが持つ。 */
   /** 記録をファイルにも残す。困ったときの報告に、ここから直近を入れる。 */
   readonly #logFile = new LogFile(join(stateDir(), 'logs', 'ui.log'));
@@ -603,20 +647,15 @@ export class UiServer {
   async start(): Promise<string> {
     const host = this.#opts.host ?? '127.0.0.1';
     const port = this.#opts.port ?? 4174;
-    const server = createServer((req, res) => {
-      this.#handle(req, res).catch((e: unknown) => {
-        // 画面の不具合で本体を落とさない。
-        if (e instanceof BodyTooLarge) return refuseTooLarge(res, e.message);
-        if (e instanceof HandWriteRefused) return send(res, e.status, { error: e.message, ...e.extra });
-        send(res, 500, { error: e instanceof Error ? e.message : String(e) });
-      });
-    });
+    const server = createServer((req, res) => this.#serve(req, res, false));
     this.#server = server;
 
     // 0 を渡すと空いている口を選ぶ。実際に決まった番号を使う。
     // 塞がっていたら、番号だけでなく**次の一手**まで言う。
     const actual = await listenOrExplain(server, { port, host, what: '画面' });
     this.#url = `http://${host}:${actual}/`;
+    this.#phone = await PhoneAccess.load(join(stateDir(), 'phone.json'));
+    if (this.#phone.enabled) await this.#openPhone();
     await this.#pickInProcPort();
     // 前に消した会話を本当に消す。消した直後は「戻す」で戻せるよう `trash/` に移してあるだけ（`Conversations.remove`）。
     void this.#conversations.purgeTrash().then((n) => {
@@ -719,6 +758,10 @@ export class UiServer {
       journals: await this.journals(),
       approve: (req, meta) => this.#ask(req, meta),
       onLog: (level, text) => this.broadcast({ type: 'log', level, text }),
+      // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
+      escalate: (inner) => this.#escalateTarget(inner),
+      // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
+      abilities: () => this.#opts.config.abilities,
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
       // 画面が無い入口（端末）では置かない（`show_file` はそこでは使えない）。
       onShow: ({ path, line }) => this.broadcast({ type: 'show', path, ...(line === undefined ? {} : { line }) }),
@@ -1305,26 +1348,147 @@ export class UiServer {
     this.#clients.clear();
     // 開いたままの繋ぎ（keep-alive）も切る。close() は新しい繋ぎを断るだけで、
     // 残っている繋ぎが終わるまで返らない。
+    await timed('LAN の口を閉じるの', () => this.#closePhone());
     this.#server?.closeAllConnections?.();
     await timed('口を閉じるの', () => new Promise<void>((resolve) => this.#server?.close(() => resolve()) ?? resolve()));
   }
 
-  async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /** 受けた要求を捌く。画面の不具合で本体を落とさない。`viaPhone` は LAN の口から来たもの。 */
+  #serve(req: IncomingMessage, res: ServerResponse, viaPhone: boolean): void {
+    this.#handle(req, res, viaPhone).catch((e: unknown) => {
+      if (e instanceof BodyTooLarge) return refuseTooLarge(res, e.message);
+      if (e instanceof HandWriteRefused) return send(res, e.status, { error: e.message, ...e.extra });
+      send(res, 500, { error: e instanceof Error ? e.message : String(e) });
+    });
+  }
+
+  /** スマホに見せる URL（パスフレーズは # の後ろに置く。# の後ろは送られないので、記録にも残らない）。 */
+  #phoneUrls(): string[] {
+    return this.#phoneWhere.map((w) => `http://${w.host.includes(':') ? `[${w.host}]` : w.host}:${w.port}/phone.html`);
+  }
+
+  /** LAN に口を開ける。私用の範囲の住所だけ。開けなかった理由は設定の画面に出す。 */
+  async #openPhone(): Promise<void> {
+    await this.#closePhone();
+    const named = process.env['AAS_PHONE_ADDRESS']?.split(',').map((s) => s.trim()).filter(Boolean);
+    const wanted = this.#opts.phoneAddresses ?? named ?? lanAddresses();
+    const refused = wanted.filter((a) => !canListenOn(a));
+    const usable = wanted.filter((a) => canListenOn(a));
+    this.#phoneProblem = refused.length ? `公の住所には開けません: ${refused.join(', ')}` : '';
+    if (usable.length === 0) {
+      this.#phoneProblem ||= 'この PC に LAN の住所が見つかりません（Wi-Fi か有線に繋がっているか見てください）';
+      return;
+    }
+    const mainPort = Number(new URL(this.#url).port);
+    for (const host of usable) {
+      const s = createServer((req, res) => this.#serve(req, res, true));
+      try {
+        const port = await listenOrExplain(s, { port: this.#opts.phonePort ?? mainPort, host, what: 'スマホ用' });
+        this.#phoneServers.push(s);
+        this.#phoneWhere.push({ host, port });
+      } catch (e) {
+        this.#phoneProblem = e instanceof Error ? e.message : String(e);
+      }
+    }
+  }
+
+  async #closePhone(): Promise<void> {
+    const all = this.#phoneServers;
+    this.#phoneServers = [];
+    this.#phoneWhere = [];
+    await Promise.all(all.map((s) => new Promise<void>((resolve) => { s.closeAllConnections?.(); s.close(() => resolve()); })));
+  }
+
+  /**
+   * LAN の口（か、自分の機械の外）から来た要求の関所。止めたら true。
+   * 開いていなければ断る。私用の範囲の外からは断る。トークンの無い要求は、画面の頁とパスフレーズの口のほかは 401。
+   */
+  async #phoneGate(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
+    const from = req.socket.remoteAddress ?? '';
+    const phone = this.#phone;
+    if (!phone?.enabled) { send(res, 403, { error: 'スマホから使う設定が入っていません' }); return true; }
+    if (!isPrivateAddress(from) && !isLoopback(from)) { send(res, 403, { error: '家や会社の中（LAN）の外からの繋ぎは受けません' }); return true; }
+    const method = req.method ?? 'GET';
+    if (path === '/' || path === '/index.html') {
+      res.writeHead(302, { location: '/phone.html' });
+      res.end();
+      return true;
+    }
+    if (path === '/api/phone/pair' && method === 'POST') {
+      const body = await readBodyStrict(req);
+      const typed = body !== UNREADABLE && body && typeof body === 'object' ? (body as { passphrase?: unknown }).passphrase : undefined;
+      const got = await phone.pair(from, typed);
+      if (!got.ok) {
+        res.writeHead(got.status, { 'content-type': 'application/json; charset=utf-8', ...(got.retryAfterSec ? { 'retry-after': String(got.retryAfterSec) } : {}) });
+        res.end(JSON.stringify({ error: got.error }));
+        return true;
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'set-cookie': cookieFor(got.token), 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ paired: true }));
+      return true;
+    }
+    if (openWithoutToken(path, method)) return false;
+    if (!phone.allows(req.headers.cookie)) { send(res, 401, { error: 'パスフレーズで繋いでください', pair: '/phone.html' }); return true; }
+    // スマホの設定（パスフレーズを見る・作り直す・閉じる）は PC の画面からだけ
+    if (path === '/api/phone' || path.startsWith('/api/phone/')) { send(res, 403, { error: 'スマホの設定は PC の画面から変えてください' }); return true; }
+    return false;
+  }
+
+  async #handle(req: IncomingMessage, res: ServerResponse, viaPhone = false): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
 
     // よその頁から叩かれた要求は、口に入る前に断る。中身は読まない。
     if (path.startsWith('/api/')) {
       const refused = crossSiteReason(req.headers, req.method ?? 'GET', {
-        ownHosts: this.#opts.host ? [this.#opts.host] : [],
+        ownHosts: [...(this.#opts.host ? [this.#opts.host] : []), ...(viaPhone ? this.#phoneWhere.map((w) => w.host) : [])],
         guardReads: true,
       });
       if (refused) return send(res, 403, { error: refused });
     }
 
+    // LAN の口から来たもの、自分の機械の外から来たものは、パスフレーズのトークンを見る（docs/PHONE.md）。127.0.0.1 の画面は今までどおり
+    if (viaPhone || !isLoopback(req.socket.remoteAddress)) {
+      if (await this.#phoneGate(req, res, path)) return;
+    }
+
+    if (path === '/api/phone' && req.method === 'GET') {
+      const phone = this.#phone;
+      const urls = this.#phoneUrls();
+      return send(res, 200, {
+        enabled: phone?.enabled ?? false,
+        listening: urls.length > 0,
+        urls,
+        passphrase: phone?.passphrase ?? '',
+        qr: urls[0] && phone ? qrSvg(`${urls[0]}#p=${phone.passphrase}`, 'スマホで読むと、繋ぎ先とパスフレーズが入ります') : '',
+        problem: this.#phoneProblem,
+      });
+    }
+
+    if (path === '/api/phone' && req.method === 'POST') {
+      const body = await readBodyStrict(req);
+      const on = body !== UNREADABLE && body && typeof body === 'object' ? (body as { enabled?: unknown }).enabled : undefined;
+      if (typeof on !== 'boolean' || !this.#phone) return send(res, 400, { error: 'enabled（true か false）を送ってください' });
+      await this.#phone.setEnabled(on);
+      if (on) await this.#openPhone();
+      else { await this.#closePhone(); this.#phoneProblem = ''; }
+      return send(res, 200, { enabled: on, listening: this.#phoneServers.length > 0, urls: this.#phoneUrls(), problem: this.#phoneProblem });
+    }
+
+    if (path === '/api/phone/regenerate' && req.method === 'POST') {
+      if (!this.#phone) return send(res, 503, { error: 'まだ立ち上げの途中です' });
+      const passphrase = await this.#phone.regenerate();
+      return send(res, 200, { passphrase });
+    }
+
     if (path === '/api/layout' && req.method === 'GET') {
       const { layout, repairs } = await loadLayout();
-      return send(res, 200, { layout, repairs, presets: PRESETS.map((p) => ({ id: p.id, name: p.name })), kinds: PANEL_KINDS });
+      // 切ってある拡張機能のパネルは、種類の一覧から外す。画面は `off` の種類を表示の一覧に出さず、並びに在れば閉じる
+      const off = offPanelKinds(this.#opts.config);
+      return send(res, 200, {
+        layout, repairs, presets: PRESETS.map((p) => ({ id: p.id, name: p.name })),
+        kinds: PANEL_KINDS.filter((k) => !off.includes(k)), off,
+      });
     }
 
     if (path === '/api/layout' && req.method === 'PUT') {
@@ -1678,11 +1842,28 @@ export class UiServer {
        * 数だけ返して、画面で「在るが、いまの動かし方では使わない」と言えるようにする。
        */
       const localGguf = usesGguf(runtime.id) ? 0 : (await listGguf(dir).catch(() => [])).length;
+      // この機械でどう置くか。**取ってくる前・読む前に見せる。**GGUF を読む道だけ（Ollama は自分で決める）
+      const placing = usesGguf(runtime.id);
+      // backend は、少しだけ待つ。初めて訊くと読む側を起こすので、秒の単位で掛かる（設定を開いた直後の一覧が空のまま出ていた）。
+      // 間に合わなければ、最後に分かったもので数えて返す。訊いた答えは次の一覧から効く
+      const asked = placing && runtime.id === 'inproc' ? this.#backendOf(runtime) : undefined;
+      const backend = asked
+        ? await Promise.race([asked, new Promise<undefined>((r) => setTimeout(() => r(undefined), 300).unref())]) ?? this.#lastBackend
+        : undefined;
+      const machine = placing ? await this.#placementMachine(dir, backend).catch(() => undefined) : undefined;
+      const have = new Set(installed.map((m) => m.ref.toLowerCase()));
       return send(res, 200, {
         runtime: runtime.id,
         localGguf,
         // GGUF を置く道では、絶対の道も返す。画面で開く・コピーするため（Ollama にはファイルが無い）。
-        installed: installed.map((m) => ({ ref: m.ref, sizeBytes: m.sizeBytes, ...(usesGguf(runtime.id) ? { path: join(dir, m.ref) } : {}) })),
+        // この PC に合うか（速いメモリに丸ごと入る）と、合うものの中でいちばん大きいものの勧め（DECISIONS 2026-11-28）
+        installed: markSuits(await Promise.all(installed.map(async (m) => ({
+          ref: m.ref, sizeBytes: m.sizeBytes,
+          ...(usesGguf(runtime.id) ? { path: join(dir, m.ref) } : {}),
+          ...(placing ? await this.#placementFor(dir, m.ref, m.sizeBytes, backend, installed.map((x) => x.ref)) : {}),
+        }))), (m) => m.sizeBytes ?? 0),
+        // どの部品で動かすか（CUDA・Vulkan・CPU）。計画の前提なので、同じ所に出す
+        engine: backend ? (backend.gpu === false ? 'CPU' : `${backend.gpu.toUpperCase()}${backend.devices[0] ? `（${backend.devices[0]}）` : ''}`) : null,
         llamaServer: llama ?? null,
         // 用意する一手。配った形には npm が無いので、置かれ方に合う形で渡す（画面が `npm run llama` と決め打ちしていた）
         llamaHint: how('llama'),
@@ -1690,12 +1871,62 @@ export class UiServer {
         modelsDir: dir,
         // 取ってきている最中か、失敗したか。**押した板に出すために返す。**
         fetching: this.#fetching ?? null,
-        catalog: AVAILABLE_MODELS.map((m) => ({
+        catalog: markSuits(AVAILABLE_MODELS.map((m) => ({
           id: m.id, note: m.note, approxGB: m.approxGB,
+          ...(machine ? (() => {
+            const bytes = m.facts?.bytes ?? m.approxGB * 1024 ** 3;
+            // もう手元に在るものは、ディスクの空きを数えない
+            const plain = (x: string): string => x.replace(/[^a-z0-9.]/g, '');
+            const downloaded = [...have].some((ref) => plain(ref).includes(plain(m.id)));
+            const plan = planPlacement({
+              ref: m.id, fileBytes: bytes, downloaded,
+              ...(m.facts ? { layers: m.facts.layers, kvBytesPerToken: m.facts.kvBytesPerToken, ...(m.facts.activeRatio ? { activeRatio: m.facts.activeRatio } : {}) } : {}),
+            }, machine);
+            // 入らない・SSD から読むものには、動く形（一覧に在る別の版）を付ける。「入りません」で終わらせない
+            const alternatives = placementAlternatives(
+              { family: m.repo, quant: m.quant, fileBytes: bytes, plan }, this.#placementCandidates(installed.map((x) => x.ref)), machine,
+            );
+            return {
+              ...this.#placementView(plan, bytes), needDiskBytes: Math.round(bytes * 1.1),
+              alternatives: alternatives.map((a) => ({ id: a.id, kind: a.kind, line: a.line, downloaded: a.downloaded })),
+            };
+          })() : {}),
           // GGUF を自分で置く道（llamacpp / inproc）では、保存先に入れる元を出す。
           // Ollama の名前を出しても、そちらでは使えない。
           ref: runtime.id === 'ollama' ? m.ollama : m.repo,
-        })),
+        })), (m) => m.approxGB),
+      });
+    }
+
+    /*
+     * 置き方を選ぶ（docs/PLACEMENT.md の「置き方を選ぶ」）。選んだものは覚えて、次に読むときから使う。
+     * `auto`（おまかせ）を選ぶと、覚えを消して既定に戻る。読んであるモデルなら解いて、次の送信で選んだ置き方で読み直す。
+     */
+    if (path === '/api/models/placement' && req.method === 'PUT') {
+      const body = await readBody(req) as { ref?: unknown; option?: unknown };
+      if (typeof body.ref !== 'string' || !isOptionId(body.option)) return send(res, 400, { error: 'ref と option（auto・short・long）が要ります' });
+      const runtime = await this.#localRuntime();
+      if (!usesGguf(runtime.id)) return send(res, 400, { error: '置き方を選べるのは、GGUF を読む動かし方のときだけです' });
+      const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+      const found = (await runtime.list()).find((m) => m.ref === body.ref);
+      if (!found) return send(res, 404, { error: `${body.ref} は手元にありません` });
+      const machine = await this.#placementMachine(dir);
+      const options = placementOptions(await placementModelOf(join(dir, found.ref), found.ref, found.sizeBytes), machine);
+      const picked = options.find((o) => o.id === body.option);
+      if (!picked) return send(res, 409, { error: 'この PC では、その置き方は選べません（動かないか、おまかせと変わりません）' });
+      await setChoice(found.ref, picked.id);
+      // 起動時の読み込みが走っているなら、済むのを待つ（待たないと、前の置き方で読み終えたものが残り、選んだ置き方が次の送信に効かない）
+      if (this.#preloading) await this.#preloading.catch(() => undefined);
+      const wasLoaded = runtime.id === 'inproc' && runtime.loaded().includes(found.ref);
+      // 答えている最中のものは解かない（終わってから効く）
+      const working = screenBusy(this.#session, this.#thinking, this.#prep);
+      if (wasLoaded && !working) await runtime.unload(found.ref).catch(() => undefined);
+      this.broadcast({ type: 'log', level: 'info', text: `${found.ref} の置き方を「${picked.label}」にしました（${picked.line}）` });
+      this.broadcast({ type: 'stateChanged' });
+      return send(res, 200, {
+        ok: true, chosen: picked.id, label: picked.label,
+        note: picked.isDefault ? '既定の置き方に戻しました。' : `「${picked.label}」で置きます。`,
+        when: wasLoaded && working ? '作業中なので、立ち上げ直すか、モデルを選び直すと効きます。' : '次の送信で、この置き方で読みます。',
       });
     }
 
@@ -1788,18 +2019,7 @@ export class UiServer {
        * 押した人には「■ が効かない」としか見えない。答えが無いのは許可ではない
        * ので、拒否として解く。
        */
-      for (const { finish } of this.#pending.values()) finish(false);
-      this.#pending.clear();
-      for (const ac of this.#background) ac.abort();
-      // モデルの取得も止める（取りかけた分は残るので、もう一度押せば続きから取る）
-      this.#fetchAbort?.abort();
-      // 順番待ちも取り消す。残すと、止めた依頼の終わりで次が「続けます」で走り出す（■ が効かないと見える）
-      const dropped = this.#queue.splice(0).length;
-      if (dropped > 0) {
-        this.broadcast({ type: 'queue', waiting: 0 });
-        this.broadcast({ type: 'log', level: 'warn', text: `順番待ちの依頼 ${dropped} 件も取り消しました` });
-      }
-      this.#session?.abort();
+      const dropped = this.#cancelAll();
       return send(res, 200, { ok: true, dropped });
     }
 
@@ -1815,7 +2035,7 @@ export class UiServer {
        */
       return send(res, 200, {
         approvals: this.#waitingApprovals(),
-        busy: live !== undefined && this.#mainBusy(live),
+        busy: screenBusy(live, this.#thinking, this.#prep),
         planning: this.#planning,
       });
     }
@@ -1943,8 +2163,151 @@ export class UiServer {
       }
     }
 
+    /*
+     * 拡張機能（docs/EXTENSIONS.md）。一覧と入り切り。保存したら、いま動いている設定にも入れる（その場で効く）。
+     * 切ってある拡張機能の API は、ここより下へ行く前に 404 で返す。LAN の口（スマホ）には、拡張機能の API を出さない。
+     */
+    if (path === '/api/extensions' && (req.method === 'GET' || req.method === 'PUT')) {
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { id?: unknown; enabled?: unknown };
+        const spec = typeof body.id === 'string' ? extensionById(body.id) : undefined;
+        if (!spec) return send(res, 400, { error: 'id（拡張機能の名前）が要ります' });
+        if (typeof body.enabled !== 'boolean') return send(res, 400, { error: 'enabled（true か false）が要ります' });
+        await saveExtensionEnabled(spec.id, body.enabled);
+        this.#opts.config.extensions = {
+          ...this.#opts.config.extensions,
+          [spec.id]: { ...this.#opts.config.extensions?.[spec.id], enabled: body.enabled },
+        };
+      }
+      return send(res, 200, {
+        extensions: listExtensions(this.#opts.config).map((e) => ({ id: e.id, name: e.name, description: e.description, panel: e.panel, enabled: e.enabled })),
+      });
+    }
+    const extension = extensionForPath(path);
+    if (extension) {
+      if (viaPhone) return send(res, 404, { error: 'この口には、拡張機能はありません' });
+      if (!extensionEnabled(this.#opts.config, extension.id)) {
+        return send(res, 404, { error: `拡張機能「${extension.name}」は切ってあります（設定 → 拡張機能 で入れられます）` });
+      }
+      if (extension.id === 'ideas') return this.#ideasApi(path, req, res);
+    }
+
+    /*
+     * 確かめで押し戻された頼みを、大きいモデルに回すか。保存したら、いま動いている設定にも入れる（次の頼みから効く）。
+     * `target` は、いま回すとしたらどこへ回るか（回せないなら、その理由）。切り替える前に見える。
+     */
+    if (path === '/api/escalate' && (req.method === 'GET' || req.method === 'PUT')) {
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { enabled?: unknown };
+        if (typeof body.enabled !== 'boolean') return send(res, 400, { error: 'enabled（true か false）が要ります' });
+        await saveEscalate(body.enabled);
+        const next = { ...this.#opts.config.escalate };
+        if (body.enabled) delete next.enabled; else next.enabled = false;
+        if (Object.keys(next).length > 0) this.#opts.config.escalate = next; else delete this.#opts.config.escalate;
+      }
+      const enabled = this.#opts.config.escalate?.enabled !== false;
+      const target = await this.#escalateTarget(innerCandidates(this.#session?.candidates ?? []), true).catch((e: unknown): EscalateAnswer => ({
+        state: 'none', why: `調べられませんでした（${e instanceof Error ? e.message : String(e)}）`,
+      }));
+      return send(res, 200, {
+        enabled,
+        target: target.state === 'ready' ? { ready: true, label: target.label } : { ready: false, why: target.state === 'none' ? target.why : '' },
+      });
+    }
+
+    /*
+     * 足しの力（答えの形を縛る・長い文の区切り読み・批評）の入り切り。GET は今の状態、PUT は { id, enabled } で 1 つ切り替える。
+     * 批評は、いま批評に使える大きいモデルが在るか（無ければ理由）も返す。
+     */
+    if (path === '/api/abilities' && (req.method === 'GET' || req.method === 'PUT')) {
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { id?: unknown; enabled?: unknown };
+        if (!isAbilityId(body.id) || typeof body.enabled !== 'boolean') return send(res, 400, { error: 'id（shapeAnswers・longRead・critique）と enabled（true か false）が要ります' });
+        await saveAbility(body.id, body.enabled);
+        const next: Record<string, boolean> = { ...this.#opts.config.abilities };
+        if (body.enabled === ABILITY_DEFAULT[body.id]) delete next[body.id]; else next[body.id] = body.enabled;
+        if (Object.keys(next).length > 0) this.#opts.config.abilities = next; else delete this.#opts.config.abilities;
+      }
+      const target = await this.#escalateTarget(innerCandidates(this.#session?.candidates ?? []), true).catch((e: unknown): EscalateAnswer => ({
+        state: 'none', why: `調べられませんでした（${e instanceof Error ? e.message : String(e)}）`,
+      }));
+      return send(res, 200, {
+        abilities: ABILITY_IDS.map((id) => ({ id, label: ABILITY_LABEL[id], enabled: abilityOn(this.#opts.config.abilities, id) })),
+        critic: target.state === 'ready' ? { ready: true, label: target.label } : { ready: false, why: target.state === 'none' ? target.why : '' },
+      });
+    }
+
+    // 天気の既定の場所。保存したら、いま動いている設定にも入れる（立ち上げ直さずに次の問いから効く）
+    if (path === '/api/location' && req.method === 'GET') {
+      return send(res, 200, { location: this.#opts.config.location ?? DEFAULT_LOCATION, default: DEFAULT_LOCATION });
+    }
+    if (path === '/api/location' && req.method === 'PUT') {
+      const body = (await readBody(req) ?? {}) as { location?: unknown };
+      const place = typeof body.location === 'string' ? body.location.trim().slice(0, 60) : '';
+      await saveLocation(place);
+      if (place) this.#opts.config.location = place;
+      else delete this.#opts.config.location;
+      return send(res, 200, { location: this.#opts.config.location ?? DEFAULT_LOCATION });
+    }
+
     if (path === '/api/config' && req.method === 'PUT') {
       return this.#saveConfig(req, res);
+    }
+
+    /*
+     * ブロックでつくる画面（docs/BLOCKS.md）。向き・天気・AI に頼む。ファイルは /api/file を使う（作業場の中だけ、戻すに残る）。
+     */
+    if (path === '/api/blocks/direction' && req.method === 'GET') {
+      // 前の「左上から右下」（diag）は「左上から右（折り返し）」（wrap）として返す。覚えた設定は壊さない
+      const saved = this.#opts.config.blocksDirection;
+      return send(res, 200, { direction: saved === 'diag' ? 'wrap' : (saved ?? 'ltr') });
+    }
+    if (path === '/api/blocks/direction' && req.method === 'PUT') {
+      const body = (await readBody(req) ?? {}) as { direction?: unknown };
+      // diag は前の名前。受けたら wrap として覚える
+      const asked = body.direction === 'diag' ? 'wrap' : body.direction;
+      const dir = typeof asked === 'string' && ['ltr', 'ttb', 'wrap'].includes(asked) ? asked : '';
+      if (!dir) return send(res, 400, { error: '向きは ltr・ttb・wrap のどれかです' });
+      await saveBlocksDirection(dir);
+      this.#opts.config.blocksDirection = dir;
+      return send(res, 200, { direction: dir });
+    }
+    if (path === '/api/blocks/weather' && req.method === 'POST') {
+      const body = (await readBody(req) ?? {}) as { place?: unknown; day?: unknown };
+      const place = typeof body.place === 'string' && body.place.trim() ? body.place.trim().slice(0, 60) : (this.#opts.config.location ?? DEFAULT_LOCATION);
+      const day = body.day === 0 ? '今日' : body.day === 2 ? 'あさって' : '明日';
+      try {
+        // 会話と同じく、取り直すたびに時間切れを延ばす（8・16・32 秒）。全体は画面が待てる 1 分の内に収める
+        const got = await fetchLiveWithRetry(new WeatherSource({ location: () => place }), `${day}の${place}の天気`, AbortSignal.timeout(58_000));
+        if (!got) return send(res, 200, { error: '天気を取れませんでした（予報が返りませんでした）' });
+        const word = /天気は([^、（]+)/.exec(got.answer)?.[1] ?? '';
+        return send(res, 200, { text: got.answer, rain: /雨|雪/.test(word) });
+      } catch (e) {
+        return send(res, 200, { error: `天気を取れませんでした: ${(e as Error).message}` });
+      }
+    }
+    if (path === '/api/blocks/ask' && req.method === 'POST') {
+      const body = (await readBody(req) ?? {}) as { prompt?: unknown; system?: unknown };
+      const prompt = typeof body.prompt === 'string' ? body.prompt.slice(0, 8000) : '';
+      if (!prompt.trim()) return send(res, 400, { error: '頼みが空です' });
+      const missing = await this.#readyToThink(false).catch((e: unknown) => `見に行けませんでした: ${(e as Error).message}`);
+      if (missing) return send(res, 200, { error: missing === NOT_LOADED_YET ? 'モデルをまだ読んでいません（会話で一度話しかけると読みます）' : missing });
+      const session = await this.session();
+      if (this.#busyNow(session)) return send(res, 200, { error: 'いま作業中です。終わってから動かしてください' });
+      let text = '';
+      try {
+        for await (const ev of session.orchestrator.run({
+          candidates: session.candidates,
+          system: typeof body.system === 'string' ? body.system.slice(0, 8000) : '短く日本語で答えてください。',
+          messages: [{ role: 'user', content: prompt }], temperature: 0, maxTokens: 1024,
+        }, AbortSignal.timeout(120_000))) {
+          if (ev.type === 'text') text += ev.delta;
+          else if (ev.type === 'failed') return send(res, 200, { error: ev.error.message });
+        }
+      } catch (e) {
+        return send(res, 200, { error: (e as Error).message });
+      }
+      return send(res, 200, { text: text.trim() });
     }
 
 
@@ -2036,11 +2399,14 @@ export class UiServer {
 
     if (path === '/api/quit' && req.method === 'POST') {
       const session = this.#session;
-      if ((session && this.#busyNow(session)) || this.#prep > 0 || this.#queue.length > 0) {
-        return send(res, 409, { error: 'いま作業中です。終わってから終了してください' });
-      }
       if (!this.#opts.onQuit) return send(res, 501, { error: 'この入口からは終了できません' });
-      this.broadcast({ type: 'log', level: 'info', text: '終了します' });
+      // 「終了」は必ず効く。作業中なら、承認待ちを拒否で解き、作業と子の処理を止めてから終わる
+      // （作業中に 409 で断ると、承認待ちのまま終われなかった。記録の書き出しは stop() が行う）
+      const busy = (session && this.#busyNow(session)) || this.#prep > 0 || this.#queue.length > 0;
+      if (busy) {
+        this.#cancelAll();
+        this.broadcast({ type: 'log', level: 'warn', text: '作業中の依頼を止めて終了します' });
+      } else this.broadcast({ type: 'log', level: 'info', text: '終了します' });
       send(res, 200, { quitting: true });
       // 返事を出し切ってから止める
       setTimeout(() => this.#opts.onQuit?.(), 200).unref?.();
@@ -3129,7 +3495,7 @@ export class UiServer {
       return;
     }
 
-    return this.#static(path, res);
+    return this.#static(path, res, req);
   }
 
   /**
@@ -3156,14 +3522,15 @@ export class UiServer {
     gguf: unknown[]; dirState: string; slow: boolean;
   }> {
     const read = (async () => ({
-      gguf: await Promise.all((await listGguf(liveDir)).map(async (m) => ({
+      gguf: markSuits(await Promise.all((await listGguf(liveDir)).map(async (m, _i, all) => ({
         ...m,
         // 絶対の道。画面で開く・コピーするため。
         path: join(liveDir, m.ref),
-        tooBig: tooBigForRam(m.sizeBytes, totalmem()) ?? null,
+        // どう置いても入らないときだけ付く（メモリより大きいだけなら、SSD から読む計画になる）。計画は `plan` に一行で
+        ...(await this.#placementFor(liveDir, m.ref, m.sizeBytes, undefined, all.map((x) => x.ref))),
         // 名前だけ .gguf の別物も、一覧で分かるように。
         notGguf: !(await looksLikeGguf(join(liveDir, m.ref))),
-      }))),
+      }))), (m) => m.sizeBytes ?? 0),
       // GGUF が0件のとき、保存先そのものが無いのか、空なのかで打つ手が違う。
       dirState: await inspectModelsDir(liveDir),
       slow: false,
@@ -3381,6 +3748,23 @@ export class UiServer {
    * 何かが動いているか（本体の依頼・考え中・読み込み中・横で走っている会話）。
    * 立ち上げ直し・モデルの切り替え・「戻す」・保存など、作業場や本体を止める口はこれで断る。
    */
+  /** 動いている作業を全部止める（承認待ちは拒否として解き、順番待ちも取り消す）。取り消した順番待ちの件数を返す。 */
+  #cancelAll(): number {
+    for (const { finish } of this.#pending.values()) finish(false);
+    this.#pending.clear();
+    for (const ac of this.#background) ac.abort();
+    // モデルの取得も止める（取りかけた分は残るので、もう一度押せば続きから取る）
+    this.#fetchAbort?.abort();
+    // 順番待ちも取り消す。残すと、止めた依頼の終わりで次が「続けます」で走り出す（■ が効かないと見える）
+    const dropped = this.#queue.splice(0).length;
+    if (dropped > 0) {
+      this.broadcast({ type: 'queue', waiting: 0 });
+      this.broadcast({ type: 'log', level: 'warn', text: `順番待ちの依頼 ${dropped} 件も取り消しました` });
+    }
+    this.#session?.abort();
+    return dropped;
+  }
+
   #busyNow(session: Session): boolean {
     return this.#mainBusy(session) || this.#side.size > 0 || session.anyBusy;
   }
@@ -3540,7 +3924,315 @@ export class UiServer {
    */
   async #backendOf(runtime: LocalRuntime): Promise<Backend | undefined> {
     if (!runtime.backend) return undefined;
-    return runtime.backend().catch(() => undefined);
+    const got = await runtime.backend().catch(() => undefined);
+    if (got) this.#lastBackend = got;
+    return got;
+  }
+
+  /**
+   * 確かめで押し戻された頼みを回す先（`Session` に渡す。訊かれるのは、押し戻しが続いたときだけ）。
+   * 取ってある中で、今のモデルより大きく、この機械の計画で動くもののうち、いちばん大きいもの。`evenIfOff` は、切ってあっても回す先を調べる（設定の画面に見せるため）。
+   */
+  /** アイデアの拡張機能の本体。最初に呼ばれたときに作る（切ってある間は作らない）。 */
+  #ideas: IdeaService | undefined;
+  #ideasService(): IdeaService {
+    this.#ideas ??= new IdeaService(extensionDataDir('ideas'));
+    return this.#ideas;
+  }
+  /** アイデアの材料にするフィード（docs/IDEAS-DESIGN.md）。既定は切。拡張機能を切ってある間は、口ごと 404 なので取りに行かない。 */
+  #feeds: FeedStore | undefined;
+  #feedStore(): FeedStore {
+    this.#feeds ??= new FeedStore(extensionDataDir('ideas'));
+    return this.#feeds;
+  }
+
+  /** 自動で採るテーマの語。今の作業場のフォルダの名前と、見ている会話の直近の依頼（新しいものが先）から採る。 */
+  #ideaThemes(): string[] {
+    const asked: string[] = [];
+    for (const m of this.#session?.history ?? []) {
+      if (m.role === 'user' && !m.nudge && typeof m.content === 'string') asked.push(m.content.slice(0, 2000));
+    }
+    return autoThemes({ workRoot: this.#workRoot(), recentRequests: asked.slice(-6).reverse() });
+  }
+
+  /**
+   * アイデアの拡張機能の API（docs/IDEAS.md）。口の名前は IDEAMAN のツールの名前に寄せてある
+   * （receive・browse・follow_chain・rate・register_theme・list_themes・stock_status）。
+   * 札は語の掛け合わせで作るので、モデルもネットワークも要らない。磨き（polish）だけが、手元のモデルを使う。
+   */
+  async #ideasApi(path: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const ideas = this.#ideasService();
+    const name = path.slice('/api/ideas/'.length);
+    const seedOf = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : undefined);
+    try {
+      if (req.method === 'GET') {
+        if (name === 'list_themes') return send(res, 200, await ideas.listThemes(this.#ideaThemes()));
+        if (name === 'browse') return send(res, 200, { saved: await ideas.browse() });
+        if (name === 'threads') return send(res, 200, { threads: await ideas.threads() });
+        if (name === 'stock_status') return send(res, 200, { ...(await ideas.status()), polish: await ideas.polishEnabled() });
+        if (name === 'feeds') return send(res, 200, await this.#feedStore().view());
+        return send(res, 404, { error: 'その口はありません' });
+      }
+      if (req.method !== 'POST') return send(res, 405, { error: 'GET か POST で呼んでください' });
+      const body = (await readBody(req) ?? {}) as Record<string, unknown>;
+      const auto = this.#ideaThemes();
+      const text = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 200) : '');
+      if (name === 'receive') {
+        const seed = seedOf(body.seed);
+        const count = seedOf(body.count);
+        const focus = text(body.focus);
+        // フィードが入りなら、古いときだけ取り直してから、取ってある項目を材料に渡す。取れなくても、札は手元のデータだけで出す
+        const feeds = this.#feedStore();
+        await feeds.refreshIfStale();
+        const sparks = await feeds.items();
+        const cards = await ideas.receive({ auto, sparks, ...(seed !== undefined ? { seed } : {}), ...(count !== undefined ? { count } : {}), ...(focus ? { focus } : {}) });
+        return send(res, 200, { cards, ...(await ideas.listThemes(auto)), polish: await ideas.polishEnabled(), feeds: await feeds.view() });
+      }
+      if (name === 'feeds') return send(res, 200, await this.#feedStore().saveSettings({ enabled: body.enabled, urls: body.urls }));
+      if (name === 'feeds_fetch') {
+        const feeds = this.#feedStore();
+        await feeds.refresh();
+        return send(res, 200, await feeds.view());
+      }
+      // 思いつきを 1 行で置いて広げる・札を育てて筋に残す（筋は threads で開き直せる）
+      if (name === 'plant') {
+        const seed = seedOf(body.seed);
+        return send(res, 200, await ideas.plant(typeof body.text === 'string' ? body.text.slice(0, 2000) : '', { auto, ...(seed !== undefined ? { seed } : {}) }));
+      }
+      if (name === 'grow') {
+        const seed = seedOf(body.seed);
+        return send(res, 200, await ideas.grow(text(body.thread), text(body.id) || undefined, { auto, ...(seed !== undefined ? { seed } : {}) }));
+      }
+      if (name === 'follow_chain') {
+        const seed = seedOf(body.seed);
+        return send(res, 200, { card: await ideas.followChain(text(body.id), { auto, ...(seed !== undefined ? { seed } : {}) }) });
+      }
+      if (name === 'combine') {
+        const seed = seedOf(body.seed);
+        return send(res, 200, { card: await ideas.combineTwo(text(body.a), text(body.b), seed !== undefined ? { seed } : {}) });
+      }
+      if (name === 'rate') {
+        if (typeof body.value !== 'number') return send(res, 400, { error: 'value（1 で残す、0 でやめる）が要ります' });
+        return send(res, 200, await ideas.rate(text(body.id), body.value));
+      }
+      if (name === 'register_theme' || name === 'remove_theme' || name === 'restore_theme') {
+        const term = name === 'register_theme' ? await ideas.registerTheme(text(body.term))
+          : name === 'remove_theme' ? await ideas.removeTheme(text(body.term)) : await ideas.restoreTheme(text(body.term));
+        return send(res, 200, { term, ...(await ideas.listThemes(auto)) });
+      }
+      if (name === 'polish_enabled') {
+        if (typeof body.enabled !== 'boolean') return send(res, 400, { error: 'enabled（true か false）が要ります' });
+        return send(res, 200, { polish: await ideas.setPolishEnabled(body.enabled) });
+      }
+      if (name === 'polish') return send(res, 200, await this.#polishIdeas(ideas, Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === 'string').slice(0, 5) : []));
+      if (name === 'unpolish') {
+        const id = text(body.id);
+        await ideas.setPolished({ [id]: '' });
+        return send(res, 200, { cards: await ideas.cards([id]) });
+      }
+      return send(res, 404, { error: 'その口はありません' });
+    } catch (e) {
+      // 利用者に言える断り（語でない・札を覚えていない・上限）は、理由をそのまま返す
+      if (e instanceof IdeasError || e instanceof FeedError) return send(res, 400, { error: e.message });
+      throw e;
+    }
+  }
+
+  /**
+   * 手元のモデルで、札の文を磨き、いちばん試す値打ちのある 1 枚を選ばせる。
+   * モデルが無い・まだ読んでいない・作業中・切ってあるときは、何もせずに理由を返す（札は元の文のまま使える）。
+   * 磨くためにモデルを読みには行かない（札を見るだけの人の機械を、読み込みで塞がない）。
+   */
+  async #polishIdeas(ideas: IdeaService, ids: string[]): Promise<{ cards?: unknown[]; best?: string; skipped?: string }> {
+    if (!(await ideas.polishEnabled())) return { skipped: '磨きは切ってあります' };
+    const cards = (await ideas.cards(ids)).filter((c) => !c.polished);
+    if (cards.length === 0) return { cards: [] };
+    const missing = await this.#readyToThink(false).catch((e: unknown) => `見に行けませんでした: ${(e as Error).message}`);
+    if (missing) return { skipped: missing === NOT_LOADED_YET ? 'モデルをまだ読んでいません（会話で一度話しかけると、次から磨きます）' : missing };
+    const session = await this.session();
+    if (this.#busyNow(session)) return { skipped: 'いま作業中です（終わってから磨きます）' };
+    const asked = cards.map((c) => ({ id: c.id, text: c.original, ...(c.material ? { material: c.material } : {}) }));
+    let out = '';
+    try {
+      for await (const ev of session.orchestrator.run({
+        candidates: session.quiet, system: POLISH_SYSTEM,
+        messages: [{ role: 'user', content: polishPrompt(asked) }], temperature: 0.3, maxTokens: 700,
+        // 会話の続きではない。会話の口の続き（KV）を上書きしないよう、補助の口で回す
+        aux: true,
+      }, AbortSignal.timeout(120_000))) {
+        if (ev.type === 'text') out += ev.delta;
+        else if (ev.type === 'failed') return { skipped: ev.error.message };
+      }
+    } catch (e) {
+      return { skipped: (e as Error).message };
+    }
+    const read = parsePolish(out, asked);
+    await ideas.setPolished(read.texts);
+    return { cards: await ideas.cards(Object.keys(read.texts)), ...(read.best ? { best: read.best } : {}) };
+  }
+
+  async #escalateTarget(inner: readonly string[], evenIfOff = false): Promise<EscalateAnswer> {
+    const cfg = this.#opts.config.escalate;
+    if (cfg?.enabled === false && !evenIfOff) return { state: 'off' };
+    const runtime = await this.#localRuntime();
+    if (runtime.id !== 'inproc') return { state: 'none', why: 'この中で読む動かし方（inproc）のときだけ回せます' };
+    // 今のモデル: 候補の先頭（`口の名前:モデル`）。まだ読んでいなければ、読んであるもの・設定で選んだもの
+    const head = inner[0];
+    const cut = head ? head.indexOf(':') : -1;
+    const provider = cut > 0 ? head!.slice(0, cut) : 'inproc';
+    // 候補がまだ無いとき（選び直した直後・設定の画面）は、選んであるもの。それも無ければ、読んであるもの
+    const models = await runtime.list();
+    const backend = this.#lastBackend;
+    // それも無い（立ち上げ直した直後で、まだ何も読んでいない）なら、送ったときに読むもの（`#readyToThink` と同じ選び方）。
+    // **今のモデルが分からないまま選ばない。**分からないと、今のモデル自身を「大きい」と言ってしまう（設定の画面と記録が食い違った）
+    const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0]
+      ?? await this.#modelToRead(models, backend);
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const ssd = new Set<string>();
+    const picked = await pickLargeModel({
+      models,
+      ...(current ? { current } : {}),
+      ...(cfg?.model ? { wanted: cfg.model } : {}),
+      canRun: async (m) => {
+        if (!(await looksLikeGguf(modelPath(dir, m.ref)))) return false;
+        const { plan } = await planHere({
+          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
+          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+        });
+        if (plan.possible && plan.fit === 'ssd') ssd.add(m.ref);
+        return plan.possible;
+      },
+    });
+    if (picked.ref === undefined) return { state: 'none', why: picked.why };
+    // 回す先が速いメモリに入り切らず SSD から読むなら、そう言う（待ちが増える）
+    return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref, ...(ssd.has(picked.ref) ? { fromSsd: true } : {}) };
+  }
+
+  /** 何も読んでいないときに、送ったら読むモデル（`#readyToThink` と同じ `chooseModel`）。モデルのプロセスは起こさない。 */
+  async #modelToRead(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<string | undefined> {
+    if (models.length === 0) return undefined;
+    const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
+    const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
+    const picked = chooseModel(models, reportedRam(totalmem()), this.#opts.config.runtime?.model, {
+      hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+      fast: await this.#fastRefs(models, backend),
+    });
+    return picked?.chosen.ref;
+  }
+
+  /**
+   * この PC の速いメモリ（VRAM と RAM）に丸ごと入るモデル（置き方の計画で「快適」か「動く（遅い）」）。
+   * 何も選んでいないときの既定は、この中でいちばん大きいもの（利用者の考え方、DECISIONS 2026-11-28）。計画を立てられないものは入れない。
+   */
+  async #fastRefs(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<Set<string>> {
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const fast = new Set<string>();
+    for (const m of models) {
+      try {
+        const { plan } = await planHere({
+          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
+          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+        });
+        if (suitsHere(plan.fit, plan.possible)) fast.add(m.ref);
+      } catch { /* 計画を立てられないものは、合うと言わない */ }
+    }
+    return fast;
+  }
+
+  /** 最後に分かった backend。一覧を出すだけのときは、これを使う（一覧のために、モデルのプロセスを起こさない）。 */
+  #lastBackend?: Backend;
+  #placementMachineAt?: { at: number; dir: string; gpu: number; machine: PlacementMachine };
+
+  /**
+   * 配置の計画に使う、この機械。少しの間は使い回す（一覧の一行ごとに、ディスクとメモリを読み直さない）。
+   * GPU は、読む側が実際に使うもの（backend）で数える。nvidia-smi に見えるだけの GPU では数えない。
+   */
+  async #placementMachine(dir: string, backend?: Backend): Promise<PlacementMachine> {
+    const b = backend ?? this.#lastBackend;
+    const gpu = b && b.gpu !== false ? b.vramBytes : 0;
+    const kept = this.#placementMachineAt;
+    if (kept && kept.dir === dir && kept.gpu === gpu && Date.now() - kept.at < 15_000) return kept.machine;
+    const machine = await detectPlacementMachine({
+      modelsDir: dir,
+      ...(b && gpu > 0 ? { gpu: { vramBytes: gpu, ...(b.devices[0] ? { name: b.devices[0] } : {}) } } : {}),
+      ...(b?.cpu?.cores ? { cores: b.cpu.cores } : {}),
+    });
+    this.#placementMachineAt = { at: Date.now(), dir, gpu, machine };
+    return machine;
+  }
+
+  /** 画面に出す形の計画。 */
+  #placementView(plan: PlacementPlan, fileBytes: number): {
+    fit: string; fitLabel: string; plan: string; detail: string[]; possible: boolean;
+  } {
+    return {
+      fit: plan.fit, fitLabel: plan.fitLabel, possible: plan.possible,
+      plan: describePlacement(plan), detail: placementDetail(plan, { fileBytes }),
+    };
+  }
+
+  /** 別の版の候補: 取ってくる一覧と、量子化の違う版。手元に在るものは、ディスクの空きを数えない。 */
+  #placementCandidates(have: readonly string[]): PlacementCandidate[] {
+    return catalogVersions().map((v) => {
+      const downloaded = have.some((ref) => {
+        const hit = catalogMatch(ref);
+        return hit?.family === v.family && hit.quant === v.quant;
+      });
+      return {
+        id: v.id, family: v.family, quant: v.quant,
+        model: {
+          ref: v.id, fileBytes: v.bytes, downloaded,
+          ...(v.facts ? { layers: v.facts.layers, kvBytesPerToken: v.facts.kvBytesPerToken, ...(v.facts.activeRatio ? { activeRatio: v.facts.activeRatio } : {}) } : {}),
+        },
+      };
+    });
+  }
+
+  /** 画面に出す形の、選べる置き方と別の版。 */
+  #choicesView(options: readonly PlacementOption[], chosen: OptionId, alternatives: readonly PlacementAlternative[], fileBytes: number): {
+    chosen: OptionId;
+    options: Array<{ id: OptionId; label: string; line: string; isDefault: boolean; chosen: boolean; fitLabel: string; detail: string[] }>;
+    alternatives: Array<{ id: string; kind: string; line: string; downloaded: boolean }>;
+  } {
+    const now = pickOption(options, chosen).id;
+    return {
+      chosen: now,
+      options: options.map((o) => ({
+        id: o.id, label: o.label, line: o.line, isDefault: o.isDefault, chosen: o.id === now,
+        fitLabel: o.plan.fitLabel, detail: placementDetail(o.plan, { fileBytes }),
+      })),
+      alternatives: alternatives.map((a) => ({ id: a.id, kind: a.kind, line: a.line, downloaded: a.downloaded })),
+    };
+  }
+
+  /**
+   * 手元の一つの .gguf を、この機械でどう置くか。計画を立てられないときは、何も付けない（一覧は出す）。
+   * 一行と「計画を見る」は、選んである置き方のもの。選べる置き方（`options`）と、別の版（`alternatives`）も付ける。
+   */
+  async #placementFor(dir: string, ref: string, sizeBytes?: number, backend?: Backend, have: readonly string[] = [ref]): Promise<{
+    tooBig: string | null; fit?: string; fitLabel?: string; plan?: string; detail?: string[];
+    chosen?: OptionId; options?: unknown[]; alternatives?: unknown[];
+  }> {
+    try {
+      const machine = await this.#placementMachine(dir, backend);
+      const model = await placementModelOf(join(dir, ref), ref, sizeBytes);
+      // 実測が在れば、速さの目安を実測で置き換える（一行には「実測」か「目安」かが出る）。読めなかった置き方には、そう添える
+      const past = await readHistory();
+      const tune: PlanTune = (p, of) => applyHistory(p, of, machine, past);
+      const options = placementOptions(model, machine, {}, tune);
+      const chosen = pickOption(options, await chosenOption(ref));
+      const plan = chosen.plan;
+      const view = this.#placementView(plan, model.fileBytes);
+      const alternatives = placementAlternatives(
+        { ...catalogMatch(ref), fileBytes: model.fileBytes, plan }, this.#placementCandidates(have), machine, {}, tune,
+      );
+      return {
+        tooBig: plan.possible ? null : refusalText(ref, plan, model, machine), fit: view.fit, fitLabel: view.fitLabel, plan: view.plan, detail: view.detail,
+        ...this.#choicesView(options, chosen.id, alternatives, model.fileBytes),
+      };
+    } catch {
+      return { tooBig: null };
+    }
   }
 
   async #readyToThink(load = true): Promise<string | undefined> {
@@ -3578,19 +4270,34 @@ export class UiServer {
           // GPU で読むとは限らず、VRAM を数えないと載り切らないものを選ぶ。
           const backend = await this.#backendOf(runtime);
           const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-          const picked = chooseModel(models, totalmem(), wanted, {
+          const picked = chooseModel(models, reportedRam(totalmem()), wanted, {
             hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+            // 何も選んでいなければ、速いメモリに丸ごと入るもののうち、いちばん大きいもの（選んだものは変えない）
+            ...(wanted ? {} : { fast: await this.#fastRefs(models, backend) }),
           });
           if (!picked) return undefined;
+          // 利用者が指名したモデルは、合うかどうかに関わらずそのまま使う。合わない（速いメモリに入り切らない）ときは 1 行言うだけ
+          if (picked.why === 'named' && !(await this.#fastRefs([picked.chosen], backend)).has(picked.chosen.ref)) {
+            this.broadcast({ type: 'log', level: 'info', text: namedSlowNote(picked.chosen.ref) });
+          }
           const ref = picked.chosen.ref;
-          // 記憶に載らないものを読みに行かない。落ちるか、何十分も固まる。
+          // メモリより大きいだけでは断らない。GPU に載るだけ載せ、残りはメモリ、入り切らない分は SSD から読む（placement.ts）。
+          // 断るのは、どう置いても入らないときだけ。そのときは、何があれば動くかを言う
+          let placedLine = '';
           if (!picked.fits) {
-            const big = tooBigForRam(picked.chosen.sizeBytes, totalmem());
-            const others = models.length > 1
-              ? `\nこの保存先には ${models.length} 個ありますが、どれも載りません。`
-              : '';
-            return `${ref}: ${big ?? '記憶に載りません。'}${others}\n`
-              + `保存先: ${this.#opts.config.runtime?.modelsDir ?? modelsDir()}`;
+            const at = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+            const { plan, model: facts, machine: here } = await planHere({
+              modelsDir: at, ref, path: modelPath(at, ref),
+              ...(picked.chosen.sizeBytes !== undefined ? { sizeBytes: picked.chosen.sizeBytes } : {}),
+              ...(backend ? { backend } : {}),
+            });
+            if (!plan.possible) {
+              const others = models.length > 1
+                ? `\nこの保存先には ${models.length} 個ありますが、どれも入りません。`
+                : '';
+              return `${refusalText(ref, plan, facts, here)}${others}\n保存先: ${at}`;
+            }
+            placedLine = describePlacement(plan);
           }
           // 名前だけ .gguf で中身が別物（配布元の HTML の案内など）を、読みに行かない。
           // 一覧と同じ場所（動いている側の保存先）を見る。保存側を見ると、
@@ -3608,6 +4315,8 @@ export class UiServer {
             text: `モデルを読み込んでいます: ${ref}（${gb}GB・${CHOICE_WHY[picked.why]}`
               + `${hasGpu ? '' : '・GPU を使わないので、初回は時間がかかります'}）`,
           });
+          // メモリより大きいモデルは、どう置くかを先に一行で言う（黙って何分も待たせない）
+          if (placedLine) this.broadcast({ type: 'log', level: 'info', text: `${ref} はメモリより大きいので、分けて置きます。${placedLine}` });
           const began = Date.now();
           /*
            * **読んでいる間、黙らない。**
@@ -3620,7 +4329,7 @@ export class UiServer {
           const ticking = setInterval(() => {
             this.broadcast({
               type: 'log', level: 'info',
-              text: `まだ読み込んでいます: ${ref}（${Math.round((Date.now() - began) / 1000)} 秒）`,
+              text: `まだ読み込んでいます: ${ref}（${(() => { const pct = runtime.progressOf?.(ref); return typeof pct === 'number' && pct > 0 ? `${pct}%・` : ''; })()}${Math.round((Date.now() - began) / 1000)} 秒）`,
             });
           }, 10_000);
           ticking.unref?.();
@@ -4541,7 +5250,8 @@ export class UiServer {
       if (this.#fetchAbort === stop) this.#fetchAbort = undefined;
       throw e;
     }
-    const entry = lookupCatalog(id);
+    // 量子化の違う版（`qwen3.6-27b@q3_k_m`）は、GGUF を置く道でだけ取ってこられる（Ollama での名前は持っていない）
+    const entry = lookupCatalog(id) ?? (usesGguf(runtime.id) ? lookupVariant(id) : undefined);
     const began = Date.now();
     /*
      * **節目だけを記録に流す。**進み具合は状態（#fetching）として持ち、裏の仕事の
@@ -4633,19 +5343,65 @@ export class UiServer {
     this.#jobsChanged();
   }
 
-  async #static(path: string, res: ServerResponse): Promise<void> {
+  /**
+   * 画面のファイルを返す。**読んだ中身と gzip の写しを、ファイルの更新時刻ごとに覚えておく**（docs/DECISIONS.md 速さとメモリ）。
+   *
+   * 前は頼まれるたびにファイルを読み直し、2 回目の表示でも全部（約 580KB）を送り直していた。
+   * ETag を付けて `cache-control: no-cache` にし、変わっていなければ 304 で返す（毎回確かめるので、更新した画面は次の表示で出る）。
+   * gzip は、手元の外（電話の画面は LAN 越しに読む）から、受け手が受け付けると言ったときだけ。
+   * 手元（loopback）では縮める手間の方が大きい（初回の読み込みが 32ms → 55ms に延びた。docs/DECISIONS.md 速さとメモリ）。
+   */
+  async #static(path: string, res: ServerResponse, req?: IncomingMessage): Promise<void> {
     const rel = path === '/' ? 'index.html' : normalize(path).replace(/^([/\\.]+)/, '');
     const file = join(WEB_DIR, rel);
     // 画面のファイルが在る所より外は読ませない。
     if (!file.startsWith(WEB_DIR)) return send(res, 403, { error: 'その場所は読めません' });
     try {
-      const body = await readFile(file);
-      res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
-      res.end(body);
+      const got = await staticFile(file);
+      const headers: Record<string, string> = {
+        'content-type': TYPES[extname(file)] ?? 'application/octet-stream', etag: got.etag, 'cache-control': 'no-cache', vary: 'accept-encoding',
+      };
+      if (req?.headers['if-none-match'] === got.etag) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      const far = req !== undefined && !isLoopback(req.socket.remoteAddress);
+      const body = far && /\bgzip\b/.test(String(req?.headers['accept-encoding'] ?? '')) ? await gzipOf(got) : undefined;
+      const gz = body !== undefined;
+      const out = body ?? got.body;
+      res.writeHead(200, { ...headers, ...(gz ? { 'content-encoding': 'gzip' } : {}), 'content-length': String(out.length) });
+      res.end(out);
     } catch {
       send(res, 404, { error: `見つかりません: ${rel}` });
     }
   }
+}
+
+/** 覚えておく画面のファイル。中身は src/ui/web の分だけ（約 600KB と、その gzip）で、上限はファイルの数で決まる。 */
+const STATIC_CACHE = new Map<string, { mtimeMs: number; size: number; body: Buffer; gzip?: Buffer; etag: string }>();
+/** これより小さいものと、すでに縮んでいる形式（png、頭が 0x89）は gzip にしない。 */
+const GZIP_MIN = 1024;
+
+export async function staticFile(file: string): Promise<{ body: Buffer; gzip?: Buffer; etag: string }> {
+  const st = await stat(file);
+  const had = STATIC_CACHE.get(file);
+  if (had && had.mtimeMs === st.mtimeMs && had.size === st.size) return had;
+  const body = await readFile(file);
+  const etag = `"${createHash('sha1').update(body).digest('base64url').slice(0, 16)}"`;
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, body, etag };
+  STATIC_CACHE.set(file, entry);
+  return entry;
+}
+
+/** gzip の写し。初めて手元の外から頼まれたときに作って覚える。縮まないもの（png・小さいもの）は undefined。 */
+export async function gzipOf(entry: { body: Buffer; gzip?: Buffer; etag: string }): Promise<Buffer | undefined> {
+  if (entry.gzip) return entry.gzip;
+  if (entry.body.length < GZIP_MIN || entry.body[0] === 0x89) return undefined;
+  const gz = gzipSync(entry.body);
+  if (gz.length >= entry.body.length) return undefined;
+  entry.gzip = gz;
+  return gz;
 }
 
 /**

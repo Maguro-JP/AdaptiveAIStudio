@@ -13,6 +13,7 @@ import type { ChatOrchestrator, ChatEvent } from '../core/orchestrator.ts';
 import type { Tool, ToolContext, ApprovalRequest, ApprovalAnswer, RequestScope } from './tools/types.ts';
 import { ToolTextFilter } from './tool-text.ts';
 import { DoneMark, DONE_MARK } from './done.ts';
+import { ANNOUNCE_NUDGE, EMPTY_CUTOFF_NUDGE, announcesAction, claimsVerified, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
 
 export type AgentEvent =
@@ -27,6 +28,8 @@ export type AgentEvent =
   | { type: 'toolEnd'; call: ToolCall; result: string; isError: boolean }
   | { type: 'turn'; index: number; modelId?: string }
   | { type: 'fallback'; from: string; to: string; reason: string }
+  /** 送り口からの一行の知らせ（大きいモデルに回さなかった理由など）。 */
+  | { type: 'notice'; text: string }
   /** 同じモデルにやり直した。黙ってやり直すと、落ちるまでの秒数の内訳が追えない。 */
   | { type: 'retry'; attempt: number; modelId: string; elapsedMs: number }
   | { type: 'finished'; reason: 'completed' | 'maxTurns' | 'noProgress' | 'aborted' | 'failed'; detail?: string };
@@ -112,6 +115,24 @@ export class Agent {
     let pushedForCode = false;
     // 前の回に終わりの合図をツール呼び出しと一緒に出したか（次の回へ一度だけ持ち越す）
     let doneWithCalls = false;
+    /** この頼みで実行した呼び出し（合図の行を外した書き込みが、前と同じなら実行し直さない）。 */
+    const executed = new Set<string>();
+    // この依頼で、コマンドが一度でも成功したか。「通りました」の根拠に数えるのはこれだけ（verify-before-done）
+    let ranOk = false;
+    // 根拠の無い言い切りを押し戻したか（一度だけ。二度目は押し戻さず、そのまま返す）
+    let claimNudged = false;
+    let giveUpNudged = false;
+    // 「直します」と言っただけでツールを呼ばずに返したのを押し戻したか（一度だけ）
+    let announceNudged = false;
+    /*
+     * 「続けて」「それも」だけの一言は、前の依頼から読む形をシステムプロンプトの末尾に足す（prompt-from-context）。
+     * 履歴は書き換えない（利用者の見た一言はそのまま残す）
+     */
+    const asked = history.filter((m) => m.role === 'user' && !m.nudge && typeof m.content === 'string');
+    const reading = asked.length >= 2
+      ? expandShortUtterance(asked[asked.length - 1]!.content as string, asked[asked.length - 2]!.content as string)
+      : undefined;
+    const system = reading ? `${this.#opts.system}\n\n${reading}` : this.#opts.system;
     /*
      * **狭いコンテキストウィンドウでは、ツールの説明を一文に削る。**説明だけで 1400 トークン
      * あり、4k のコンテキストウィンドウでは 34% を占める。決まりと学びを足すと、
@@ -134,7 +155,7 @@ export class Agent {
     // 履歴の取り分は、実際に送るシステムプロンプトとツールの説明のかさを引いて決める（引かずに足すとコンテキストウィンドウを超えていた）
     const measure = this.#opts.count ?? estimateTokens;
     const budget = historyBudget(
-      this.#opts.contextTokens ?? 8192, measure(this.#opts.system) + measure(JSON.stringify(tools)),
+      this.#opts.contextTokens ?? 8192, measure(system) + measure(JSON.stringify(tools)),
       undefined, this.#opts.maxTokens,
     );
     const ctx: ToolContext = {
@@ -154,6 +175,9 @@ export class Agent {
 
     // 同じツールを同じ引数で繰り返すのは、モデルが行き詰まった兆候。
     const recentCalls: string[] = [];
+    // 利用者が断った命令。同じ依頼の中で同じ命令をもう一度求めたら、聞き直さずに終える
+    // （Windows の check-user で、断った `node glob.js` を 3 回求め、承認待ちのまま終われなかった）
+    const deniedCommands = new Set<string>();
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       if (signal.aborted) { yield { type: 'finished', reason: 'aborted' }; return; }
@@ -180,7 +204,7 @@ export class Agent {
       for await (const ev of this.#orchestrator.run(
         {
           candidates: this.#opts.candidates,
-          system: this.#opts.system,
+          system,
           // **窓に収まる分だけ送る。元は変えない。**
           // 元を刈ると、残してある会話まで欠ける。
           messages: fitted.messages,
@@ -200,6 +224,7 @@ export class Agent {
         }
         else if (ev.type === 'toolCall') calls.push(ev.call);
         else if (ev.type === 'fallback') yield { type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason };
+        else if (ev.type === 'notice') yield { type: 'notice', text: ev.text };
         else if (ev.type === 'attempt' && ev.attempt > 0) {
           yield { type: 'retry', attempt: ev.attempt, modelId: ev.modelId, elapsedMs: Date.now() - began };
         }
@@ -230,8 +255,21 @@ export class Agent {
       // 押し戻されて回り続けた。Windows の確かめで実際に起きた）。合図として受け取り、呼び出しからは外す
       const doneAsCall = calls.findIndex((c) => isDoneCall(c));
       if (doneAsCall >= 0) calls.splice(doneAsCall, 1);
-      const declaredDone = tail.done || doneWithCalls || doneAsCall >= 0;
-      doneWithCalls = tail.done && calls.length > 0;
+      /*
+       * 合図をファイルの中身に書いたもの（write_file の中身に「// TASK_DONE」）。Windows の work（run 42442577525）で、
+       * Qwen3.5-4B が hello.js の末尾に // TASK_DONE を書き足した。合図の行はファイルに入れず、終わりとして受け取る。
+       * 外した結果が前に実行した書き込みと同じなら、書き直さない（同じ書き込みの禁止で回らせない）
+       */
+      let doneInWrite = false;
+      for (let i = calls.length - 1; i >= 0; i--) {
+        const cleaned = withoutDoneLines(calls[i]!);
+        if (!cleaned) continue;
+        doneInWrite = true;
+        if (executed.has(`${cleaned.name}:${JSON.stringify(cleaned.args)}`)) calls.splice(i, 1);
+        else calls[i] = cleaned;
+      }
+      const declaredDone = tail.done || doneWithCalls || doneAsCall >= 0 || doneInWrite;
+      doneWithCalls = (tail.done || doneInWrite) && calls.length > 0;
 
       if (failure) {
         // 利用者がもう見た文は残す（止めたときと同じ。残さないと、次の指示が落ちた指示と一つに繋がる）。呼び出しは載せない（結果が無い）
@@ -274,9 +312,21 @@ export class Agent {
         // **何も返していないのに「完了」と言わない。**
         // 考えごとだけで予算を使い切ると、本文が空のまま止まる。
         // それを完了と出していた（実機で 18 分かけて出力 0 の「完了」）。
-        if (text.trim() === '' && !declaredDone) {
+        /*
+         * ただし、作業の頼みでツールを使った後の空の返事と、上限で切れた空の返事は、押し戻しに回す。work（run 46225635501）で、
+         * read_file の後の回が、本文に出ないツールの呼び出しを組んだまま出力の上限（4096）で切れ（出力 2 トークンに 633 秒）、
+         * 空の返事として終わり、calc.js を直さないまま「修正します」だけが残った
+         */
+        const emptyCanRetry = nudges < maxNudges && (cutOff || (Boolean(this.#opts.expectsWork) && usedTools));
+        if (text.trim() === '' && !declaredDone && !emptyCanRetry) {
           yield { type: 'finished', reason: 'noProgress', detail: '返事が空でした（モデルが本文を書かずに止まりました）' };
           return;
+        }
+        if (text.trim() === '' && !declaredDone && cutOff) {
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: EMPTY_CUTOFF_NUDGE });
+          continue;
         }
         /*
          * **出力の上限で切れた返事を、答え終えたことにしない。**ツールを使っていない返事は、ここで「完了」になる。
@@ -305,6 +355,40 @@ export class Agent {
         // 作業の頼みに、ツールを使わずコードの塊を本文で返した（ファイルは出来ていない）。答えただけとは読まない
         const codeInsteadOfTool = Boolean(this.#opts.expectsWork) && !usedTools && /```/.test(text);
         if (codeInsteadOfTool) pushedForCode = true;
+        /*
+         * 「テストが通りました」と言うのに、この依頼でコマンドが一度も成功していない。
+         * ツールを使った作業のときだけ見る（答えただけの返事は見ない）。一度だけ押し戻す
+         */
+        if (declaredDone && usedTools && !ranOk && !claimNudged && nudges < maxNudges && claimsVerified(text)) {
+          claimNudged = true;
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: UNBACKED_CLAIM_NUDGE });
+          continue;
+        }
+        /*
+         * 試さずに「分かりません」で終えた。ツールを一度も使っていない回だけ見る。一度だけ押し戻す
+         */
+        if (!usedTools && !giveUpNudged && nudges < maxNudges && givesUp(text)) {
+          giveUpNudged = true;
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: giveUpNudge((this.#opts.tools?.length ?? 0) > 0) });
+          continue;
+        }
+        /*
+         * 作業の頼みに、ツールを一度も呼ばず「修正します」と言っただけで返した。答えただけとは読まない（一度だけ押し戻す）。
+         * ツールを使った後の「〜します」は、下の押し戻し（次の一手を求める）が拾う
+         */
+        if (Boolean(this.#opts.expectsWork) && !usedTools && !declaredDone && !announceNudged && nudges < maxNudges
+          && announcesAction(text)) {
+          announceNudged = true;
+          pushedForCode = true;
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: ANNOUNCE_NUDGE });
+          continue;
+        }
         if (declaredDone || (!usedTools && !codeInsteadOfTool) || nudges >= maxNudges) {
           // 合図が出た / 一度も道具を使っていない（＝答えただけ） /
           // 押し戻しを使い切った。**動かないものは、動かないと言う。**
@@ -333,7 +417,8 @@ export class Agent {
           nudge: true,
           content:
             `まだ ${DONE_MARK} がありません。\n`
-            + `やり終えているなら、${DONE_MARK} だけの行を書いてください。\n`
+            // 合図をファイルの名前と読んで、TASK_DONE というファイルを書き続けたモデルがいた（Windows の check-work、Qwen3.5-4B）
+            + `やり終えているなら、返事の本文に ${DONE_MARK} だけの行を書いてください（${DONE_MARK} は終わりの合図で、ファイルではありません。ツールで書かないでください）。\n`
             + '終わっていないなら、説明ではなく、次の一手を道具で実行してください。'
             + (usedTools ? '' : '\nファイルを作る・直す頼みなら、コードを本文に書かず、ファイルを書くツールを呼んでください。'),
         });
@@ -356,6 +441,7 @@ export class Agent {
           for (const left of calls.slice(at)) { history.push({ role: 'tool', toolCallId: left.id, content: 'ERROR: 中断されました（実行していません）' }); answered.add(left.id); }
           yield { type: 'finished', reason: 'aborted' }; return;
         }
+        executed.add(`${call.name}:${JSON.stringify(call.args)}`);
         if (call.id.startsWith('salvaged-')) yield { type: 'salvaged', name: call.name };
         yield { type: 'toolStart', call };
 
@@ -376,12 +462,23 @@ export class Agent {
           // 物でない引数（文字列に二重に包んだ JSON など）で `{}` として動かすと、「path が必要です」になり、本当の誤りが届かなかった
           result = 'ERROR: 引数はJSONのオブジェクト（{ ... }）で渡してください。文字列に包まず、そのまま渡して呼び直してください。';
           isError = true;
+        } else if (call.name === 'run_command' && typeof call.args.command === 'string' && deniedCommands.has(call.args.command.trim())) {
+          const command = call.args.command.trim();
+          history.push({ role: 'tool', toolCallId: call.id, content: `ERROR: 利用者が断った命令です（もう一度は聞きません）: ${command}` });
+          answered.add(call.id);
+          for (const left of calls.slice(at + 1)) { history.push({ role: 'tool', toolCallId: left.id, content: 'ERROR: 実行していません' }); answered.add(left.id); }
+          yield { type: 'toolEnd', call, result: `ERROR: 利用者が断った命令です: ${command}`, isError: true };
+          yield { type: 'finished', reason: 'completed', detail: `利用者が断った命令（${command}）をもう一度求めたので、ここで終えます。` };
+          return;
         } else {
           // ツールが投げても、結果の無い呼び出しを残さない（残すと、以後の依頼を相手が 400 で断る）
           try {
             const r = await tool.run(call.args, ctx);
             result = r.content;
             isError = r.isError === true;
+            if (call.name === 'run_command' && typeof call.args.command === 'string' && result.includes('利用者がコマンド実行を拒否しました')) {
+              deniedCommands.add(call.args.command.trim());
+            }
           } catch (e) {
             result = `ERROR: ツールが落ちました: ${e instanceof Error ? e.message : String(e)}`;
             isError = true;
@@ -391,6 +488,7 @@ export class Agent {
         // 結果を先に積む（受け手が toolEnd で投げても、走ったツールの結果を落とさない）
         history.push({ role: 'tool', toolCallId: call.id, content: result });
         answered.add(call.id);
+        if (!isError && RUN_TOOLS.has(call.name)) ranOk = true;
         yield { type: 'toolEnd', call, result, isError };
       }
       } finally {
@@ -476,8 +574,50 @@ export function fileFromCode(answer: string, ask: string): { path: string; conte
   return { path: names[0]!, content: blocks[0]!.endsWith('\n') ? blocks[0]! : `${blocks[0]!}\n` };
 }
 
+/** 合図だけの行（注釈の記号つきも）。 */
+const DONE_LINE = new RegExp(`^[ \\t]*(?:\\/\\/|#|--|;|\\/\\*|<!--|REM\\b)?[ \\t]*${DONE_MARK}[ \\t]*(?:\\*\\/|-->)?[ \\t]*$`, 'i');
+
+/** 書き込みの中身から合図の行を外す。合図の行が無ければ undefined。末尾に残った空行も外す（元の改行の有無は保つ）。 */
+function stripDoneLines(text: string): string | undefined {
+  const lines = text.split('\n');
+  if (!lines.some((l) => DONE_LINE.test(l.replace(/\r$/, '')))) return undefined;
+  const kept = lines.filter((l) => !DONE_LINE.test(l.replace(/\r$/, '')));
+  while (kept.length > 0 && !kept.at(-1)!.trim()) kept.pop();
+  return kept.length === 0 ? '' : kept.join('\n') + (text.endsWith('\n') ? '\n' : '');
+}
+
+/** write_file の content、edit_file の replace（edits の中も）から合図の行を外した呼び出し。外すものが無ければ undefined。 */
+export function withoutDoneLines<C extends { name: string; args: unknown }>(call: C): C | undefined {
+  const args = call.args as Record<string, unknown> | undefined;
+  if (!args || typeof args !== 'object') return undefined;
+  let changed = false;
+  const fix = (v: unknown): unknown => {
+    if (typeof v !== 'string') return v;
+    const s = stripDoneLines(v);
+    if (s === undefined) return v;
+    changed = true; return s;
+  };
+  const next: Record<string, unknown> = { ...args };
+  if (call.name === 'write_file') next.content = fix(args.content);
+  else if (call.name === 'edit_file') {
+    next.replace = fix(args.replace);
+    if (Array.isArray(args.edits)) next.edits = args.edits.map((e) => e && typeof e === 'object' ? { ...e, replace: fix((e as Record<string, unknown>).replace) } : e);
+  } else return undefined;
+  return changed ? { ...call, args: next } : undefined;
+}
+
 export function isDoneCall(call: { name: string; args: unknown }): boolean {
   if (call.name.trim().toUpperCase() === DONE_MARK) return true;
-  const args = call.args as { command?: unknown } | undefined;
-  return call.name === 'run_command' && typeof args?.command === 'string' && args.command.trim().toUpperCase() === DONE_MARK;
+  const args = call.args as { command?: unknown; path?: unknown } | undefined;
+  if (call.name === 'run_command' && typeof args?.command === 'string' && args.command.trim().toUpperCase() === DONE_MARK) return true;
+  /*
+   * 合図をファイルの名前にしたもの（write_file に path: TASK_DONE）。Windows の check-work で、Qwen3.5-4B が「TASK_DONE だけの行を」を
+   * ファイルを書けと読み、TASK_DONE というファイルを作り、同じ書き込みの禁止・読む前に書く禁止・rm の禁止で 15 分回り続けた。
+   * 合図はファイルではない。作業場に TASK_DONE を作らせず、読ませず、終わりとして受け取る
+   */
+  if (typeof args?.path === 'string') {
+    const base = args.path.trim().replace(/^.*[\\/]/, '').replace(/\.(?:txt|md)$/i, '');
+    if (base.toUpperCase() === DONE_MARK) return true;
+  }
+  return false;
 }

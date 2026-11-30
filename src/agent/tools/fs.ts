@@ -595,7 +595,17 @@ async function commit(
  */
 function leakedArgs(replace: string): boolean {
   // 普通のコードの `{ find: x, replace: y }` は断らない。引数の並び（edits）の中に、引用符つきの find があるときだけ
-  return /(^|[\s{,'"])edits['"]?\s*:\s*\[/.test(replace) && /['"]find['"]\s*:/.test(replace);
+  if (/(^|[\s{,'"])edits['"]?\s*:\s*\[/.test(replace) && /['"]find['"]\s*:/.test(replace)) return true;
+  // 末尾に `all: true` だけが残った形（`return a + b; all: true`）。文の終わり（; か }）の後ろか、引用符つきの "all" のときだけ
+  // （check-user で calc.js に `return a + b; all: true` がそのまま書かれた）
+  // 文の終わりの後ろに、引数の名前と値の組が 2 つ以上並んで終わる形（`return a + b; all: true, edits: []`）。
+  // 1 つ目の確かめは引用符つきの find が要り、2 つ目は all で終わる形だけを見ていたので、空の edits が後ろに付くと
+  // すり抜けて、そのままファイルに書かれた（Windows の check-user、5f68925）。後ろに閉じ損ねた `}{` が残った形も同じ
+  // （`return a + b; all: true, edits: []}{`、Windows の check-user、755581f）
+  if (/[;}]\s*,?\s*(?:['"]?(?:all|edits|find|replace|path)['"]?\s*:\s*(?:true|false|\[[\s\S]*\]|"[^"]*"|'[^']*')\s*,?\s*){2,}[\s{}\[\],]*$/.test(replace)) return true;
+  return /[;}]\s*,?\s*all\s*:\s*(?:true|false)\s*,?\s*$/.test(replace)
+    || /['"]\s*,?\s*['"]all['"]\s*:\s*(?:true|false)\s*,?\s*$/.test(replace)
+    || /(?:^|[;}\s,])['"]all['"]\s*:\s*(?:true|false)\s*,?\s*$/.test(replace);
 }
 
 /** 混ざった引数（`all:` `edits:` `find:`）が始まる手前までを返す。手前が空なら undefined。 */

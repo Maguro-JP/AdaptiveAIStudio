@@ -115,3 +115,77 @@ describe('候補の並び', { timeout: 120_000 }, () => {
     }
   });
 });
+
+test('ブロックの「天気を取る」も、取り直すたびに時間切れを 2 倍にして、3 回目で取れれば返す', async () => {
+  const { fetchLiveWithRetry } = await import('../src/core/network-provider.ts');
+  const seen: (number | undefined)[] = [];
+  const source = {
+    async fetch(_q: string, _s: AbortSignal, opts?: { timeoutMs?: number }) {
+      seen.push(opts?.timeoutMs);
+      if (seen.length < 3) throw new Error('The operation was aborted due to timeout');
+      return { answer: '明日の東京の天気は晴れ', sourceUrl: 'https://example.test/' };
+    },
+  };
+  const got = await fetchLiveWithRetry(source as never, '明日の東京の天気', new AbortController().signal, 10);
+  assert.equal(got?.answer, '明日の東京の天気は晴れ');
+  assert.deepEqual(seen, [10, 20, 40]);
+});
+
+test('ブロックの「天気を取る」は、3 回とも落ちたら最後の失敗を投げる', async () => {
+  const { fetchLiveWithRetry } = await import('../src/core/network-provider.ts');
+  let n = 0;
+  const source = { async fetch() { n += 1; throw new Error(`timeout ${n}`); } };
+  await assert.rejects(fetchLiveWithRetry(source as never, 'q', new AbortController().signal, 1), /timeout 3/);
+});
+
+test('画面の /api/blocks/weather は、取り直しのある fetchLiveWithRetry を通して取る', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/ui/server.ts', import.meta.url), 'utf8');
+  const at = src.indexOf("path === '/api/blocks/weather'");
+  const body = src.slice(at, src.indexOf("path === '/api/blocks/ask'", at));
+  assert.match(body, /fetchLiveWithRetry\(/);
+  assert.doesNotMatch(body, /\)\.fetch\(/);
+});
+
+test('天気の取得は、その接続だけ IPv4 を先に引き、IPv6 で詰まれば切り替える（プロセス全体の既定は変えない）', async () => {
+  const ks = await import('../src/core/knowledge-source.ts');
+  const net = await import('node:net');
+  const dns = await import('node:dns');
+  const http = await import('node:http');
+  const beforeOrder = dns.getDefaultResultOrder();
+  const beforeAuto = net.getDefaultAutoSelectFamily();
+  // その接続の設定: autoSelectFamily と、order: 'ipv4first' を足して引く lookup
+  const seen: object[] = [];
+  const fake = ((_h: string, o: object, cb: (e: null, a: unknown) => void) => { seen.push(o); cb(null, [{ address: '127.0.0.1', family: 4 }]); }) as never;
+  const conn = ks.ipv4FirstConnect(fake);
+  assert.equal(conn.autoSelectFamily, true);
+  await new Promise((r) => (conn.lookup as never as (h: string, o: object, c: (v?: unknown) => void) => void)('example.invalid', { all: true, family: 0 }, r));
+  assert.deepEqual(seen, [{ all: true, family: 0, order: 'ipv4first' }]);
+  // 本物の取得（手元の http）でも動き、その後もプロセス全体の既定は変わらない
+  const server = http.createServer((_q, s) => { s.setHeader('content-type', 'application/json'); s.end('{"ok":1}'); });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const res = await ks.ipv4FirstFetch(`http://localhost:${port}/`, { headers: { accept: 'application/json' } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: 1 });
+  } finally { server.close(); }
+  const source = new ks.WeatherSource({ fetchImpl: (async () => { throw new Error('fetch failed'); }) as never });
+  await source.forecast('東京', 1, new AbortController().signal).catch(() => undefined);
+  assert.equal(dns.getDefaultResultOrder(), beforeOrder);
+  assert.equal(net.getDefaultAutoSelectFamily(), beforeAuto);
+  // 天気の既定の取得は ipv4FirstFetch（そのまま組み込みの fetch に戻すと落ちる）
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/core/knowledge-source.ts', import.meta.url), 'utf8');
+  const weather = src.slice(src.indexOf('export class WeatherSource'));
+  assert.match(weather.slice(0, weather.indexOf('async #get')), /opts\.fetchImpl \?\? ipv4FirstFetch/);
+  assert.doesNotMatch(src, /setDefaultResultOrder|setDefaultAutoSelectFamily/);
+});
+
+test('ブロックの画面は、向きを覚え終えてから動かす（動かした後に読む覚えた向きが、今の向きに揃う）', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/ui/web/blocks.js', import.meta.url), 'utf8');
+  const run = src.slice(src.indexOf('async function runNow'), src.indexOf('const got = S.view', src.indexOf('async function runNow')));
+  assert.match(run, /動かしています…[\s\S]*await S\.dirSaving/);
+  assert.match(src, /S\.dirSaving = api\('\/api\/blocks\/direction', \{ method: 'PUT'/);
+});

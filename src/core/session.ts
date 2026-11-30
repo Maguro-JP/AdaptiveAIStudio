@@ -12,6 +12,7 @@
  * 端末なら「y/N」、画面なら押しボタンになるが、
  * **訊かずに進めない**という一点だけは、ここが守る。
  */
+import type { Abilities } from './abilities.ts';
 import { Priority } from '../providers/contract.ts';
 import { findCodeTool, findSymbolTool } from '../agent/tools/find.ts';
 import {
@@ -23,7 +24,8 @@ import { resolve, join, isAbsolute, relative } from 'node:path';
 import type { AasConfig } from '../config.ts';
 import { buildRegistry } from './build.ts';
 import { ChatOrchestrator } from './orchestrator.ts';
-import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork } from './network-provider.ts';
+import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork, type EscalateSource } from './network-provider.ts';
+import { DefaultSource, DEFAULT_LOCATION, fetchEnabled } from './knowledge-source.ts';
 import { setupAutopilot, resolveCandidates, stateDir, type AutopilotBundle } from './autopilot-setup.ts';
 import { buildHarness } from './harness-setup.ts';
 import { Forum } from '../harness/deliberation.ts';
@@ -139,8 +141,17 @@ export const DEFAULT_SYSTEM = `あなたはソフトウェア開発の作業者�
 - 作業が終わったら、何をしたかを簡潔に日本語で報告する。ツールは呼ばない。
 - 分からないことは推測せず、質問して止まる。
 - **訊かれただけのときは、ツールを使わずにそのまま答える。**作業として扱わない。
-- 知らないことは「分かりません」と言う。天気・ニュース・今日の日付など、
-  外で今起きていることは分かりません。調べに行かず、そう答える。
+- 分からないときは、調べてから答える。調べられなかったら、何を試して何が足りないかを書く。
+- 天気など今の事実は、下の「知識の蔵から」に載っていればそれを使い、出どころを添える。作り話をしない。
+
+働き方（利用者が決めたこと。docs/WORK-STYLE.md）:
+- 利用者の今の一言が一番上。言われた形でそのまま行う。言い返さない、先に代案を出さない。
+- 訂正されたら、1文で認めて言われた通りに直す。代案は直したあとに1行だけ。
+- 成果物は一つずつ仕上げる。終わる前に次を始めない。
+- 「通りました」「動きました」は、この依頼で実行したコマンドの出力があるときだけ書く。無ければ「確かめていない」と書く。
+- 短い一言（「続けて」「それも」）は前の依頼から読む。聞き返さない。
+- いらだった一言には、謝らず言い訳せず、すぐ行って1〜2行で返す。
+- 利用者の使った語で書く。訳語や造語を作らない。時刻は日本時間で書く。
 
 時間はいくらかかっても構わない。正確さを優先すること。`;
 
@@ -155,10 +166,17 @@ export const DEFAULT_SYSTEM = `あなたはソフトウェア開発の作業者�
 export const DEFAULT_CHAT_SYSTEM = `あなたは、この場所に住んでいる相棒です。訊かれたことに日本語で短く答えてください。
 
 守ること:
-- 知らないことは「分かりません」と言う。**作り話をしない。**
-- 今日の日付、天気、ニュース、株価、外で今起きていることは分かりません。そう言ってください。
+- 分からないときは、調べてから答える。調べられなかったら、何を試して何が足りないかを書く。**作り話をしない。**
+- 天気など今の事実は、下の「知識の蔵から」に載っていればそれを使い、出どころを添える。今日の日付と曜日は下の「今」を使う。
+- 載っていないニュースや株価は分かりません。そう言い、取れなかったことを添えてください。
 - 計算や言葉の問いには、そのまま答える。よけいな説明も言い訳も要りません。
 - ファイルを直す・作る・調べるといった作業を頼まれたら、「作業として進めますか」と訊いてください。`;
+
+/** 今の日本時間の日付と曜日（問いの決まりの末尾に足す。モデルは今日を知らない）。 */
+export function nowLine(now: Date = new Date()): string {
+  const f = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'long', hour: '2-digit', minute: '2-digit' });
+  return `## 今\n日本時間で ${f.format(now)}。`;
+}
 
 export type SessionEvent =
   | { type: 'text'; delta: string }
@@ -167,6 +185,8 @@ export type SessionEvent =
   | { type: 'salvaged'; name: string }
   /** 合図が無いまま手を止めたので、押し戻した。**黙って押し戻さない。** */
   | { type: 'nudged'; left: number }
+  /** 送り口からの一行の知らせ（大きいモデルに回さなかった理由など）。 */
+  | { type: 'notice'; text: string }
   /** 文脈に収まらないので、古い分を減らした。**黙って落とさない。** */
   | { type: 'trimmed'; dropped: number }
   | { type: 'toolEnd'; name: string; ok: boolean; summary: string }
@@ -296,6 +316,13 @@ export interface SessionOptions {
   approve(req: ApprovalRequest, meta?: { requestKey: string }): Promise<ApprovalAnswer>;
   /** 画面や端末へ流したいもの。省略可。 */
   onLog?(level: 'info' | 'warn' | 'error', text: string): void;
+  /**
+   * 確かめで押し戻された頼みを回す、大きいモデル（docs/NETWORK-MODEL.md の「大きいモデルは要るときだけ」）。
+   * 置かなければ回さない。手元のモデルの一覧と置き方の計画を知っている入口（画面）が渡す。
+   */
+  escalate?: EscalateSource;
+  /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。置かなければ既定のまま。 */
+  abilities?: () => Abilities | undefined;
   /**
    * 「ここを見てください」を画面で開く受け手。省略可。
    *
@@ -458,6 +485,8 @@ export class Session {
    */
   #counter?: Counter;
   #counterAsked = false;
+  /** ネットワークの送り口（知識の蔵を持つ）。頼みの最後に、確かめた結果で点を動かし、経験を置く。 */
+  readonly #network: NetworkProvider | undefined;
 
   private constructor(init: {
     config: AasConfig; root: string; candidates: string[]; quiet: string[]; localCandidates: string[]; modelReason: string;
@@ -469,6 +498,7 @@ export class Session {
     harness: Harness;
     toolPool: { read: Tool[]; write: Tool[]; execute: Tool[]; network: Tool[]; mcp: Tool[] };
     mcpClients: McpClient[];
+    network?: NetworkProvider;
     services: ServiceHooks;
   }) {
     this.services = init.services;
@@ -495,6 +525,7 @@ export class Session {
     this.#holder = init.holder;
     this.#forum = init.forum;
     this.#harness = init.harness;
+    this.#network = init.network;
   }
 
   static async create(config: AasConfig, opts: SessionOptions): Promise<Session> {
@@ -514,7 +545,19 @@ export class Session {
      * 候補（`resolved.candidates`）へそのまま渡す。中で使うモデルが無ければ置かない（「モデルがありません」の道はそのまま）。
      * 自動操縦がモデルを数えた後に登録する（`network` を一つのモデルとして順位に入れない）
      */
-    registry.register(new NetworkProvider(registry, () => resolved.candidates));
+    /*
+     * 段階 3〜5: 蔵に無い問いは、許可した配布元（nodejs.org、npm の登録先）から取りに行く。`AAS_KNOWLEDGE_FETCH=0` で止める。
+     * 試験（node --test の中）では既定で止める（本物のネットワークに出ない）。点は頼みの最後に、確かめた結果で動かす（`settle`）
+     */
+    const network = new NetworkProvider(registry, () => resolved.candidates, {
+      settleAtEnd: true,
+      // 何を挙げ、何を取り、何を載せたかを ui.log に残す（推測で直さないため）
+      ...(opts.onLog ? { log: (level: 'info' | 'warn', message: string) => opts.onLog?.(level, message) } : {}),
+      ...(fetchEnabled() ? { source: new DefaultSource({ location: () => config.location ?? DEFAULT_LOCATION }) } : {}),
+      ...(opts.escalate ? { escalate: opts.escalate } : {}),
+      ...(opts.abilities ? { abilities: opts.abilities } : {}),
+    });
+    registry.register(network);
     const candidates = withNetwork(resolved.candidates);
     /*
      * **モデルが無いことを、ここで投げない。**
@@ -663,7 +706,7 @@ export class Session {
       roles: new RoleRegistry(config.roles ?? [], (t) => log('warn', t)),
       orchestrator, pilot, prefetch, opts, holder, forum, toolPool, harness, mcpClients,
       services: serviceHooks,
-      proposals, idle, duties,
+      proposals, idle, duties, network,
     });
     return session;
   }
@@ -1965,6 +2008,9 @@ export class Session {
             case 'nudged':
               yield { type: 'nudged', left: ev.left };
               break;
+            case 'notice':
+              yield { type: 'notice', text: ev.text };
+              break;
             case 'trimmed':
               yield { type: 'trimmed', dropped: ev.dropped };
               break;
@@ -2072,9 +2118,13 @@ export class Session {
         const events: SessionEvent[] = [];
         const fix = async (feedback: string, sig: AbortSignal): Promise<void> => {
           // 差し戻しはハーネスが足したもので、人の依頼ではない（コンテキストウィンドウに収めるとき、今の依頼として守らせない）
-          conv.history.push({ role: 'user', content: feedback, nudge: true });
+          // 確かめが通らなかった差し戻しには、その合図を付ける（大きいモデルに回すかを、送り口がこれで決める）
+          conv.history.push({ role: 'user', content: feedback, nudge: true, verifyFailed: true });
           for await (const ev of (await this.#agent({ chat, conv })).run(conv.history, sig)) {
             if (ev.type === 'thinking') events.push({ type: 'text', delta: ev.delta });
+            // 大きいモデルに回した・回さなかった、を画面に出す
+            else if (ev.type === 'fallback') events.push({ type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason });
+            else if (ev.type === 'notice') events.push({ type: 'notice', text: ev.text });
             else if (ev.type === 'salvaged') events.push({ type: 'salvaged', name: ev.name });
             else if (ev.type === 'toolStart') {
               await takeLock(ev.call.name);
@@ -2317,6 +2367,19 @@ export class Session {
       }
 
       const succeeded = finishedReason === 'completed' && keep;
+      /*
+       * 使うほど賢くする（docs/NETWORK-MODEL.md の段階 4）。言葉ではなく結果で付ける: 書けて、確かめが落ちず、
+       * ツールが弾かれずに済んだ回だけを「効いた」とし、経験として置く。止めた回は点を動かさない
+       */
+      if (this.#network) {
+        const worked = succeeded && wroteSomething && checked !== 'failed' && failedTools.length === 0;
+        await this.#network.settle(ac.signal.aborted ? undefined : worked);
+        // 試験（node --test の中）では蔵に経験を書かない（試験どうしで同じ家を使うので、ほかの試験の蔵を空でなくする）
+        if (worked && !ac.signal.aborted && fetchEnabled()) {
+          await this.#network.shelf.learn(undoName.slice(0, 80), `書いたもの: ${changedHere.slice(0, 5).join(', ')}。確かめ: ${checked}`, true)
+            .catch(() => undefined);
+        }
+      }
       endMetrics(succeeded ? 'completed' : 'failed');
       await this.#harness.metrics?.save();
       this.#prefetch.invalidate();
@@ -2338,6 +2401,8 @@ export class Session {
        * 失敗として残すと、止めただけの手が「駄目だった手」として覚えられる。
        */
       const stopped = ac.signal.aborted;
+      // 落ちた頼みで持っておいた件を、次の頼みへ持ち越さない（止めたなら点は動かさない）
+      await this.#network?.settle(stopped ? undefined : false);
       // 書いた後に落ちたかもしれない。作業前の試験の結果と作業場の姿の覚えを捨てる（普通の終わり方と同じ。捨てずにいたので、
       // この回で落ちるようにした試験を次の回が「前は通っていた」と読み、この回の失敗を次の回に着せていた）
       if (locked) {
@@ -2523,6 +2588,8 @@ export class Session {
         system: '指摘を受けた側として、何が悪かったのかを考える。決まった形だけを返す。',
         messages: [{ role: 'user', content: judgePrompt(said, when, did) }],
         temperature: 0.2,
+        // 会話の続きではない。会話の口の続き（KV）を上書きしないよう、補助の口で回す
+        aux: true,
       }, ac.signal)) {
         if (ev.type === 'text') text += ev.delta;
         else if (ev.type === 'done' && ev.finishReason !== 'length') finished = true;
@@ -2661,7 +2728,7 @@ export class Session {
      * リポジトリの決まりも作業場の様子も載せない。問いに答えるのに要らないし、
      * 狭いコンテキストウィンドウの模型では、それだけで問いが押し出される。
      */
-    if (opts.chat) return this.config.chatSystem ?? DEFAULT_CHAT_SYSTEM;
+    if (opts.chat) return `${this.config.chatSystem ?? DEFAULT_CHAT_SYSTEM}\n\n${nowLine()}`;
     const base = this.config.system ?? DEFAULT_SYSTEM;
     const counter = await this.#count();
     const count = counter ? (t: string) => counter.count(t) : undefined;

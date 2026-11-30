@@ -14,6 +14,8 @@ import type { ProviderRegistry } from './registry.ts';
 export type ChatEvent =
   | { type: 'attempt'; modelId: ModelId; attempt: number }
   | { type: 'fallback'; from: ModelId; to: ModelId; reason: string }
+  /** 利用者に一行で知らせること（大きいモデルに回さなかった理由など）。答えの本文ではない。 */
+  | { type: 'notice'; text: string }
   | { type: 'text'; delta: string }
   | { type: 'toolCall'; call: ToolCall }
   | { type: 'usage'; inputTokens: number; outputTokens: number }
@@ -30,6 +32,10 @@ export interface ChatInput {
   tools?: ToolSchema[];
   /** 優先度。無ければ provider へ渡さない（既定は受ける側が決める）。 */
   priority?: Priority;
+  /** 補助の呼び出し（会話の続きではない）。provider へそのまま渡す。 */
+  aux?: boolean;
+  /** 答えの形（JSON Schema）。provider へそのまま渡す。 */
+  jsonSchema?: Record<string, unknown>;
 }
 
 /** 待つ。止めるボタン（signal）で抜ける。抜けた後は、呼ぶ側が `signal.aborted` を見て終わる。 */
@@ -149,7 +155,9 @@ export class ChatOrchestrator {
             { model, system: input.system, messages,
               temperature: input.temperature, maxTokens: input.maxTokens,
               tools: input.tools,
-              ...(input.priority !== undefined ? { priority: input.priority } : {}) },
+              ...(input.priority !== undefined ? { priority: input.priority } : {}),
+              ...(input.aux ? { aux: true } : {}),
+              ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : {}) },
             signal,
           )) {
             if (chunk.type === 'text') {

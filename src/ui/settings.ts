@@ -5,6 +5,7 @@
  * 書き込めると、設定という顔をして道具の振る舞いを丸ごと差し替えられる。
  * 変えたい理由がはっきりしているものだけを、ここに挙げる。
  */
+import { ABILITY_DEFAULT, type AbilityId } from '../core/abilities.ts';
 import { readFile, stat, mkdir } from 'node:fs/promises';
 import { writeWhole } from '../core/journal-file.ts';
 import { inOrder } from '../core/in-order.ts';
@@ -294,6 +295,56 @@ export async function saveWorkRoot(root: string): Promise<string> {
     else delete agent.root;
     return { next: { ...current, agent }, result: at };
   });
+}
+
+/** 天気の既定の場所を設定に書く。空なら消す（既定の 東京 に戻る）。 */
+export async function saveLocation(place: string): Promise<string> {
+  return editConfig((current, at) => {
+    const next: Record<string, unknown> = { ...current };
+    if (place) next.location = place;
+    else delete next.location;
+    return { next, result: at };
+  });
+}
+
+/** 確かめで押し戻された頼みを大きいモデルに回すか、を設定に書く。入り（既定）なら、書いてある切り替えを消す。 */
+export async function saveEscalate(enabled: boolean): Promise<string> {
+  return editConfig((current, at) => {
+    const escalate: Record<string, unknown> = { ...objectOr(current.escalate) };
+    if (enabled) delete escalate.enabled;
+    else escalate.enabled = false;
+    const next: Record<string, unknown> = { ...current };
+    if (Object.keys(escalate).length > 0) next.escalate = escalate;
+    else delete next.escalate;
+    return { next, result: at };
+  });
+}
+
+/** 足しの力の入り切りを設定に書く（`abilities.<id>`）。既定と同じなら書いてあるものを消す。 */
+export async function saveAbility(id: AbilityId, enabled: boolean): Promise<string> {
+  return editConfig((current, at) => {
+    const abilities: Record<string, unknown> = { ...objectOr(current.abilities) };
+    if (enabled === ABILITY_DEFAULT[id]) delete abilities[id];
+    else abilities[id] = enabled;
+    const next: Record<string, unknown> = { ...current };
+    if (Object.keys(abilities).length > 0) next.abilities = abilities;
+    else delete next.abilities;
+    return { next, result: at };
+  });
+}
+
+/** 拡張機能の入り切りを設定に書く（`extensions.<id>.enabled`）。その拡張機能のほかの設定と、ほかの拡張機能の設定は残す。 */
+export async function saveExtensionEnabled(id: string, enabled: boolean): Promise<string> {
+  return editConfig((current, at) => {
+    const extensions: Record<string, unknown> = { ...objectOr(current.extensions) };
+    extensions[id] = { ...objectOr(extensions[id]), enabled };
+    return { next: { ...current, extensions }, result: at };
+  });
+}
+
+/** ブロックでつくる画面の向きを設定に書く。 */
+export async function saveBlocksDirection(dir: string): Promise<string> {
+  return editConfig((current, at) => ({ next: { ...current, blocksDirection: dir }, result: at }));
 }
 
 /**

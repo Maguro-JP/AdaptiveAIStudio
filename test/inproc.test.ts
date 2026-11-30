@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
-import { InProcRuntime, listGguf, chooseModel, MAX_WINDOW, SAFE_WINDOW, fitWindow, DEFAULT_SEQUENCES, fitsVram, VRAM_SHARE } from '../src/runtime/inproc.ts';
+import { InProcRuntime, listGguf, chooseModel, MAX_WINDOW, SAFE_WINDOW, fitWindow, kvCacheOptions, DEFAULT_SEQUENCES, fitsVram, VRAM_SHARE } from '../src/runtime/inproc.ts';
 import { ggufHead } from './gguf-head.ts';
 
 /**
@@ -381,7 +381,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: 32768, sequences: DEFAULT_SEQUENCES }]);
+    assert.deepEqual(seen, [{ contextSize: 32768, sequences: DEFAULT_SEQUENCES, ...kvCacheOptions() }]);
   });
 
   test('**窓の値しか読めなければ、広げない**', async () => {
@@ -393,7 +393,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: SAFE_WINDOW, sequences: 1 }],
+    assert.deepEqual(seen, [{ contextSize: SAFE_WINDOW, sequences: 1, ...kvCacheOptions() }],
       '記憶を数えられないのに広げている');
   });
 
@@ -410,7 +410,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: MAX_WINDOW, sequences: DEFAULT_SEQUENCES }]);
+    assert.deepEqual(seen, [{ contextSize: MAX_WINDOW, sequences: DEFAULT_SEQUENCES, ...kvCacheOptions() }]);
   });
 
   test('設定が在れば、そちらが勝つ', async () => {
@@ -421,7 +421,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, contextSize: 4096, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: 4096, sequences: DEFAULT_SEQUENCES }]);
+    assert.deepEqual(seen, [{ contextSize: 4096, sequences: DEFAULT_SEQUENCES, ...kvCacheOptions() }]);
   });
 
   test('読めないファイルなら、既定に落とす', async () => {
@@ -430,7 +430,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: 8192, sequences: 1 }]);
+    assert.deepEqual(seen, [{ contextSize: 8192, sequences: 1, ...kvCacheOptions() }]);
   });
   test('設定で広げられる（対）', async () => {
     const dir = await tempDir('aas-ctx-');
@@ -438,7 +438,7 @@ describe('文脈の大きさを決めておく', () => {
     const seen: unknown[] = [];
     const rt = new InProcRuntime({ modelsDir: dir, port: 0, contextSize: 32768, load: () => libRecording(seen) });
     try { await rt.ensureLoaded('a.gguf'); } finally { await rt.shutdown(); }
-    assert.deepEqual(seen, [{ contextSize: 32768, sequences: DEFAULT_SEQUENCES }]);
+    assert.deepEqual(seen, [{ contextSize: 32768, sequences: DEFAULT_SEQUENCES, ...kvCacheOptions() }]);
   });
 });
 
@@ -466,7 +466,7 @@ describe('記憶に載らないものを読みに行かない', () => {
 describe('窓を、この機械の記憶に合わせる', () => {
   const GB = 1024 ** 3;
   /** Qwen3 8B 相当（層36・埋め4096・頭32・KV頭8・重み5GB）。 */
-  const big = { trained: 32768, layers: 36, embedding: 4096, heads: 32, kvHeads: 8, weightBytes: 5 * GB };
+  const big = { trained: 32768, layers: 36, embedding: 4096, heads: 32, kvHeads: 8, weightBytes: 5 * GB, kvCacheType: 'f16' as const };
 
   test('余裕があれば、モデルの窓をそのまま使う', () => {
     const got = fitWindow({ ...big, ramBytes: 64 * GB });
@@ -527,11 +527,11 @@ describe('窓を、この機械の記憶に合わせる', () => {
     // 並列で N 倍していた。0（壊れた GGUF）は heads で代えて、数えられる形にする。
     const zero = fitWindow({
       trained: 32768, layers: 32, embedding: 4096, heads: 32, kvHeads: 0,
-      ramBytes: 16 * GB, sequences: 4,
+      ramBytes: 16 * GB, sequences: 4, kvCacheType: 'f16',
     });
     const fallback = fitWindow({
       trained: 32768, layers: 32, embedding: 4096, heads: 32, kvHeads: 32,
-      ramBytes: 16 * GB, sequences: 4,
+      ramBytes: 16 * GB, sequences: 4, kvCacheType: 'f16',
     });
     assert.deepEqual(zero, fallback, '0 を heads と同じに扱っていない');
     // 数えた上で、コンテキストウィンドウ × 本数 が記憶に収まっている（青天井で N 倍していない）。
@@ -554,7 +554,7 @@ describe('窓を、この機械の記憶に合わせる', () => {
     // floor(4096) をそのまま返すと trained(2048) を超え、記憶の勘定も超える。
     const got = fitWindow({
       trained: 2048, layers: 1, embedding: 64, heads: 1,
-      ramBytes: 1_097_143, sequences: 2,
+      ramBytes: 1_097_143, sequences: 2, kvCacheType: 'f16',
     });
     assert.ok(got.window <= 2048, `モデルのコンテキストウィンドウ（2048）を超えている: ${got.window}`);
     // 記憶にも収まっている（コンテキストウィンドウ × 本数 が、数えた総量を超えない）。

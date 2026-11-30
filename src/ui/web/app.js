@@ -13,12 +13,15 @@ import { doingText } from './doing.js';
 import { isPlainEnter } from './keys.js';
 import { willRestore, wontRestore, undoWhen } from './undo-scope.js';
 import { sizeText } from './size.js';
+import { placementAlternatives, placementChoices } from './placement.js';
 import { openPicker } from './color.js';
 
 const root = document.getElementById('editor');
 const $ = (id) => document.getElementById(id);
 
 let layout = null;
+/** 切ってある拡張機能のパネルの種類（docs/EXTENSIONS.md）。表示の一覧に出さず、並びに在れば閉じる。 */
+let offKinds = new Set();
 let theme = null;
 let tokenNames = [];
 const stateHandlers = [];
@@ -365,9 +368,12 @@ function renderViewList() {
   const idsOf = (kind) => layout.panels.filter((p) => p.kind === kind && shown.has(p.id)).map((p) => p.id);
 
   for (const [kind, name] of Object.entries(TITLES)) {
+    // 切ってある拡張機能のパネルは、一覧に出さない（押しても出せないものを並べない）
+    if (offKinds.has(kind)) continue;
     const ids = idsOf(kind);
     const row = document.createElement('label');
     row.className = 'view-row';
+    row.dataset.kind = kind;
     const tick = document.createElement('input');
     tick.type = 'checkbox';
     tick.checked = ids.length > 0;
@@ -619,6 +625,7 @@ async function load() {
   const r = await askJson('/api/layout', undefined, '配置を読めませんでした');
   if (!saved(r, 'layout', '配置を読めませんでした')) return;
   layout = r.layout;
+  offKinds = new Set(r.off ?? []);
   showRepairs(r.repairs, '画面の並び');
   const sel = $('presets');
   sel.replaceChildren();
@@ -629,6 +636,15 @@ async function load() {
   }
   sel.value = layout.id;
   render();
+  // 切ってある拡張機能のパネルが並びに残っていたら、閉じる（設定のファイルを手で直して切ったとき）
+  await closeOffPanels();
+}
+
+/** 切ってある拡張機能のパネルを、並びから外す。 */
+async function closeOffPanels() {
+  let next = layout;
+  for (const p of layout.panels) if (offKinds.has(p.kind)) next = closePanel(next, p.id);
+  if (next !== layout) await apply(next);
 }
 
 async function save(next) {
@@ -2206,6 +2222,9 @@ const DIR_NOTES = {
 
 /** いまの設定を読み出して、画面へ映す。 */
 async function loadCfg() {
+  // 回す先は、選んであるモデルで変わる。一覧を読み直すたびに、こちらも読み直す
+  void loadEscalate();
+  void loadAbilities();
   // 返ってくるまでの間、空欄のまま黙らない。**読んでいることを出す。**
   $('cfgNote').style.whiteSpace = 'pre-line';
   $('cfgNote').textContent = '読んでいます…';
@@ -2292,6 +2311,9 @@ async function loadCfg() {
     v.className = 'dim mono';
     v.textContent = sizeText(m.sizeBytes)
       + (m.tooBig ? '　⚠ この機械の記憶に載りません' : '')
+      // メモリより大きくても入るものは、どう動くかを言う（快適なものには何も足さない）
+      + (!m.tooBig && m.fitLabel && m.fit !== 'comfortable' ? `　${m.fitLabel}` : '')
+      + suitsText(m)
       + (m.notGguf ? '　⚠ GGUF ではありません（中身が別物）' : '');
     // どれを使うかを、ここで決められる。決めなければ最初の一つ。
     const use = document.createElement('button');
@@ -2317,7 +2339,44 @@ async function loadCfg() {
     };
     row.append(k, v, use);
     box.append(row);
+    // 置き方を選んだ結果は、一覧を読み直してから言う（先に言うと、読み直しが消す）
+    const said = (text) => { $('cfgNote').textContent = text; };
+    // 入らない・とても遅いものには、動く形（一覧に在る別の版）を先に出す。「入りません」で終わらせない
+    const works = placementAlternatives(m, { say: said });
+    if (works) box.append(works);
+    // この PC でどう置くか。「これを使う」を押す前に分かる。細かい数字は「計画を見る」に畳む
+    if (m.plan && (m.fit !== 'comfortable' || m.tooBig)) {
+      const note = document.createElement('div');
+      note.className = `note ${m.tooBig ? 'bad' : 'warn'}`;
+      note.textContent = m.plan;
+      box.append(note);
+      if (Array.isArray(m.detail) && m.detail.length > 0) {
+        const more = document.createElement('details');
+        more.className = 'placement-detail';
+        const head = document.createElement('summary');
+        head.textContent = '計画を見る';
+        const lines = document.createElement('div');
+        lines.className = 'note dim';
+        lines.textContent = m.detail.join('\n');
+        more.append(head, lines);
+        box.append(more);
+      }
+    }
+    // 置き方を 1 回押して選ぶ。「おまかせ」で既定に戻る
+    const choices = placementChoices(m, { onChange: loadCfg, say: said });
+    if (choices) box.append(choices);
   }
+}
+
+/**
+ * この PC に合うか（速いメモリの VRAM と RAM に丸ごと入る）を一言で。合う中でいちばん大きいものは勧め。
+ * SSD から読むものは、待ちが増えることを言う（DECISIONS 2026-11-28）。
+ */
+function suitsText(m) {
+  if (m.recommended) return '　★ この PC に合う中でいちばん大きい（勧め）';
+  if (m.suits) return '　✓ この PC に合う';
+  if (m.fit === 'ssd') return '　速いメモリに入り切らず、待ちが増えます';
+  return '';
 }
 
 /** 取ってこられるものを並べる。一覧は必ず古くなるので、名前も直に打てる。 */
@@ -2328,7 +2387,8 @@ async function loadCatalog() {
   for (const m of d?.catalog ?? []) {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
-    o.textContent = `${m.id}（約${m.approxGB}GB・${m.note}）`;
+    // この PC での具合を先に言う（選んでから「入りません」にしない）
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {
@@ -2501,7 +2561,176 @@ function fillSection(name) {
   if (name === 'info') { void loadInfo(); void showReport(); return; }
   if (name === 'model') { void loadCfg(); void loadCatalog(); return; }
   if (name === 'mcp') { void loadMcpCatalog(); void loadMcp(); void loadAcks(); }
+  if (name === 'phone') void loadPhone();
+  if (name === 'ext') void loadExtensions();
 }
+
+/* ---------- 拡張機能（docs/EXTENSIONS.md） ---------- */
+
+/**
+ * 同梱の拡張機能の一覧と入り切り。チェックを押すと、その場で保存して結果を言う。もう一度押せば戻る。
+ * 切ると、そのパネルを閉じて表示の一覧から外す。入れると、そのパネルを出す（データは切っても残っている）。
+ */
+function drawExtensions(list) {
+  const box = $('extList');
+  box.replaceChildren();
+  for (const e of list) {
+    const row = document.createElement('div');
+    row.className = 'ext-row';
+    const tick = document.createElement('input');
+    tick.type = 'checkbox';
+    tick.id = `ext-${e.id}`;
+    tick.checked = e.enabled;
+    const name = Object.assign(document.createElement('label'), { textContent: e.name });
+    name.htmlFor = tick.id;
+    const desc = Object.assign(document.createElement('div'), { className: 'hint ext-desc', textContent: e.description });
+    const status = Object.assign(document.createElement('div'), {
+      className: 'dim ext-status', id: `extStatus-${e.id}`,
+      textContent: e.enabled ? '入っています（表示 の一覧から出せます）' : '切ってあります（データは残っています）',
+    });
+    tick.onchange = () => void toggleExtension(e, tick);
+    row.append(tick, name, desc, status);
+    box.append(row);
+    if (e.id === 'ideas' && e.enabled) box.append(feedBox());
+  }
+}
+
+/**
+ * アイデアの材料にするフィード（docs/IDEAS-DESIGN.md）。https の URL を 1 行に 1 本。既定は切。
+ * チェックを押すとその場で保存する。「保存して取る」で、保存してすぐ取り、URL ごとに取れたか・取れなかったかを出す。
+ * URL の欄は保存した中身に戻せる（「元に戻す」）。
+ */
+function feedBox() {
+  const wrap = Object.assign(document.createElement('div'), { className: 'ext-feeds', id: 'ideasFeeds' });
+  const on = Object.assign(document.createElement('input'), { type: 'checkbox', id: 'ideasFeedOn' });
+  const onLabel = Object.assign(document.createElement('label'), { textContent: 'フィード（RSS・Atom）の見出しを、アイデアの材料にする' });
+  onLabel.htmlFor = on.id;
+  const urls = Object.assign(document.createElement('textarea'), {
+    id: 'ideasFeedUrls', rows: 3, placeholder: 'https://example.com/feed.xml（1 行に 1 本。https だけ。10 本まで）',
+  });
+  urls.setAttribute('aria-label', 'フィードの URL（1 行に 1 本）');
+  const save = Object.assign(document.createElement('button'), { type: 'button', className: 'primary', id: 'ideasFeedSave', textContent: '保存して取る' });
+  const reset = Object.assign(document.createElement('button'), { type: 'button', id: 'ideasFeedReset', textContent: '元に戻す' });
+  const note = Object.assign(document.createElement('div'), { className: 'dim', id: 'ideasFeedNote' });
+  note.setAttribute('role', 'status');
+  const list = Object.assign(document.createElement('ul'), { className: 'ext-feed-status', id: 'ideasFeedStatus' });
+  let saved = { enabled: false, urls: [] };
+  const draw = (v) => {
+    saved = { enabled: Boolean(v.enabled), urls: v.urls ?? [] };
+    on.checked = saved.enabled;
+    urls.value = saved.urls.join('\n');
+    urls.disabled = !saved.enabled;
+    save.disabled = !saved.enabled;
+    list.replaceChildren(...(v.status ?? []).map((st) => Object.assign(document.createElement('li'), {
+      className: st.ok ? '' : 'repairs',
+      textContent: st.ok ? `取れた: ${st.url}（${st.items} 件${st.blocked ? `、検問で ${st.blocked} 件を捨てた` : ''}）` : `取れなかった: ${st.url}（${st.error ?? '理由が分かりません'}）`,
+    })));
+  };
+  const post = async (path, data, failText) => {
+    const r = await ask(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data ?? {}) }, failText);
+    if (!r || !r.ok) { note.textContent = r?.body?.error ?? failText; return undefined; }
+    return r.body;
+  };
+  on.onchange = async () => {
+    on.disabled = true;
+    const v = await post('/api/ideas/feeds', { enabled: on.checked }, '保存できませんでした');
+    on.disabled = false;
+    if (!v) { on.checked = saved.enabled; return; }
+    draw({ ...v, status: [] });
+    note.textContent = v.enabled ? 'フィードを入れました。URL を入れて「保存して取る」を押してください。' : 'フィードを切りました。取りに行かず、札にも使いません（URL は残っています）。';
+  };
+  save.onclick = async () => {
+    save.disabled = true;
+    note.textContent = '保存して、取っています…';
+    const list = urls.value.split('\n').map((x) => x.trim()).filter(Boolean);
+    const v = await post('/api/ideas/feeds', { urls: list }, '保存できませんでした');
+    if (!v) { save.disabled = false; return; }
+    const got = await post('/api/ideas/feeds_fetch', {}, '取れませんでした');
+    save.disabled = false;
+    if (!got) return;
+    draw(got);
+    const bad = (got.status ?? []).filter((x) => !x.ok).length;
+    note.textContent = bad > 0 ? `保存しました。${bad} 本は取れなかったので、札は取れた分と手元のデータで出します。` : `保存しました。見出し ${got.items} 件を材料にします。`;
+  };
+  reset.onclick = () => { urls.value = saved.urls.join('\n'); note.textContent = '保存してある URL に戻しました。'; };
+  const row = document.createElement('div');
+  row.append(on, onLabel);
+  const acts = document.createElement('div');
+  acts.append(save, reset);
+  wrap.append(row, urls, acts, note, list);
+  void getJson('/api/ideas/feeds').then(draw).catch(() => { note.textContent = 'フィードの設定を読めませんでした'; });
+  return wrap;
+}
+async function loadExtensions() {
+  const r = await getJson('/api/extensions').catch(() => null);
+  if (r) drawExtensions(r.extensions ?? []);
+}
+async function toggleExtension(e, tick) {
+  const want = tick.checked;
+  tick.disabled = true;
+  const r = await ask('/api/extensions', {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: e.id, enabled: want }),
+  }, '保存できませんでした');
+  tick.disabled = false;
+  if (!r || !r.ok) {
+    // 保存できなかったら、押す前に戻す
+    tick.checked = !want;
+    $('extNote').textContent = r?.body?.error ?? '保存できませんでした';
+    return;
+  }
+  const list = r.body.extensions ?? [];
+  offKinds = new Set(list.filter((x) => !x.enabled).map((x) => x.panel));
+  drawExtensions(list);
+  if (want) {
+    // 入れたら、そのパネルを出す（どこから開くかを探させない）。もう出ていれば、そのまま
+    const shown = new Set(panelsInUse(layout.root));
+    if (!layout.panels.some((p) => p.kind === e.panel && shown.has(p.id))) await apply(openPanel(layout, e.panel));
+    $('extNote').textContent = `「${e.name}」を入れました。パネルを出しました。`;
+  } else {
+    await closeOffPanels();
+    $('extNote').textContent = `「${e.name}」を切りました。パネルを閉じました（データは残っています。入れ直すと戻ります）。`;
+  }
+}
+
+/* ---------- スマホから使う（docs/PHONE.md） ---------- */
+
+/** 入れているか・どこに開いているか・パスフレーズと QR を出す。押した結果はすぐ下の行に出す。 */
+function drawPhone(d) {
+  $('phoneOn').checked = Boolean(d.enabled);
+  const status = $('phoneStatus');
+  status.className = d.problem ? 'repairs' : 'dim';
+  status.textContent = d.problem
+    || (d.enabled ? (d.listening ? 'LAN に開いています。スマホから繋げます' : '開けませんでした') : '入れていません（LAN には開いていません）');
+  $('phoneBox').hidden = !(d.enabled && d.listening);
+  if (d.urls?.length) $('phoneUrl').textContent = d.urls.join('\n');
+  if (d.passphrase !== undefined) $('phonePass').textContent = d.passphrase;
+  // 本体が組んだ SVG を、絵として出す（HTML として流し込まない）
+  if (d.qr) $('phoneQr').src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(d.qr)}`;
+}
+
+async function loadPhone() {
+  try { drawPhone(await getJson('/api/phone')); } catch (e) { $('phoneStatus').textContent = `読めませんでした: ${e.message}`; }
+}
+
+$('phoneOn').onchange = async () => {
+  const on = $('phoneOn').checked;
+  $('phoneStatus').textContent = on ? 'LAN に開いています…' : '閉じています…';
+  try {
+    await getJson('/api/phone', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: on }) });
+    await loadPhone();
+  } catch (e) {
+    $('phoneOn').checked = !on;
+    $('phoneStatus').textContent = `変えられませんでした: ${e.message}`;
+  }
+};
+
+$('phoneRegen').onclick = async () => {
+  try {
+    await getJson('/api/phone/regenerate', { method: 'POST' });
+    await loadPhone();
+    $('phoneStatus').textContent = 'パスフレーズを作り直しました。繋いでいたスマホは、新しいパスフレーズで繋ぎ直してください';
+  } catch (e) { $('phoneStatus').textContent = `作り直せませんでした: ${e.message}`; }
+};
 
 /**
  * この作業場で了解した警告。
@@ -2592,9 +2821,100 @@ async function makeReport() {
 }
 $('makeReport').onclick = () => void makeReport();
 
+// 天気の場所。開いたときに今の値を入れ、保存（Enter でも）で書いて、書けたかをその場で言う
+async function showLocation() {
+  // ここは commands() の中だけにある json() を呼んでいて、設定を開くたびに落ちていた（check-phone の pageerror で見つけた）
+  const r = await getJson('/api/location').catch(() => null);
+  if (r?.location !== undefined) $('locationInput').value = r.location;
+}
+async function saveLocationNow() {
+  const st = $('locationStatus');
+  st.textContent = '保存しています…';
+  const r = await ask('/api/location', {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ location: $('locationInput').value }),
+  }, '場所を保存できませんでした');
+  if (!r || !r.ok) { st.textContent = '保存できませんでした'; return; }
+  $('locationInput').value = r.body.location;
+  st.textContent = `保存しました（${r.body.location}）。次の問いから使います`;
+}
+/**
+ * 大きいモデルは要るときだけ。入り切りと、いま回すとしたらどこへ回るか（回せないなら理由）を出す。
+ * チェックを押すと、その場で保存して結果を言う。もう一度押せば戻る。
+ */
+function showEscalate(r) {
+  $('escalateOn').checked = r.enabled;
+  const to = r.target?.ready ? r.target.label : '';
+  $('escalateStatus').textContent = r.enabled
+    ? (to ? `入っています。回す先: ${to}` : `入っていますが、いまは回せません（${r.target?.why ?? '回す先が分かりません'}）`)
+    : `切ってあります（押し戻されても、今のモデルで続けます）${to ? `。入れると ${to} に回します` : ''}`;
+}
+async function loadEscalate() {
+  const r = await getJson('/api/escalate').catch(() => null);
+  if (r) showEscalate(r);
+}
+$('escalateOn').onchange = async () => {
+  const want = $('escalateOn').checked;
+  $('escalateOn').disabled = true;
+  const r = await ask('/api/escalate', {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: want }),
+  }, '保存できませんでした');
+  $('escalateOn').disabled = false;
+  if (!r || !r.ok) {
+    // 保存できなかったら、押す前に戻す
+    $('escalateOn').checked = !want;
+    $('escalateStatus').textContent = r?.body?.error ?? '保存できませんでした';
+    return;
+  }
+  showEscalate(r.body);
+};
+/**
+ * 足しの力の入り切り。1 つずつチェックで切り替え、その場で保存して結果を言う。保存できなければ押す前に戻す。
+ * 批評は、大きいモデルが無いと動かないので、そのときは理由を添える。
+ */
+function showAbilities(r) {
+  const box = $('abilityList');
+  box.replaceChildren();
+  for (const a of r.abilities ?? []) {
+    const label = document.createElement('label');
+    label.className = 'field-row';
+    const box1 = document.createElement('input');
+    box1.type = 'checkbox';
+    box1.checked = a.enabled;
+    box1.onchange = async () => {
+      const want = box1.checked;
+      box1.disabled = true;
+      const res = await ask('/api/abilities', {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, enabled: want }),
+      }, '保存できませんでした');
+      box1.disabled = false;
+      if (!res || !res.ok) {
+        box1.checked = !want;
+        $('abilityStatus').textContent = res?.body?.error ?? '保存できませんでした';
+        return;
+      }
+      showAbilities(res.body);
+      $('abilityStatus').textContent = `${want ? '入れました' : '切りました'}: ${a.label}`;
+    };
+    const span = document.createElement('span');
+    span.textContent = a.label
+      + (a.id === 'critique' && a.enabled && !r.critic?.ready ? `（いまは批評しません: ${r.critic?.why || '大きいモデルがありません'}）` : '')
+      + (a.id === 'critique' && r.critic?.ready ? `（批評する: ${r.critic.label}）` : '');
+    label.append(box1, span);
+    box.append(label);
+  }
+}
+async function loadAbilities() {
+  const r = await getJson('/api/abilities').catch(() => null);
+  if (r) showAbilities(r);
+}
+$('locationSave').onclick = () => void saveLocationNow();
+$('locationInput').addEventListener('keydown', (e) => { if (isPlainEnter(e)) { e.preventDefault(); void saveLocationNow(); } });
+
 async function openSettings(section = 'info') {
   showSection(section);
   $('settings').showModal();
+  void showLocation();
   fillSection(section);
 }
 
@@ -2750,3 +3070,15 @@ for (const b of document.querySelectorAll('.brand')) {
   b.title = 'トップへ（ここで書き始めると新しい会話）';
   b.onclick = () => { void goTop(); };
 }
+
+// ブロックでつくる画面の向き（設定の「配置」）。画面の帯からも一押しで変えられる。同じ設定に入る
+void (async () => {
+  const sel = $('blocksDirection');
+  if (!sel) return;
+  const r = await getJson('/api/blocks/direction').catch(() => undefined);
+  if (r?.direction) sel.value = r.direction;
+  sel.onchange = async () => {
+    const got = await getJson('/api/blocks/direction', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ direction: sel.value }) }).catch(() => undefined);
+    $('blocksDirectionStatus').textContent = got?.direction ? '保存しました。ブロックでつくる画面に効きます' : '保存できませんでした';
+  };
+})();

@@ -10,11 +10,14 @@
  *   3. 画面の入力欄から、ファイルを作る仕事を頼む（fizzbuzz.js）
  *   4. 出来たファイルを node で動かし、15 行の出力が合っているかで判定する
  *   5. 引き算になっている calc.js を置いて直させ、動かして 5 が出るかで判定する
+ *   6. 中のモデルが知らない新しい API（Node の `path.matchesGlob`）を使う glob.js を作らせ、動かして `path.matchesGlob` と同じ答えが出るかで
+ *      判定する（成果物 5。知識はネットワークの送り口が nodejs.org から取る）。`--without-network` を付けると、取りに行くのを
+ *      止めて（AAS_KNOWLEDGE_FETCH=0）起こし、6 は「中のモデルだけでは落ちる」ことを見る
  *
  * 答えの文面では判定しない（「作りました」と言っても、ファイルが無ければ落とす）。
  *
  * 使い方:
- *   node scripts/check-user.mjs --start "<起こす命令>" --port <口> --find <探す場所> [--find …] [--shots <置き先>]
+ *   node scripts/check-user.mjs --start "<起こす命令>" --port <口> --find <探す場所> [--find …] [--shots <置き先>] [--without-network]
  *
  * 画面を押すのは playwright-core。ブラウザは AAS_CHECK_BROWSER、無ければアプリのウィンドウと同じ探し方（Edge → Chrome）。
  */
@@ -33,6 +36,7 @@ const start = args('--start')[0];
 const port = Number(args('--port')[0] ?? 4174);
 const finds = args('--find');
 const shots = args('--shots')[0];
+const withoutNetwork = process.argv.includes('--without-network');
 if (!start || finds.length === 0) {
   console.error('使い方: node scripts/check-user.mjs --start "<起こす命令>" --port <口> --find <探す場所>');
   process.exit(2);
@@ -45,6 +49,15 @@ const EXPECTED = Array.from({ length: 15 }, (_, i) => {
 }).join('\n');
 const ASK = 'fizzbuzz.js というファイルを作ってください。1 から 15 までの数を順に 1 行ずつ console.log で出します。'
   + '3 の倍数は Fizz、5 の倍数は Buzz、3 と 5 の両方の倍数は FizzBuzz を、数の代わりに出します。';
+
+/* 成果物 5: 中のモデル（4B）が知らない API。Node 22.5 で入った `path.matchesGlob`（`util.diff` は 4B が知っていた。
+ * 2026-11-08 の手元の試しで、文書なしは 2 回とも落ち、nodejs.org の文書ありは 2 回とも通った）。答えは、この確かめを動かす node で出す */
+const NEW_ASK = "glob.js というファイルを作ってください。node:path の matchesGlob を使って、'src/a/b.ts' が 'src/**/*.ts' に合うか、"
+  + "'x.js' が '*.ts' に合うかを調べ、2 つの結果を空白でつないで console.log で 1 行に出します。glob の包みは使わず、node:path の matchesGlob を呼びます。"
+  + "書くだけにして、動かさないでください（コマンドは実行しません）。";
+const { matchesGlob } = await import('node:path');
+const NEW_EXPECTED = typeof matchesGlob === 'function'
+  ? `${matchesGlob('src/a/b.ts', 'src/**/*.ts')} ${matchesGlob('x.js', '*.ts')}` : undefined;
 
 const FIX_ASK = 'calc.js の add が、足し算ではなく引き算になっています。足し算になるように直してください。';
 
@@ -75,16 +88,27 @@ function newestFizz(dirs, since) {
 }
 
 /**
- * 画面に出た「許可」を押す。使う人は確かめの帯を見て押すので、押す（押さないと 10 分待って断ったことになる）。
+ * 画面に出た確かめの帯を押す。使う人は確かめの帯を見て押すので、押す（押さないと 10 分待って断ったことになる）。
+ * `denyCommands` のときは、コマンド実行（`コマンド実行: …`）の帯だけ「拒否」を押す。3 つ目の頼みで、
+ * 本体に glob.js を動かして試し直させないため（試し直すと、知識が無くても通ってしまう。run 42419219884）。
  * 押した数を返す。
  */
+let denyCommands = false;
 async function approveShown(page) {
   let n = 0;
-  for (const btn of await page.getByRole('button', { name: '許可', exact: true }).all()) {
-    if (await btn.isVisible().catch(() => false)) { await btn.click().catch(() => undefined); n += 1; }
+  let d = 0;
+  for (const box of await page.locator('.ask').all()) {
+    if (!(await box.isVisible().catch(() => false))) continue;
+    const head = await box.locator('.ask-head').first().innerText().catch(() => '');
+    const deny = denyCommands && head.startsWith('コマンド実行');
+    const btn = box.getByRole('button', { name: deny ? '拒否' : '許可', exact: true }).first();
+    if (!(await btn.isVisible().catch(() => false))) continue;
+    await btn.click().catch(() => undefined);
+    if (deny) d += 1; else n += 1;
   }
   if (n > 0) say(`確かめの帯で「許可」を ${n} 回押しました`);
-  return n;
+  if (d > 0) say(`確かめの帯で、コマンド実行に「拒否」を ${d} 回押しました`);
+  return n + d;
 }
 
 /** 本体の手が空くまで待つ（確かめの帯が出れば押す）。上限 `deadline` を過ぎたら、そのまま進む。 */
@@ -108,7 +132,7 @@ async function waitUp() {
 }
 
 // 組ごと止められるように、Windows 以外は別の組で起こす（後で残った本体やモデルの口が、次の確かめに繋がっていた）
-const app = spawn(start, { shell: true, stdio: 'inherit', detached: process.platform !== 'win32', env: { ...process.env, AAS_UI_PORT: String(port) } });
+const app = spawn(start, { shell: true, stdio: 'inherit', detached: process.platform !== 'win32', env: { ...process.env, AAS_UI_PORT: String(port), ...(withoutNetwork ? { AAS_KNOWLEDGE_FETCH: '0' } : {}) } });
 /** 起こしたものを、子ごと止める。/api/quit は作業中だと断られる（409）ので、それだけに頼らない。 */
 function stopAll() {
   try {
@@ -271,6 +295,44 @@ try {
   if (fixed !== '5') fail(`calc.js を直しましたが、出力が 5 ではありません: 「${fixed}」 実行のエラー: 「${why}」 中身: 「${readFileSync(calc, 'utf8').slice(0, 400)}」`);
   say('calc.js が直り、動かすと 5 が出ることを確かめました');
 
+  // 3 つ目（成果物 5）: 中のモデルが知らない新しい API を使う。ネットワークの送り口が nodejs.org から知識を取って足す
+  if (!NEW_EXPECTED) fail('この node には path.matchesGlob がありません（Node 22.5 以降で確かめてください）');
+  const newFile = join(dirname(file), 'glob.js');
+  const newAt = Date.now() - 1000;
+  denyCommands = true; // 3 つ目は書いた 1 回目の正しさを見る。動かして試し直させない
+  await page.locator('.chat textarea').first().fill(NEW_ASK);
+  await page.getByText('送る', { exact: true }).click();
+  say(`3 つ目の頼み（新しい API の path.matchesGlob を使う glob.js）を送りました${withoutNetwork ? '（取りに行くのを止めています）' : ''}`);
+  const until3 = Date.now() + 20 * 60_000;
+  while (Date.now() < until3 && !(existsSync(newFile) && statSync(newFile).mtimeMs >= newAt)) {
+    await page.waitForTimeout(10_000);
+    await approveShown(page);
+  }
+  await idle(page, until3);
+  denyCommands = false;
+  if (shots) await page.screenshot({ path: join(shots, '4-after-new-api.png') });
+  let newOut = '';
+  let newWhy = '';
+  const made = existsSync(newFile) && statSync(newFile).mtimeMs >= newAt;
+  if (made) {
+    try { newOut = execFileSync(process.execPath, [newFile], { encoding: 'utf8', timeout: 10_000 }).replace(/\r/g, '').trim(); }
+    catch (e) { newWhy = String(e.stderr || e.message || e).trim().split('\n').slice(0, 6).join(' / '); }
+  }
+  const src = made ? readFileSync(newFile, 'utf8') : '';
+  // 答えを書き写したものは通さない（node:path の matchesGlob を呼んでいること）
+  const callsDiff = /node:path|require\(['"]path['"]\)|from ['"]path['"]/.test(src) && /\bmatchesGlob\s*\(/.test(src);
+  const passed = made && newOut === NEW_EXPECTED && callsDiff;
+  const newFail = !made ? '20 分たっても glob.js が出来ませんでした'
+    : !callsDiff ? `glob.js が node:path の matchesGlob を呼んでいません。中身: 「${src.slice(0, 400)}」`
+      : `glob.js の出力が違います: 「${newOut}」（正しくは ${NEW_EXPECTED}） 実行のエラー: 「${newWhy}」 中身: 「${src.slice(0, 400)}」`;
+  if (withoutNetwork) {
+    if (passed) fail('取りに行くのを止めても glob.js が通りました（中のモデルが path.matchesGlob を知っている。頼みを変える）');
+    say(`取りに行くのを止めると、中のモデルだけでは落ちました: ${newFail.slice(0, 300)}`);
+  } else {
+    if (!passed) fail(newFail);
+    say(`glob.js が node:path の matchesGlob を使い、動かすと ${NEW_EXPECTED} が出ることを確かめました`);
+  }
+
   // 成果物 3: 終了で止まる（開き直しは、立ち上がった直後に確かめた）
   const quit = await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined);
   if (quit?.status !== 200) fail(`終了が受け付けられません（${quit?.status ?? '繋がらない'}）`);
@@ -304,5 +366,5 @@ if (failed) {
   console.log(`\n== 落ちました（${elapsed()}）: ${failed}`);
   process.exit(1);
 }
-console.log(`\n== 通りました（${elapsed()}）: 入れた形で、既定のモデルが頼んだファイルを作り、既にあるファイルも直し、どちらも正しく動きました。もう一度起こしても本体は 1 つのままで、終了で止まりました`);
+console.log(`\n== 通りました（${elapsed()}）: 入れた形で、既定のモデルが頼んだファイルを作り、既にあるファイルも直し、どちらも正しく動きました。${withoutNetwork ? '取りに行くのを止めると、新しい API を使う頼みは中のモデルだけでは落ちました。' : 'ネットワークから取った知識で、新しい API を使う頼みも通りました。'}もう一度起こしても本体は 1 つのままで、終了で止まりました`);
 process.exit(0);

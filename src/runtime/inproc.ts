@@ -32,9 +32,16 @@ import { extractToolCalls, ToolTextFilter } from '../agent/tool-text.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
-import { DEFAULT_PRIORITY, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
+import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
+import {
+  DEFAULT_KV_CACHE_TYPE, KV_CACHE_RATIO, kvCacheTypeFor, describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
+  type KvCacheType, type LadderStep, type PlacementMachine, type PlacementModel, type PlacementPlan,
+} from './placement.ts';
+import { chosenOption } from './placement-choice.ts';
+import { applyHistory, avoidFailed, FAILURE_LABEL, PlacementHistory } from './placement-history.ts';
+import { detectPlacementMachine, injectedLoadFailure, loadLimitMs, LoadTimeoutError, placementModelOf } from './placement-machine.ts';
 
 /** 暴走を見るときに持っておく直近の長さ。 */
 const RUNAWAY_TAIL = 512;
@@ -161,8 +168,17 @@ export function describeBackend(b: Backend): string {
 
 /** ライブラリの、こちらが使う分だけの形（`getLlama` が返すもの）。 */
 export interface LlamaLike {
-  loadModel: (o: { modelPath: string; onLoadProgress?: (done: number) => void }) => Promise<{
-    createContext: (o?: { contextSize?: number; sequences?: number }) => Promise<{
+  loadModel: (o: {
+    modelPath: string; onLoadProgress?: (done: number) => void;
+    /** GPU に載せる層。数か、「このコンテキストウィンドウが VRAM に入る範囲で、載るだけ」。渡さなければライブラリが決める。 */
+    gpuLayers?: number | { max?: number; fitContext?: { contextSize: number } };
+    useMmap?: boolean; useMlock?: boolean; ignoreMemorySafetyChecks?: boolean; loadSignal?: AbortSignal;
+  }) => Promise<{
+    createContext: (o?: {
+      contextSize?: number; sequences?: number; batchSize?: number; ignoreMemorySafetyChecks?: boolean;
+      /** KV の型（node-llama-cpp 3.22.4 の名前。GgmlType の名前を文字で渡せる）。 */
+      experimentalKvCacheKeyType?: 'Q8_0' | 'F16'; experimentalKvCacheValueType?: 'Q8_0' | 'F16';
+    }) => Promise<{
       getSequence: (o?: { tokenPredictor?: unknown }) => unknown; dispose?: () => Promise<void>;
     }>;
     /** GPU に載せた層の数。試験のモックには無い。 */
@@ -179,6 +195,8 @@ export interface LlamaLike {
   cpuMathCores?: number;
   /** 使えるスレッドの上限。試験のモックには無い。 */
   maxThreads?: number;
+  /** JSON Schema から文法を作る（答えの形を縛る）。試験のモックには無いことがある（無ければ縛らない）。 */
+  createGrammarForJsonSchema?: (schema: unknown) => Promise<unknown>;
 }
 
 /** ライブラリが報じた CPU の素性。報じないものは持たない。 */
@@ -314,6 +332,8 @@ async function probe(port: number): Promise<boolean> {
 export interface InProcOptions {
   /** GGUF の置き場 */
   modelsDir: string;
+  /** 選んだ置き方と、読み込みの実測を置く場所。無ければ AAS_HOME のデータの下（試験では仮のフォルダを渡す）。 */
+  stateDir?: string;
   /** 待つ口。0 なら空いているものを使う。 */
   port?: number;
   onLog?: (line: string) => void;
@@ -325,6 +345,8 @@ export interface InProcOptions {
    * そういう機械もある。決めておいて、要るなら設定で広げる。
    */
   contextSize?: number;
+  /** KV の型。既定 Q8_0（`DEFAULT_KV_CACHE_TYPE`）。f16 で元に戻す（設定 runtime.kvCacheType）。 */
+  kvCacheType?: KvCacheType;
   /**
    * ライブラリの読み込み。試験では差し替える。
    * **本物をbundle として用意できない**ので、ここを開けておく。
@@ -343,6 +365,21 @@ export interface InProcOptions {
    */
   sequences?: number;
   /**
+   * 補助の口のコンテキストウィンドウ（トークン）。既定 `AUX_WINDOW`。0 なら補助の口を作らない。
+   *
+   * 補助の呼び出し（`x-aas-aux: 1`。要る事実を挙げる・指摘かどうかを判じる・検問）は、会話とは別の
+   * 小さな context の口で回す。会話の口で回すと、前の頼みの続き（KV）を毎回上書きし、続けて頼んだ会話を
+   * 頭から読み直すことになる。KV はこの長さの分だけ余計に要る（開いたときの記録に目安を出す）。
+   * 開くのは最初の補助の呼び出しのとき（補助を使わない間は、メモリを使わない）。
+   */
+  auxWindow?: number;
+  /** 補助の口を使わなくなってから閉じるまで（ミリ秒）。既定 AUX_IDLE_MS。0 なら閉じない。 */
+  auxIdleMs?: number;
+  /**
+   * 前の回に読ませた形を保つか（`carryOver`）。既定は保つ。`false` で切る（直す前の形。対の試験に使う）。
+   */
+  carry?: boolean;
+  /**
    * 別のプロセス（inproc-host）で動かすときの、操作の口を開けるか。
    * `/control/*` で一覧・読み込み・降ろす・止めるを受ける。
    * 画面のプロセスは、これ越しにしかモデルに触らない。
@@ -352,6 +389,8 @@ export interface InProcOptions {
   onExit?: () => void;
   /** 列で待つ間の `: queued` の間隔。既定 `QUEUE_HEARTBEAT_MS`。テストで短くする。 */
   queueHeartbeatMs?: number;
+  /** 読み込みの進み具合を流す間隔。既定 `LOAD_BEAT_MS`。試験で短くする。 */
+  loadBeatMs?: number;
   /** 降ろすとき、答えている最中の口が戻るのを待つ上限（既定 10 秒）。試験で短くする。 */
   unloadWaitMs?: number;
   /** GPU を使うか。既定 'auto'。設定 `runtime.gpu`。 */
@@ -434,11 +473,22 @@ export function chooseModel(
   models: readonly AvailableModel[],
   ramBytes: number,
   wanted?: string,
-  opts: { hasGpu?: boolean; vramBytes?: number } = {},
+  opts: { hasGpu?: boolean; vramBytes?: number; fast?: ReadonlySet<string> } = {},
 ): { chosen: AvailableModel; fits: boolean; why: ChoiceReason } | undefined {
   if (models.length === 0) return undefined;
   const named = wanted ? models.find((m) => m.ref === wanted) : undefined;
   if (named) return { chosen: named, fits: !tooBigForRam(named.sizeBytes, ramBytes), why: 'named' };
+  /*
+   * **速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいもの。**（利用者の考え方、DECISIONS 2026-11-28）
+   * 入り切るなら、大きい方が賢い。入り切らないもの（SSD から読む）は待ちが増えるので、既定には選ばない。
+   * 置き方の計画（`fast`: 具合が「快適」か「動く（遅い）」のもの）を呼ぶ側が渡したときだけ、こちらで決める。
+   */
+  if (opts.fast && opts.fast.size > 0) {
+    const fast = models.filter((m) => opts.fast!.has(m.ref));
+    if (fast.length > 0) {
+      return { chosen: fast.reduce((a, b) => ((b.sizeBytes ?? 0) > (a.sizeBytes ?? 0) ? b : a)), fits: true, why: 'largest-fast' };
+    }
+  }
 
   const fitting = models.filter((m) => !tooBigForRam(m.sizeBytes, ramBytes));
   if (fitting.length > 0) {
@@ -469,15 +519,16 @@ export function chooseModel(
 
 /** なぜそれを選んだか。表示は `CHOICE_WHY` で引き直す。 */
 export type ChoiceReason =
-  | 'named' | 'gpu-largest-in-vram' | 'gpu-none-in-vram' | 'largest' | 'cpu-smallest' | 'none-fits-ram';
+  | 'named' | 'largest-fast' | 'gpu-largest-in-vram' | 'gpu-none-in-vram' | 'largest' | 'cpu-smallest' | 'none-fits-ram';
 
 export const CHOICE_WHY: Record<ChoiceReason, string> = {
   named: '設定で決めてあります',
+  'largest-fast': 'この PC の速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいもの',
   'gpu-largest-in-vram': 'VRAM に丸ごと載るもののうち大きい方',
   'gpu-none-in-vram': 'VRAM に丸ごと載るものが無いので、載るもののうち小さい方（大きいほど CPU に溢れて遅くなります）',
   largest: 'GPU があるので、載るもののうち大きい方',
   'cpu-smallest': 'GPU が無いので、載るもののうち小さい方（大きいほど待ちます）',
-  'none-fits-ram': 'どれも記憶に載りません',
+  'none-fits-ram': 'どれもメモリには載り切らないので、いちばん小さいものを分けて置きます',
 };
 
 /**
@@ -514,6 +565,11 @@ export function fitsVram(sizeBytes: number | undefined, vramBytes: number | unde
  * GGUF がまったく読めないときは 8192 へ落としているのに、半端に読めたときだけ
  * 無防備、という食い違いでもあった。**分からないなら、安全な側に置く。**
  */
+/** createContext に渡す KV の型。f16 はライブラリの既定なので渡さない。 */
+export function kvCacheOptions(type: KvCacheType = DEFAULT_KV_CACHE_TYPE): { experimentalKvCacheKeyType?: 'Q8_0'; experimentalKvCacheValueType?: 'Q8_0' } {
+  return type === 'q8_0' ? { experimentalKvCacheKeyType: 'Q8_0', experimentalKvCacheValueType: 'Q8_0' } : {};
+}
+
 export function fitWindow(opts: {
   /** モデルが持っている窓 */
   trained: number;
@@ -523,6 +579,8 @@ export function fitWindow(opts: {
   kvHeads?: number;
   /** 一つのヘッドの K・V の次元（GGUF の `attention.key_length`・`value_length`）。無ければ embedding / heads で代える */
   headDim?: number;
+  /** KV の型。既定 Q8_0（`DEFAULT_KV_CACHE_TYPE`）。 */
+  kvCacheType?: KvCacheType;
   /** 重みの大きさ（ファイルの大きさでよい） */
   weightBytes?: number;
   ramBytes: number;
@@ -541,14 +599,14 @@ export function fitWindow(opts: {
   const floor = opts.floor ?? 4096;
   const wanted = Math.max(1, Math.floor(opts.sequences ?? 1));
   const { layers, embedding, heads } = opts;
-  // 一トークンあたりの KV（バイト）。K と V、それぞれ 2 バイト（f16）。
+  // 一トークンあたりの KV（バイト）。K と V、f16 なら 2 バイト。型の比（Q8_0 は 34/64）で直す。
   // **諸元が欠けていても、0 でも、計算できない。**`head_count_kv` が
   // 「無い（undefined）」なら heads で代えられるが、「0 として書いてある」
   // （壊れた・読み違えた GGUF）なら代えない（`?? ` は 0 を素通しする）。
   // embedding < heads でも headDim が 0 になる。どれも perToken を 0 にする。
   const headDim = !layers || !heads ? 0 : (opts.headDim && opts.headDim > 0 ? opts.headDim : (embedding ? Math.floor(embedding / heads) : 0));
   const kvDim = headDim * (opts.kvHeads || heads || 0);
-  const perToken = 2 * (layers ?? 0) * kvDim * 2;
+  const perToken = 2 * (layers ?? 0) * kvDim * 2 * KV_CACHE_RATIO[opts.kvCacheType ?? DEFAULT_KV_CACHE_TYPE];
   if (perToken <= 0) {
     // **KV の大きさを計算できない。広げない。並列もしない。**
     // 数えられないコンテキストウィンドウを N 倍にするのは、数えずに広げるのと同じ
@@ -642,11 +700,65 @@ export const SAFE_WINDOW = 8192;
  */
 export const DEFAULT_SEQUENCES = 2;
 /**
+ * 補助の口のコンテキストウィンドウの既定（トークン）。開いた会話のコンテキストウィンドウより広くはしない。
+ *
+ * 補助の呼び出しは短い（決まりと 1 つの問いで、数百トークン）。広くすると KV の分だけメモリが要るので、小さく持つ。
+ * これより長い補助の呼び出しは、会話の口へ回す（切り詰めて答えを変えるより、読み直すほうを取る）。
+ */
+export const AUX_WINDOW = 1024;
+/** 前の回の形を保つために、上の層の形より余計に持ってよい長さ（文字）は、コンテキストウィンドウ（トークン）のこの分の 1 まで。 */
+export const CARRY_SHARE = 8;
+/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）。 */
+export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
+/**
+ * 続けて頼まれた会話を、前の回に読ませた形の続きとして組む。
+ *
+ * 上の層は、決まり（system）の末尾に、回ごとに変わるもの（今の時刻・計算した値・知識の蔵から）を載せる。会話の履歴はその後ろに
+ * 在るので、末尾が変わると履歴の手前で前の回と食い違う。KV を途中から消せるモデルは、食い違った所から先だけを読み直す。
+ * 消せないモデル（qwen35 など。ライブラリの `needsCheckpoints`）は、チェックポイント（前の回の入力の終わり）まで戻るしかなく、
+ * 食い違いがその手前に在ると、会話を頭から全部読み直す（実測: 9B で 2 回目の入力 253 トークンを全部）。
+ *
+ * だから、前の回の続きである間は、前の回に読ませた形（決まりも含めて）をそのまま置き、そこからの履歴を足し、
+ * 決まりの変わった分（段落で比べ、最初に違う段落から後ろ）を、いまの問いの直前に system として足す。
+ * 続きでない（履歴が刈られた・別の会話・ツールが入っている）とき、余計に持つ長さが `capChars` を超えるときは、
+ * `undefined` を返す（上の層の形のまま読む。読み直しになるだけで、答えは変わらない）。
+ */
+export function carryOver(
+  prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
+): { messages: ChatMessage[]; moved: number } | undefined {
+  if (!prev || prev.plain.length < 2 || incoming.length < prev.plain.length + 2) return undefined;
+  const plainTalk = (m: ChatMessage | undefined, at: number): boolean => m !== undefined && !m.tool_calls?.length
+    && (at === 0 ? m.role === 'system' : m.role === 'user' || m.role === 'assistant');
+  if (!incoming.every(plainTalk) || !prev.plain.every(plainTalk)) return undefined;
+  for (let i = 1; i < prev.plain.length; i += 1) {
+    if (incoming[i]!.role !== prev.plain[i]!.role || incoming[i]!.content !== prev.plain[i]!.content) return undefined;
+  }
+  if (incoming[prev.plain.length]!.role !== 'assistant' || incoming.at(-1)!.role !== 'user') return undefined;
+  const was = prev.plain[0]!.content.split(/\n{2,}/);
+  const now = incoming[0]!.content.split(/\n{2,}/);
+  let same = 0;
+  while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
+  const delta = now.slice(same).join('\n\n');
+  const messages = [
+    ...prev.sent, ...incoming.slice(prev.plain.length, -1),
+    ...(delta ? [{ role: 'system', content: delta }] : []), incoming.at(-1)!,
+  ];
+  const chars = (ms: ChatMessage[]): number => ms.reduce((n, m) => n + m.content.length, 0);
+  if (chars(messages) - chars(incoming) > capChars) return undefined;
+  return { messages, moved: delta.length };
+}
+/** 補助の呼び出しが補助の口に入るかの見当。日本語は 1 文字がおよそ 1 トークンなので、文字数で見て半分までを入るとする。 */
+export function fitsAux(chars: number, auxWindow: number): boolean {
+  return auxWindow > 0 && chars <= auxWindow / 2;
+}
+/**
  * 列で待っている間、何 ms ごとに `: queued` を打つか。
  * 上の層は最初のトークンまでの上限（10 分）を数えているが、**並んでいる時間は停滞ではない**。
  * 打ち続ければ、上の層は待ちを延ばせる（`openai-compatible.ts`）。
  */
 export const QUEUE_HEARTBEAT_MS = 15_000;
+/** 読み込みの進み具合を流す間隔。 */
+export const LOAD_BEAT_MS = 2_000;
 
 export class InProcRuntime implements LocalRuntime {
   readonly id = 'inproc';
@@ -668,8 +780,39 @@ export class InProcRuntime implements LocalRuntime {
   readonly #loading = new Map<string, Promise<Held>>();
   /** 降ろしている最中のもの（降ろし終えるまで、同じものをもう一度読まない・二つ載せない）。 */
   readonly #unloading = new Map<string, Promise<void>>();
+  /** 試験の口（AAS_TEST_LOAD_FAILS）で、何段落としたか。 */
+  readonly #injected = { used: 0 };
+  /**
+   * 読み込みと生成の実測を覚える口（docs/PLACEMENT.md の「使うほど計画が当たる」）。
+   * 試験（node --test の中）では、置く所を渡されたときだけ覚える（試験どうしが、前の試験の「読めなかった」を引きずらない）。
+   */
+  #historyStore?: PlacementHistory | null;
+  get #history(): PlacementHistory | undefined {
+    if (this.#historyStore === undefined) {
+      this.#historyStore = this.#opts.stateDir !== undefined ? new PlacementHistory(this.#opts.stateDir)
+        : process.env.NODE_TEST_CONTEXT === undefined ? new PlacementHistory() : null;
+    }
+    return this.#historyStore ?? undefined;
+  }
+  /** 読み込みの進み具合（%）。別のプロセスから訊かれたときに答える。 */
+  readonly #progress = new Map<string, number>();
   /** 切り替え（降ろして読む）を一つずつ通す列。 */
   #switching: Promise<void> = Promise.resolve();
+  /** KV の型。既定 Q8_0。設定 runtime.kvCacheType で f16 に戻せる。 */
+  get #kvType(): KvCacheType { return this.#opts.kvCacheType ?? DEFAULT_KV_CACHE_TYPE; }
+  /** モデルごとに実際に使う KV の型（ヘッドの次元が 32 で割り切れないモデルは f16）。 */
+  readonly #kvTypes = new Map<string, KvCacheType>();
+  async #kvTypeOf(ref: string): Promise<KvCacheType> {
+    const want = this.#kvType;
+    if (want === 'f16') return want;
+    const known = this.#kvTypes.get(ref);
+    if (known) return known;
+    const facts = await readGguf(modelPath(this.#opts.modelsDir, ref)).then(extractFacts).catch(() => undefined);
+    const type = facts ? kvCacheTypeFor(want, facts) : want;
+    if (type !== want) this.#opts.onLog?.(`${ref}: ヘッドの次元が 32 で割り切れないので、KV は f16 で持ちます（Q8_0 では context を作れません）`);
+    this.#kvTypes.set(ref, type);
+    return type;
+  }
   /**
    * ライブラリの本体（`getLlama` の結果）と、選ばれた backend。**一度だけ作る。**
    * モデルごとに作ると、backend の初期化（CUDA なら数秒）を毎回やり直す。
@@ -723,6 +866,28 @@ export class InProcRuntime implements LocalRuntime {
     return (await this.#llamaInstance()).backend;
   }
 
+  /** どう置いても入らないものか（読まずに分かる範囲で）。計画を立てられないときは、断らない。 */
+  async #canPlace(ref: string): Promise<boolean> {
+    try {
+      const { backend } = await this.#llamaInstance();
+      const machine = await detectPlacementMachine({
+        modelsDir: this.#opts.modelsDir,
+        ...(backend.gpu && backend.vramBytes > 0 ? { gpu: { vramBytes: backend.vramBytes } } : {}),
+      });
+      return planPlacement(await placementModelOf(modelPath(this.#opts.modelsDir, ref), ref), machine).possible;
+    } catch { return true; }
+  }
+
+  /** 読んだモデルの、実際の配置。画面に出す。 */
+  placementOf(ref: string): PlacementPlan | undefined {
+    return this.#sessions.get(ref)?.placement;
+  }
+
+  /** 読み込みの進み具合（%）。読んでいなければ undefined。 */
+  progressOf(ref: string): number | undefined {
+    return this.#progress.get(ref);
+  }
+
   #llamaInstance(): Promise<{ llama: LlamaLike; backend: Backend }> {
     if (!this.#llama) {
       const made = (async () => {
@@ -765,7 +930,8 @@ export class InProcRuntime implements LocalRuntime {
     }
     if (this.#down) throw new Error('止めています');
     await this.#serve();
-    return { baseUrl: this.#url, model: ref, loadSeconds: (Date.now() - began) / 1000 };
+    const placement = this.#sessions.get(ref)?.placement;
+    return { baseUrl: this.#url, model: ref, loadSeconds: (Date.now() - began) / 1000, ...(placement ? { placement } : {}) };
   }
 
   /** 実際に読む。**必ず #loading 越しに呼ぶ。** */
@@ -793,7 +959,8 @@ export class InProcRuntime implements LocalRuntime {
        * そこで止めると「動かない」になる（CPU だけで読む CharacterDesigner は動いていた）。
        * 遅くても答える方を取る。以後この本体は CPU のまま使う（落ちた GPU を毎回試さない）。
        */
-      if (!first.backend.gpu || this.#down) throw e;
+      // 時間切れは GPU のせいとは限らない。同じ長さをもう一度待たせない
+      if (!first.backend.gpu || this.#down || e instanceof LoadTimeoutError) throw e;
       this.#opts.onLog?.(`GPU で読めなかったので、CPU で読み直します（${e instanceof Error ? e.message : String(e)}）`);
       const cpu = await probeBackend(lib, 'off');
       const fallback = { llama: cpu.llama, backend: { ...cpu.backend, reason: 'load-failed' as const } };
@@ -803,41 +970,187 @@ export class InProcRuntime implements LocalRuntime {
     }
   }
 
-  /** 選んだ本体（GPU か CPU）で読む。 */
+  /**
+   * 選んだ本体（GPU か CPU）で読む。
+   *
+   * **先に配置の計画を立て、その計画で読む。**ここは、ライブラリの既定に任せて読み、そのあとで
+   * コンテキストウィンドウを決めていた。GPU の層とコンテキストウィンドウを別々に決めるので、層で VRAM を使い切ったあとに
+   * KV が入らず落ち、CPU で丸ごと読み直していた。メモリより大きいモデルは、読む前に断っていた。
+   * いまは、GPU に載るだけ・残りはメモリ・入り切らない分は SSD、を一つの計画で決め、落ちたら段を下げて読み直す。
+   */
   async #loadOn(ref: string, lib: LlamaLib, { llama, backend }: { llama: LlamaLike; backend: Backend }): Promise<Held> {
-    // 数GBを読むので、10〜60秒かかる。**黙って待たせない。**
-    // 進み具合を出さないと、また「固まった」に見える。
-    let last = -1;
-    const model = await llama.loadModel({
-      modelPath: modelPath(this.#opts.modelsDir, ref),
-      onLoadProgress: (done: number) => {
-        const pct = Math.floor(done * 100);
-        // 1% ごとに言うと流れが埋まる。10% ごとに一度。
-        if (pct < last + 10) return;
-        last = pct;
-        this.#opts.onLog?.(`読み込み中 ${pct}%: ${ref}`);
-      },
-    });
+    const at = modelPath(this.#opts.modelsDir, ref);
     // **窓は、モデルが持っているぶんを使う。**
     // 8192 の決め打ちだったので、32k 使えるモデルでも 8k しか使えなかった。
     // 覚えや決まりを載せると、それだけで埋まる。切り詰める前に、窓を広げる。
     //
     // **並列に持つ本数（sequences）も、ここで決まる。**KV は本数ぶん要るので、
     // コンテキストウィンドウ × 本数 が記憶に収まるよう #windowFor（fitWindow）が数えてある。
-    // GPU に何層載ったか。**載り切らなかったときは、それが遅い理由。**言わないと、
-    // 「GPU で読んでいるのに遅い」の原因を別の所に探すことになる。
-    if (backend.gpu && typeof model.gpuLayers === 'number') {
-      const total = model.fileInsights?.totalLayers;
-      this.#opts.onLog?.(typeof total === 'number' && model.gpuLayers < total
-        ? `GPU に ${model.gpuLayers}/${total} 層を載せました（載り切らない分は CPU で動くので、遅くなります）`
-        : `GPU に ${model.gpuLayers}${typeof total === 'number' ? `/${total}` : ''} 層を載せました`);
+    const wanted = await this.#windowFor(ref, backend);
+    const free = backend.gpu ? await llama.getVramState?.().then((v) => v.free).catch(() => undefined) : undefined;
+    const machine = await detectPlacementMachine({
+      modelsDir: this.#opts.modelsDir,
+      ...(backend.gpu && backend.vramBytes > 0
+        ? { gpu: { vramBytes: backend.vramBytes, ...(backend.devices[0] ? { name: backend.devices[0] } : {}), ...(typeof free === 'number' ? { freeVramBytes: free } : {}) } }
+        : {}),
+      ...(backend.cpu?.cores ? { cores: backend.cpu.cores } : {}),
+    });
+    const facts = await placementModelOf(at, ref);
+    const kvType = await this.#kvTypeOf(ref);
+    facts.kvCacheType = kvType;
+    // コンテキストウィンドウを利用者が決めたなら、縮めない（本人の選択）。モデルの長さでも切らない
+    const fixed = this.#opts.contextSize;
+    if (fixed) facts.trainedContext = Math.max(facts.trainedContext ?? 0, fixed);
+    // 選んである置き方（docs/PLACEMENT.md の「置き方を選ぶ」）。コンテキストウィンドウを設定で決めてあるなら、そちらが先（本人が数で決めた）
+    // 補助の口の KV も計画に入れる（開くのは最初の補助の呼び出しのときだが、開いたときに足りなくならないように）
+    const base = {
+      context: wanted.window, sequences: wanted.sequences, ...(fixed ? { minContext: fixed } : {}),
+      auxContext: Math.max(0, Math.floor(this.#opts.auxWindow ?? AUX_WINDOW)),
+    };
+    const picked = pickOption(placementOptions(facts, machine, base), fixed ? 'auto' : await chosenOption(ref, this.#opts.stateDir));
+    if (picked.id !== 'auto') this.#opts.onLog?.(`${ref}: 選んである置き方（${picked.label}）で読みます`);
+    const ladder = retryLadder(facts, machine, optionWant(picked.id, facts, base));
+    if (!ladder[0]!.plan.possible) {
+      const no = ladder[0]!.plan;
+      throw new Error([`${ref}: ${describePlacement(no)}`, ...no.wouldHelp.slice(1).map((h) => `動かすには: ${h}`)].join('\n'));
     }
-    const { window: contextSize, sequences } = await this.#windowFor(ref, backend);
-    // context を作れなかったら（KV が入らない等）、読んだ重みを解いてから投げる。解かないと、次に読むたびに重みが一つずつ増えていた
-    const context = await model.createContext({ contextSize, sequences }).catch(async (e: unknown) => {
-      await (model as { dispose?: () => Promise<void> }).dispose?.().catch(() => undefined);
+    // 使うほど当てる: 前に読めなかった段は最初から避け、速さの目安と待つ長さは実測で置き換える（実測が無ければ見当のまま）
+    const history = this.#history;
+    const past = history ? await history.read() : [];
+    const avoided = avoidFailed(ladder, facts, machine, past);
+    for (const { step, why } of avoided.skipped) {
+      this.#opts.onLog?.(`${ref}: 前に${FAILURE_LABEL[why]}置き方（コンテキストウィンドウ ${step.plan.contextSize} × ${step.plan.sequences} 本・GPU ${step.plan.gpuLayers} 層）を避けて、次の段から読みます`);
+    }
+    // 覚えるときの鍵は、見当のままの計画（実測で置き換えた後の値では引かない）
+    const asPlanned = new Map<LadderStep, PlacementPlan>();
+    const steps = avoided.steps.map((s) => {
+      const next = { ...s, plan: applyHistory(s.plan, facts, machine, past) };
+      asPlanned.set(next, s.plan);
+      return next;
+    });
+    const planned = steps[0]!.plan;
+    // 大きいモデルのときだけ言う（どれも載る小さいモデルで、毎回一行増やさない）
+    if (planned.fit !== 'comfortable' || planned.shrunk.length > 0 || planned.gpuLayers > 0) {
+      this.#opts.onLog?.(`配置の計画（${planned.fitLabel}）: ${describePlacement(planned)}`);
+      for (const line of planned.shrunk) this.#opts.onLog?.(`配置の計画: ${line}`);
+    }
+
+    // 数GBを読むので、10〜60秒かかる。**黙って待たせない。**
+    // 進み具合を出さないと、また「固まった」に見える。
+    let last = -1;
+    const onLoadProgress = (done: number): void => {
+      const pct = Math.floor(done * 100);
+      this.#progress.set(ref, pct);
+      // 1% ごとに言うと流れが埋まる。10% ごとに一度。**読み終えた 100% は必ず言う**
+      // （99% で止まった記録は、読み終えたのか固まったのかが分からない。本物のライブラリで 74% → 99% で終わっていた）
+      if (pct < last + 10 && !(pct >= 100 && last < 100)) return;
+      last = pct;
+      this.#opts.onLog?.(`読み込み中 ${pct}%: ${ref}`);
+    };
+    type Loaded = Awaited<ReturnType<LlamaLike['loadModel']>>;
+    let kept: { model: Loaded; key: string } | undefined;
+    const drop = async (): Promise<void> => {
+      const model = kept?.model;
+      kept = undefined;
+      await (model as { dispose?: () => Promise<void> } | undefined)?.dispose?.().catch(() => undefined);
+    };
+    const loadStep = async (step: LadderStep): Promise<{ model: Loaded; context: Awaited<ReturnType<Loaded['createContext']>>; plan: PlacementPlan }> => {
+      const plan = step.plan;
+      // 試験の口: 最初の N 段を、メモリが足りない形で落とす（立てなければ何もしない）
+      const injected = injectedLoadFailure(this.#injected);
+      if (injected) throw new Error(injected);
+      // GPU の層: 計画どおりの段では「このコンテキストウィンドウが VRAM に入る範囲で、載るだけ」とライブラリに頼む
+      // （ライブラリはテンソルごとの本当の大きさと、今の空きで数える。こちらの層の数は見当）。段を下げたら、上限を付ける。
+      // GPU を使わない本体では渡さない（今までどおり）
+      const gpuLayers = !backend.gpu ? undefined
+        : step.id === 'cpu-only' ? 0
+          : {
+              ...(step.id === 'as-planned' ? {} : { max: plan.gpuLayers }),
+              fitContext: { contextSize: plan.contextSize * plan.sequences },
+            };
+      const key = JSON.stringify(gpuLayers ?? 'auto');
+      // 層の載せ方が変わらない段（コンテキストウィンドウだけ狭める）では、読んだ重みをそのまま使う（数GBを読み直さない）
+      if (kept && kept.key !== key) await drop();
+      if (!kept) {
+        last = -1;
+        /*
+         * **待つ上限は、こちらの時計で切る。**
+         *
+         * 合図（loadSignal）を渡すだけだと、ライブラリが合図を見ない所（ファイルを読む呼び出しの中）で固まったときに、
+         * いつまでも返らない。こちらで競わせ、上限で必ず返す。遅れて読み終えた重みは、届いたときに解く（置きっぱなしにしない）。
+         */
+        const limitMs = loadLimitMs(plan.timeouts.loadMs);
+        const stop = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { stop.abort(); reject(new LoadTimeoutError(ref, limitMs)); }, limitMs);
+        });
+        const loading = llama.loadModel({
+          modelPath: at,
+          onLoadProgress,
+          ...(gpuLayers !== undefined ? { gpuLayers } : {}),
+          // メモリに入り切らない計画では、ファイルの写しで読み、メモリには固定しない。ライブラリの見張り（足りないと断る）も外す
+          ...(plan.ignoreMemorySafetyChecks ? { useMmap: true, useMlock: false, ignoreMemorySafetyChecks: true } : {}),
+          loadSignal: stop.signal,
+        });
+        const model = await Promise.race([loading, late]).catch((e: unknown) => {
+          if (!stop.signal.aborted) throw e;
+          void loading.then((m) => (m as { dispose?: () => Promise<void> }).dispose?.()).catch(() => undefined);
+          throw new LoadTimeoutError(ref, limitMs);
+        }).finally(() => clearTimeout(timer));
+        kept = { model, key };
+        // 読み終えた。ライブラリが最後の 100% を言わなくても、記録には残す
+        onLoadProgress(1);
+      }
+      const model = kept.model;
+      // GPU に何層載ったか。**載り切らなかったときは、それが遅い理由。**言わないと、
+      // 「GPU で読んでいるのに遅い」の原因を別の所に探すことになる。
+      if (backend.gpu && typeof model.gpuLayers === 'number') {
+        const total = model.fileInsights?.totalLayers;
+        this.#opts.onLog?.(typeof total === 'number' && model.gpuLayers < total
+          ? `GPU に ${model.gpuLayers}/${total} 層を載せました（載り切らない分は CPU で動くので、遅くなります）`
+          : `GPU に ${model.gpuLayers}${typeof total === 'number' ? `/${total}` : ''} 層を載せました`);
+      }
+      // バッチは、ライブラリの既定（512 まで）と違うときだけ渡す
+      const usual = Math.min(plan.contextSize, 512);
+      const context = await model.createContext({
+        contextSize: plan.contextSize, sequences: plan.sequences,
+        ...(plan.batchSize !== usual ? { batchSize: plan.batchSize } : {}),
+        ...(plan.ignoreMemorySafetyChecks ? { ignoreMemorySafetyChecks: true } : {}),
+        ...kvCacheOptions(kvType),
+      });
+      return { model, context, plan };
+    };
+    // context を作れなかったら（KV が入らない等）、段を下げて読み直す。どの段でも駄目なら、読んだ重みを解いてから投げる
+    // （解かないと、次に読むたびに重みが一つずつ増えていた）
+    // 一段ごとに、読めた秒数か、読めなかった理由（メモリの不足・時間切れ）を覚える。壊れたファイルのような失敗は覚えない
+    const tracked = async (step: LadderStep): ReturnType<typeof loadStep> => {
+      const began = Date.now();
+      const key = asPlanned.get(step) ?? step.plan;
+      try {
+        const loaded = await loadStep(step);
+        await history?.recordLoad(facts, machine, key, (Date.now() - began) / 1000);
+        return loaded;
+      } catch (e) {
+        const why = e instanceof LoadTimeoutError ? 'timeout' : isMemoryFailure(e) ? 'memory' : undefined;
+        if (why) await history?.recordFailure(facts, machine, key, why);
+        throw e;
+      }
+    };
+    const got = await runLadder(steps, tracked, (line) => this.#opts.onLog?.(`${ref}: ${line}`)).catch(async (e: unknown) => {
+      await drop();
       throw e;
     });
+    const { model, context } = got.value;
+    const placement: PlacementPlan = {
+      ...got.value.plan,
+      ...(backend.gpu && typeof model.gpuLayers === 'number' ? { gpuLayers: model.gpuLayers } : {}),
+    };
+    const contextSize = placement.contextSize;
+    const sequences = placement.sequences;
+    if (contextSize !== wanted.window || sequences !== wanted.sequences) {
+      this.#opts.onLog?.(`コンテキストウィンドウ: ${contextSize}・並列 ${sequences} 本で開きました（配置の計画に合わせました）`);
+    }
     /*
      * 先読み（token predictor、prompt lookup）は使わない。
      *
@@ -876,7 +1189,76 @@ export class InProcRuntime implements LocalRuntime {
         + '守れないモデルもあるので、うまく呼べないときは道具呼び出しを学んだモデル（Qwen など）を置いてください。',
       );
     }
-    return { context, model: model as Held['model'], wrapper, window: contextSize, lanes: new LanePool(lanes), active: new Set() };
+    return {
+      context, model: model as Held['model'], wrapper, window: contextSize, lanes: new LanePool(lanes), active: new Set(), placement,
+      // 補助の口は、最初の補助の呼び出しで開く（補助を使わない間は、KV の分のメモリを使わない）
+      openAux: () => this.#openAux(ref, lib, model, contextSize, facts.kvBytesPerToken),
+      measure: { model: facts, machine, plan: asPlanned.get(got.step) ?? got.step.plan },
+    };
+  }
+
+  /** 補助の口。最初に要るときに 1 度だけ開く。開けなかったら、以後は開き直さない（毎回の呼び出しを遅くしない）。 */
+  #auxOf(held: Held): Promise<AuxLanes | undefined> {
+    held.aux ??= held.openAux ? held.openAux() : Promise.resolve(undefined);
+    return held.aux;
+  }
+
+  /** 補助の口を使い始めた。閉じる予定を取り消す。 */
+  #auxBegin(held: Held): void {
+    held.auxBusy = (held.auxBusy ?? 0) + 1;
+    if (held.auxIdle) { clearTimeout(held.auxIdle); delete held.auxIdle; }
+  }
+
+  /**
+   * 補助の口を使い終えた。しばらく（auxIdleMs、既定 5 分）使わなければ閉じて、KV の分のメモリを返す
+   * （Qwen3-0.6B で RSS が約 114MB 減った。docs/DECISIONS.md 速さとメモリ）。次に要れば開き直す（開くのは 1 秒足らず）。
+   */
+  #auxDone(held: Held): void {
+    held.auxBusy = Math.max(0, (held.auxBusy ?? 1) - 1);
+    const idle = this.#opts.auxIdleMs ?? AUX_IDLE_MS;
+    if (held.auxBusy > 0 || !(idle > 0) || !Number.isFinite(idle)) return;
+    if (held.auxIdle) clearTimeout(held.auxIdle);
+    held.auxIdle = setTimeout(() => { this.#closeAux(held).catch(() => { /* 閉じ損ねても、降ろすときに解く */ }); }, idle);
+    held.auxIdle.unref();
+  }
+
+  async #closeAux(held: Held): Promise<void> {
+    delete held.auxIdle;
+    if ((held.auxBusy ?? 0) > 0 || !held.aux || !held.openAux) return;
+    const was = held.aux;
+    // 先に外す。閉じている間に来た補助の呼び出しは、新しい口を開く（閉じかけの口は貸さない）
+    delete held.aux;
+    const aux = await was;
+    if (!aux) return;
+    await aux.lanes.close();
+    await aux.context.dispose?.().catch(() => { /* すでに解けている */ });
+    this.#opts.onLog?.('補助の口を閉じました（しばらく使わなかったので、KV の分のメモリを返しました）');
+  }
+
+  /**
+   * 補助の口を開く。会話の context とは別の、小さな context に 1 本。
+   *
+   * 開けなければ（メモリが足りない等）、補助の口は無しで続ける。補助の呼び出しは会話の口で回り、
+   * 続けて頼むと読み直しになるが、答えは変わらない。読み込みは落とさない。
+   */
+  async #openAux(
+    ref: string, lib: LlamaLib, model: Awaited<ReturnType<LlamaLike['loadModel']>>, window: number, kvBytesPerToken: number | undefined,
+  ): Promise<AuxLanes | undefined> {
+    const size = Math.min(window, Math.max(0, Math.floor(this.#opts.auxWindow ?? AUX_WINDOW)));
+    if (size <= 0) return undefined;
+    let context: Awaited<ReturnType<typeof model.createContext>> | undefined;
+    const kvType = await this.#kvTypeOf(ref);
+    try {
+      context = await model.createContext({ contextSize: size, sequences: 1, ...kvCacheOptions(kvType) });
+      const lane = new lib.LlamaChatSession({ contextSequence: context.getSequence() }) as ChatLane;
+      const kv = kvBytesPerToken && kvBytesPerToken > 0 ? `・KV の目安 ${Math.max(1, Math.round((kvBytesPerToken * KV_CACHE_RATIO[kvType] * size) / 1024 ** 2))}MB` : '';
+      this.#opts.onLog?.(`${ref}: 補助の口を開きました（コンテキストウィンドウ ${size}${kv}）。補助の呼び出しは、会話の続きを上書きしません`);
+      return { context, lanes: new LanePool([lane]), window: size };
+    } catch (e) {
+      await context?.dispose?.().catch(() => undefined);
+      this.#opts.onLog?.(`${ref}: 補助の口を開けませんでした（${e instanceof Error ? e.message : String(e)}）。補助の呼び出しは会話の口で回します`);
+      return undefined;
+    }
   }
 
   /** 並列に持ちたい本数。設定が無ければ既定。 */
@@ -920,8 +1302,9 @@ export class InProcRuntime implements LocalRuntime {
           ...(facts.headCountKv !== undefined ? { kvHeads: facts.headCountKv } : {}),
           ...(headDimOf(facts) !== undefined ? { headDim: headDimOf(facts)! } : {}),
           ...(weightBytes !== undefined ? { weightBytes } : {}),
-          ramBytes: onVram ? backend.vramBytes : totalmem(),
+          ramBytes: onVram ? backend.vramBytes : reportedRam(totalmem()),
           sequences: wanted,
+          kvCacheType: kvCacheTypeFor(this.#kvType, facts),
         });
         const where = onVram ? `。KV は VRAM（${(backend.vramBytes / 1024 ** 3).toFixed(1)}GB）で数えました` : '';
         this.#opts.onLog?.(fit.why
@@ -959,8 +1342,30 @@ export class InProcRuntime implements LocalRuntime {
       if (op === 'load' && req.method === 'POST') {
         const { ref } = await readJson();
         if (typeof ref !== 'string') return reply(400, { error: 'ref が要ります' });
-        const got = await this.ensureLoaded(ref);
-        return reply(200, { ...got, window: this.windowOf(ref) ?? null });
+        /*
+         * **読んでいる間、返事を流し続ける。**
+         *
+         * ここは読み終えてから一度に返していた。Node の fetch は、返事の頭が 300 秒来ないと切る。
+         * 大きいモデルは読み込みに 5 分を超えるので、読めているのに「読み込めませんでした」で落ちる
+         * （docs/PLACEMENT.md の「待つ長さ」）。
+         * 頭をすぐ返し、進み具合を一行ずつ流し、最後の一行で結果を言う。
+         */
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        const line = (o: unknown): void => { if (!res.writableEnded) res.write(`${JSON.stringify(o)}\n`); };
+        this.#progress.delete(ref);
+        line({ progress: 0 });
+        const beat = setInterval(() => line({ progress: this.#progress.get(ref) ?? 0 }), this.#opts.loadBeatMs ?? LOAD_BEAT_MS);
+        try {
+          const got = await this.ensureLoaded(ref);
+          line({ done: { ...got, window: this.windowOf(ref) ?? null } });
+        } catch (e) {
+          line({ error: (e as Error).message });
+        } finally {
+          clearInterval(beat);
+          this.#progress.delete(ref);
+          res.end();
+        }
+        return;
       }
       if (op === 'unload' && req.method === 'POST') {
         const { ref } = await readJson();
@@ -996,13 +1401,18 @@ export class InProcRuntime implements LocalRuntime {
     // 先に外して新しい依頼を受けない。答えている最中の口が戻るのを待ち、並んでいる人は断ってから解く
     // （待たずに解くと、生成中の口が解いた context の上で続いていた）
     this.#sessions.delete(ref);
-    const closed = held.lanes.close();
+    // 補助の口は、もう開かない（開いている最中なら、開き終わるのを待ってから閉じる）
+    delete held.openAux;
+    if (held.auxIdle) { clearTimeout(held.auxIdle); delete held.auxIdle; }
+    const aux = await held.aux;
+    const closed = Promise.all([held.lanes.close(), aux?.lanes.close()]);
     const waited = await Promise.race([closed.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), this.#opts.unloadWaitMs ?? UNLOAD_WAIT_MS).unref())]);
     if (!waited) {
       // 上限まで待っても返らない生成は、止めてから解く（止めずに解くと、次の一歩で落ちて「止まりました」の答えになる）
       for (const ac of held.active) ac.abort();
       await Promise.race([closed, new Promise((r) => setTimeout(r, this.#opts.unloadWaitMs ?? UNLOAD_WAIT_MS).unref())]);
     }
+    await aux?.context.dispose?.().catch(() => { /* すでに解けている */ });
     await held.context.dispose?.().catch(() => { /* すでに解けている */ });
     // 重みも解く（context を解いても重みは残り、切り替えるたびに数 GB ずつ溜まっていた）
     await held.model?.dispose?.().catch(() => { /* すでに解けている */ });
@@ -1011,6 +1421,8 @@ export class InProcRuntime implements LocalRuntime {
   async shutdown(): Promise<void> {
     this.#down = true;
     for (const ref of this.loaded()) await this.unload(ref);
+    // 書きかけの実測を、書き終えてから止める
+    await this.#history?.settled();
     this.#server?.close();
     this.#server = undefined;
     this.#url = '';
@@ -1131,9 +1543,10 @@ export class InProcRuntime implements LocalRuntime {
     // 候補の決め方が名前で選んでいるのに、常に最初の一つで答えるのはおかしい。
     if (!held && ref && /\.gguf$/i.test(ref)) {
       const listed = (await this.list()).find((m) => m.ref === ref);
-      // 読めないと分かっているもの（GGUF でない・記憶に載らない）のために、今のモデルを先に降ろさない
+      // 読めないと分かっているもの（GGUF でない・どう置いても入らない）のために、今のモデルを先に降ろさない。
+      // メモリより大きいだけでは断らない（入り切らない分は SSD から読む。placement.ts）
       const unreadable = listed && (!(await looksLikeGguf(modelPath(this.#opts.modelsDir, ref)))
-        || tooBigForRam(listed.sizeBytes, totalmem()) !== undefined);
+        || !(await this.#canPlace(ref)));
       if (listed && unreadable) {
         // 404 と model の語で返す（上の層は「モデルが無い」と読み、やり直さずに次の候補へ回す。503 だと毎回 3 回打っていた）
         res.writeHead(404, { 'content-type': 'application/json' });
@@ -1240,9 +1653,19 @@ export class InProcRuntime implements LocalRuntime {
       ? setInterval(() => { if (!res.writableEnded) res.write(': queued\n\n'); },
         this.#opts.queueHeartbeatMs ?? QUEUE_HEARTBEAT_MS)
       : undefined;
+    // 補助の呼び出し（`x-aas-aux: 1`）は、補助の口で回す。会話の口の続き（KV）を上書きしないため。
+    // 補助の口が無い・入り切らない長さのときは、会話の口で回す（答えは変わらない。読み直しになるだけ）
+    const chars = (body.messages ?? []).reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : 0), 0);
+    const auxAsk = isAux(req.headers[AUX_HEADER]) && (body.tools?.length ?? 0) === 0 ? this.#auxOf(held) : undefined;
+    const aux = await auxAsk;
+    // 待つ間に閉じ始めた口（held.aux が外れた・別の口に替わった）は使わない。会話の口で回す
+    const viaAux = aux !== undefined && held.aux === auxAsk && fitsAux(chars, aux.window);
+    if (viaAux) this.#auxBegin(held);
+    const pool = viaAux ? aux.lanes : held.lanes;
+    const window = viaAux ? aux.window : held.window;
     let lane: ChatLane | undefined;
     try {
-      lane = await held.lanes.acquire({ signal: gone.signal, priority });
+      lane = await pool.acquire({ signal: gone.signal, priority });
     } finally {
       if (beat) clearInterval(beat);
     }
@@ -1258,12 +1681,18 @@ export class InProcRuntime implements LocalRuntime {
         return;
       }
       if (streaming) res.write(': started\n\n');
+      // 計画の待つ長さを、送り側に言う。遅い計画（SSD から読む）では、送り側の決め打ちの長さでは足りない。
+      // 送り側は、自分の長さより長いときだけ延ばす（短くはしない。openai-compatible.ts）
+      if (streaming && held.placement) {
+        res.write(`: waits ${held.placement.timeouts.firstTokenMs} ${held.placement.timeouts.stallMs}\n\n`);
+      }
       held.active.add(gone);
-      await this.#respond(held, lane, ref, body, res, gone.signal);
+      await this.#respond(held, lane, ref, body, res, gone.signal, window);
     } finally {
       held.active.delete(gone);
       res.off('close', onClose);
-      if (lane) held.lanes.release(lane);
+      if (lane) pool.release(lane);
+      if (viaAux) this.#auxDone(held);
     }
   }
 
@@ -1281,9 +1710,23 @@ export class InProcRuntime implements LocalRuntime {
     res.end('{"error":{"message":"切り替えています"}}');
   }
 
+  /** `response_format` の JSON Schema から文法を作る。無い・作れないときは undefined（縛らずに答える。作れなかったことは記録に出す）。 */
+  async #grammarFor(format: ChatRequest['response_format'], ref: string): Promise<unknown> {
+    const schema = format?.type === 'json_schema' ? format.json_schema?.schema : undefined;
+    if (!schema || typeof schema !== 'object' || !this.#llama) return undefined;
+    try {
+      const { llama } = await this.#llama;
+      if (typeof llama.createGrammarForJsonSchema !== 'function') return undefined;
+      return await llama.createGrammarForJsonSchema(schema);
+    } catch (e) {
+      this.#opts.onLog?.(`${ref}: 答えの形（JSON Schema）の文法を作れませんでした。縛らずに答えます（${e instanceof Error ? e.message : String(e)}）`);
+      return undefined;
+    }
+  }
+
   async #respond(
     held: Held, lane: ChatLane, ref: string, body: ChatRequest,
-    res: ServerResponse, signal: AbortSignal,
+    res: ServerResponse, signal: AbortSignal, window: number = held.window,
   ): Promise<void> {
     // 上の層は毎回すべての履歴を送ってくる。こちらは持ち越さず、
     // **渡されたものだけ**で組み直す。持ち越すと二重になる。
@@ -1295,7 +1738,15 @@ export class InProcRuntime implements LocalRuntime {
     // 履歴から落ちて、モデルは同じ道具をもう一度呼ぶ。
     const fromUser = last?.role === 'user';
     const asked = fromUser ? last.content : CONTINUE;
-    lane.setChatHistory(toHistory(fromUser ? messages.slice(0, -1) : messages));
+    // KV を途中から消せないモデル（ライブラリの `needsCheckpoints`）では、前の回に読ませた形を保ち、変わった決まりは後ろに足す（`carryOver`）
+    const keeps = this.#opts.carry !== false && fromUser && (body.tools?.length ?? 0) === 0 && lane.sequence?.needsCheckpoints === true;
+    const carried = keeps ? carryOver(lane.carried, messages, Math.floor(window / CARRY_SHARE)) : undefined;
+    const shown = carried?.messages ?? messages;
+    lane.carried = keeps ? { sent: shown, plain: messages } : undefined;
+    if (carried && carried.moved > 0) {
+      this.#opts.onLog?.(`${ref}: 決まりの変わった分（${carried.moved} 字）を、会話の後ろに足しました（前の続きを読み直さないため）`);
+    }
+    lane.setChatHistory(toHistory(fromUser ? shown.slice(0, -1) : shown));
 
     // 道具。**受け口の中で止めて、呼ぼうとしたことを持ち帰る。**
     // ライブラリは受け口の返り値を答えとして続きを作るが、実際に道具を
@@ -1339,6 +1790,8 @@ export class InProcRuntime implements LocalRuntime {
       };
     }
     const useTools = Object.keys(functions).length > 0;
+    // 答えの形（JSON Schema）を文法で縛る。ツールを渡すときは縛らない（ライブラリは両方を一緒に受けない）。作れなければ縛らずに続ける
+    const grammar = useTools ? undefined : await this.#grammarFor(body.response_format, ref);
 
     // **窓に対して、出せる長さを決め直す。**
     //
@@ -1350,7 +1803,7 @@ export class InProcRuntime implements LocalRuntime {
     // 決まり（system）と履歴が入る場所を残す。残さないと、必ず溢れる。
     // **実際に開いた窓で数える。**設定の値で数えていたので、モデルの窓が
     // 広くても狭いつもりで刈っていた（逆に、狭いのに広いつもりで溢れる）。
-    const room = Math.max(256, Math.floor(held.window * OUTPUT_SHARE));
+    const room = Math.max(256, Math.floor(window * OUTPUT_SHARE));
     const wanted = typeof body.max_tokens === 'number' ? body.max_tokens : room;
     const capped = Math.min(wanted, room);
 
@@ -1376,6 +1829,7 @@ export class InProcRuntime implements LocalRuntime {
       // 切ったときに投げられると、書けていた分まで例外に化けて消える。
       stopOnAbortSignal: true,
       ...(useTools ? { functions } : {}),
+      ...(grammar !== undefined ? { grammar } : {}),
     };
 
     if (body.stream === false) {
@@ -1468,6 +1922,9 @@ export class InProcRuntime implements LocalRuntime {
     // CPU では、入力を読む（prompt evaluation）だけで分単位かかる。
     // その間、画面には何も出ない。「遅い」のがどこかを、記録で分かるようにする。
     const started = Date.now();
+    // 入力として読んだトークンの数（ライブラリの数え）。最初の 1 トークンまでに増えた分が、この回に新しく読んだ分。
+    // 前の続きを使えた回は、入力の全部より少ない（待ちの秒数は機械の具合で揺れるので、数で言う）
+    const readBefore = lane.sequence?.tokenMeter?.usedInputTokens;
     /** 暴走を見るための直近の文字。全部は持たない。 */
     let tail = '';
     let runaway = false;
@@ -1501,7 +1958,12 @@ export class InProcRuntime implements LocalRuntime {
     const working = setInterval(() => {
       if (res.writableEnded) return;
       if (Date.now() - wroteAt < beatMs) return;
-      res.write(': working\n\n');
+      // 進んだ数を添える（本文に出ない間も、数が増えていれば進んでいる。送り側はそれで「停滞ではない」と分かる）。
+      // 数が取れない間は、今までどおり数を付けない
+      // 数は、読み書きした位置（入力を読む間も、ツールの呼び出しを組む間も進む）。取れなければ、出したトークンの数
+      const at = lane.sequence?.nextTokenIndex;
+      const made = typeof at === 'number' && at > 0 ? at : generated;
+      res.write(made > 0 ? `: working ${made}\n\n` : ': working\n\n');
       wroteAt = Date.now();
     }, beatMs);
     try {
@@ -1515,8 +1977,10 @@ export class InProcRuntime implements LocalRuntime {
           if (!firstAt) {
             firstAt = Date.now();
             seen = lane.sequence?.nextTokenIndex;
+            const readNow = lane.sequence?.tokenMeter?.usedInputTokens;
+            const fresh = typeof readBefore === 'number' && typeof readNow === 'number' ? Math.max(0, readNow - readBefore) : undefined;
             this.#opts.onLog?.(`最初の 1 トークンまで ${((firstAt - started) / 1000).toFixed(1)} 秒`
-              + (typeof seen === 'number' ? `（入力 ${seen} トークン）` : ''));
+              + (typeof seen === 'number' ? `（入力 ${seen} トークン${fresh !== undefined ? `・新しく読んだのは ${fresh} トークン` : ''}）` : ''));
           }
           generated += c.tokens?.length ?? 0;
           if (c.type === 'segment' && c.segmentType === 'thought') thought += c.text.length;
@@ -1554,7 +2018,19 @@ export class InProcRuntime implements LocalRuntime {
       if (thought > 0) this.#opts.onLog?.(`考えごとに ${thought} 文字使いました（答えには出しません）`);
       // **速さを数字で残す。**「遅い」が、読む側（入力）なのか書く側（出力）なのか、
       // GPU が効いているのか、記録だけで分かるようにする。
-      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended: Date.now(), seen, generated }));
+      const ended = Date.now();
+      /*
+       * 上限で切れたこと、本文に出ない分（ツールの呼び出しを組んだ分）を残す。work（run 46225635501）で、出力 2 トークンに
+       * 633 秒かかり、上限で切れたのか記録から言えなかった（呼び出しを組む分は onResponseChunk に来ない）
+       */
+      if (cutOff) {
+        const at = lane.sequence?.nextTokenIndex;
+        const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : undefined;
+        this.#opts.onLog?.(`出力の上限（${capped} トークン）で切れました` + (hidden ? `（本文に出ない分 ${hidden} トークン。ツールの呼び出しを組んでいた分）` : ''));
+      }
+      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated }));
+      // 生成の速さを覚える（次の計画の目安を、実測で置き換える）。数トークンの生成は入れない
+      if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, generated, (ended - firstAt) / 1000);
       finish();
     } catch (e) {
       if (signal.aborted) { res.end(); return; }
@@ -1615,6 +2091,8 @@ interface PromptOptions {
    * 何を呼ぼうとしたのかが例外に化けて消える。
    */
   stopOnAbortSignal?: boolean;
+  /** 答えの形を縛る文法（`createGrammarForJsonSchema` の結果）。ツールとは一緒に渡さない。 */
+  grammar?: unknown;
 }
 
 /** ライブラリに渡す道具ひとつ。 */
@@ -1642,7 +2120,9 @@ export interface ChatLane {
   /** ライブラリが選んだ型。試験の差し替えには無いので、あってもなくてもよい。 */
   chatWrapper?: { wrapperName?: string };
   /** 読み終えた入力の数。試験のモックには無い。 */
-  sequence?: { nextTokenIndex?: number };
+  sequence?: { nextTokenIndex?: number; tokenMeter?: { usedInputTokens?: number }; needsCheckpoints?: boolean };
+  /** この口が前の回に読ませた形（`carryOver`）。前の続きを使えるかを、次の回に見る。 */
+  carried?: Carried;
 }
 
 /** ここから下（高・中・低）は取り分 0。上に待ち手が居ないときだけ借りる。 */
@@ -1803,10 +2283,17 @@ export class LanePool {
   }
 }
 
+/** 補助の呼び出しに貸す口（会話とは別の小さな context に 1 本）。 */
+interface AuxLanes { context: { dispose?: () => Promise<void> }; lanes: LanePool; window: number }
+
 /** 降ろすとき、答えている最中の口が戻るのを待つ上限。 */
 const UNLOAD_WAIT_MS = 10_000;
+/** 補助の口を、使わなくなってから閉じるまで。 */
+export const AUX_IDLE_MS = 5 * 60_000;
 
 interface Held {
+  /** 実測を覚えるときの鍵（モデル・機械・読んだ段の計画）。 */
+  measure?: { model: PlacementModel; machine: PlacementMachine; plan: PlacementPlan };
   context: { dispose?: () => Promise<void> };
   /** 読んだモデル（重み）。context を解いても重みは解けないので、降ろすときはこちらも解く。 */
   model?: { dispose?: () => Promise<void> };
@@ -1823,8 +2310,18 @@ interface Held {
   window: number;
   /** 会話ごとに貸す口。ここが「同時に何人に答えられるか」を決める。 */
   lanes: LanePool;
+  /** 補助の口を開く手。降ろし始めたら外す（降ろしている最中に開かない）。 */
+  openAux?: () => Promise<AuxLanes | undefined>;
+  /** 補助の呼び出しに貸す口。最初の補助の呼び出しで開く。開けなかった・切ってあるときは undefined に解ける。 */
+  aux?: Promise<AuxLanes | undefined>;
+  /** 補助の口を使っている最中の数。0 の間だけ、閉じる予定を置く。 */
+  auxBusy?: number;
+  /** 補助の口を閉じる予定。 */
+  auxIdle?: ReturnType<typeof setTimeout>;
   /** 答えている最中の依頼の止める合図（降ろすときに、待っても返らない生成を止める）。 */
   active: Set<AbortController>;
+  /** 実際に読めた配置の計画。 */
+  placement?: PlacementPlan;
 }
 
 /** OpenAI の形の、道具の呼び出し一つ。 */
@@ -1853,6 +2350,8 @@ interface ChatRequest {
   max_tokens?: number;
   /** 使ってよい道具。**無視していたので、GGUF だけでは何も出来なかった。** */
   tools?: ToolSpec[];
+  /** 答えの形（OpenAI の `response_format`）。`json_schema` だけを見る。 */
+  response_format?: { type?: string; json_schema?: { schema?: unknown } };
 }
 
 /** ライブラリの履歴の一項目。 */

@@ -48,6 +48,8 @@ export async function buildRuntime(
         // 並列に持つ本数。設定 runtime.parallel。無ければ inproc の既定に任せる。
         ...(rc.parallel !== undefined ? { sequences: rc.parallel } : {}),
         ...(rc.gpu !== undefined ? { gpu: rc.gpu } : {}),
+      ...(rc.kvCacheType !== undefined ? { kvCacheType: rc.kvCacheType } : {}),
+        ...(rc.kvCacheType !== undefined ? { kvCacheType: rc.kvCacheType } : {}),
         // nvidia-smi に見えているか。CPU になったとき、理由を言い当てるのに使う。
         gpuSeen: machine.vramBytes > 0,
         ...(onLog ? { onLog } : {}),

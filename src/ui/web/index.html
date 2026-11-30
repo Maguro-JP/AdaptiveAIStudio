@@ -23,6 +23,8 @@
       <div class="side-top">
         <button id="sideToggle" class="ghost icon" title="横の板を畳む">≡</button>
         <span class="brand">AdaptiveAIStudio</span>
+        <!-- ブロックをつないでプログラムを組む画面（docs/BLOCKS.md）。同じウィンドウで開き、← 会話へ で戻る -->
+        <a id="openBlocks" class="ghost icon" href="/blocks.html" title="ブロックでつくる（つないで組むプログラム）">▦</a>
         <button id="openView" class="ghost icon" title="表示するものを選ぶ">⊞</button>
         <button id="openSettings" class="ghost icon" title="設定 (Ctrl+,)">⚙</button>
       </div>
@@ -142,6 +144,8 @@
         <button type="button" data-sec="place">配置</button>
         <button type="button" data-sec="model">モデル</button>
         <button type="button" data-sec="mcp">外の道具</button>
+        <button type="button" data-sec="phone">スマホ</button>
+        <button type="button" data-sec="ext">拡張機能</button>
         <button type="button" data-sec="check">診断</button>
       </div>
 
@@ -151,6 +155,13 @@
           古いものを新しいと思って確かめるのが、いちばん無駄になります。
         </p>
         <div id="infoRows" class="rows paths" data-cols="2"></div>
+        <h3>天気の場所</h3>
+        <p class="hint">「明日の天気は?」のように場所を書かなかったときに使います。書けばその場所を使います。</p>
+        <div class="field-row">
+          <input id="locationInput" type="text" spellcheck="false" placeholder="東京" title="市や町の名前">
+          <button type="button" id="locationSave">保存</button>
+          <span id="locationStatus" class="dim" role="status"></span>
+        </div>
         <h3>困ったときは</h3>
         <p class="hint">
           版・機械・設定・モデル・doctor・直近の記録を、一つのファイルにまとめます。
@@ -179,6 +190,15 @@
         </label>
         <p class="hint">パネルの並べ方そのものを書き換えるときは、こちら。</p>
         <button type="button" id="edit" class="ghost">配置を直接いじる</button>
+        <label class="field-row">
+          <span class="dim">ブロックの向き</span>
+          <select id="blocksDirection" title="ブロックでつくる画面の流れる向き（表示だけで、組んだ中身は変わりません）">
+            <option value="ltr">左から右</option>
+            <option value="ttb">上から下</option>
+            <option value="wrap">左上から右（折り返し）</option>
+          </select>
+        </label>
+        <span id="blocksDirectionStatus" class="dim"></span>
       </section>
 
       <section data-sec="model" hidden>
@@ -200,6 +220,22 @@
           <button type="button" id="cfgRestart" class="ghost" hidden>立ち上げ直す</button>
         </div>
         <p id="cfgNote" class="repairs"></p>
+        <h3>大きいモデルは要るときだけ</h3>
+        <p class="hint">
+          普段は、選んだモデルで答えます。確かめで押し戻された頼み（確かめていない言い切りなどの押し戻しが続いた・試験が通らない）だけを、
+          置いてある大きいモデルに回します。回したときは、会話と記録に出ます。
+        </p>
+        <label class="field-row">
+          <input id="escalateOn" type="checkbox">
+          <span>確かめで押し戻された頼みを、大きいモデルに回す</span>
+        </label>
+        <p id="escalateStatus" class="dim" role="status"></p>
+        <h3>足しの力</h3>
+        <p class="hint">
+          小さいモデルでも崩れにくくする仕組みです。押すとその場で保存し、次の頼みから効きます。もう一度押すと戻ります。
+        </p>
+        <div id="abilityList"></div>
+        <p id="abilityStatus" class="dim" role="status"></p>
         <p class="hint">置き場にある GGUF</p>
         <!--
           列は 3 つ（名前と道／大きさ／これを使う）。
@@ -249,6 +285,41 @@
         <div id="mcpRows" class="rows paths" data-cols="2"></div>
         <p class="hint">この作業場で了解した警告。「また出す」で取り消せます。</p>
         <div id="ackRows" class="rows paths" data-cols="2"></div>
+      </section>
+
+      <section data-sec="phone" hidden>
+        <p class="hint">
+          同じ Wi-Fi のスマホから、この PC の本体に頼めます。入れている間だけ、LAN（家や会社の中）に口を開けます。
+          繋ぐにはパスフレーズが要ります。使い方は docs/PHONE.md。
+        </p>
+        <label class="field-row">
+          <input id="phoneOn" type="checkbox">
+          <span>スマホから使う</span>
+        </label>
+        <p id="phoneStatus" class="dim" role="status"></p>
+        <div id="phoneBox" hidden>
+          <div class="phone-pair">
+            <img id="phoneQr" class="phone-qr" alt="スマホのカメラで読むと、繋ぎ先とパスフレーズが入る QR コード" width="200" height="200">
+            <div>
+              <p class="hint">スマホのカメラで QR を読むか、次の URL を開いてパスフレーズを入れてください。</p>
+              <div id="phoneUrl" class="mono"></div>
+              <p class="hint">パスフレーズ</p>
+              <div class="field-row">
+                <code id="phonePass" class="mono phone-pass"></code>
+                <button type="button" id="phoneRegen" class="ghost" title="作り直すと、繋いでいたスマホは繋ぎ直しになります">パスフレーズを作り直す</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section data-sec="ext" hidden>
+        <p class="hint">
+          本体に同梱の機能を、入れたり切ったりできます。切ると、そのパネルは画面から消えます。データは消えません（入れ直すと戻ります）。
+          決まりは docs/EXTENSIONS.md。
+        </p>
+        <div id="extList"></div>
+        <p id="extNote" class="dim" role="status"></p>
       </section>
 
       <section data-sec="check" hidden>

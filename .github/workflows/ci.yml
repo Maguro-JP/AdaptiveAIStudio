@@ -67,6 +67,30 @@ on:
         description: 'setup.exe を Windows に入れ、画面のボタンで既定のモデルを取り、ファイルを作る仕事を頼んで、出来たものを動かして見る。これだけを回す'
         type: boolean
         default: false
+      work:
+        description: 'setup.exe を Windows に入れ、画面から本物のモデルに既定の質問と作業（checks/work.json の全部）を頼み、答えの中身で働くかを見る。これだけを回す'
+        type: boolean
+        default: false
+      blocks:
+        description: 'setup.exe を Windows に入れ、ブロックでつくる画面を押して FizzBuzz と傘の手順を組み、動かした結果を見る（scripts/check-blocks.mjs の全部）。これだけを回す'
+        type: boolean
+        default: false
+      phone:
+        description: '配る形を Linux で組み、本物の小さなモデルを置いて起こし、PC の画面で「スマホから使う」を入れ、スマホの見立て（iPhone）で合言葉を入れて繋ぎ、頼んだ答えが出るかを見る（scripts/check-phone.mjs の全部）。これだけを回す'
+        type: boolean
+        default: false
+      large:
+        description: 'setup.exe を Windows に入れ、本物の 9B のモデルを置き、メモリをモデルより小さく見せて起こし、画面で配置の計画を見て、選んで、頼んだ答えが出るかを見る（scripts/check-large.mjs の全部）。これだけを回す'
+        type: boolean
+        default: false
+      ideas:
+        description: '配る形を Linux で組み、モデルを 1 つも置かずに起こし、画面でパネル「アイデア」を出して、札を出す・語を足す・外す・もっと・なぜ・組み合わせる・残す・拡張機能を切って入れ直す、を押して見る（scripts/check-ideas.mjs の全部）。これだけを回す'
+        type: boolean
+        default: false
+      without_network:
+        description: 'user と一緒に使う。ネットワークから取りに行かずに起こし、新しい API の頼みが落ちることを見る（成果物 5 の対照）'
+        type: boolean
+        default: false
       real_os:
         description: 'real を回す機械（ubuntu は 1 倍、windows は 2 倍で数える）'
         type: choice
@@ -77,7 +101,7 @@ on:
 # 途中の版が通ったかどうかは、結局いらない。
 concurrency:
   # `real`（有料で長い）は別の組にする。同じ枝への push や週一の回で打ち切られないように。
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.real && 'real' || inputs.user && 'user' || 'ci' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.real && 'real' || inputs.user && (inputs.without_network && 'user-offline' || 'user') || inputs.work && 'work' || inputs.blocks && 'blocks' || inputs.phone && 'phone' || inputs.large && 'large' || inputs.ideas && 'ideas' || 'ci' }}
   cancel-in-progress: true
 
 # 2026-10-18 に public になり、標準のランナーは無料になった。claude/ の枝の PR でも回す
@@ -93,7 +117,7 @@ jobs:
     name: ubuntu-latest / Node 22.x
     # 本物の重みだけを頼んだ回では回さない（枠を使わない）。
     if: >-
-      (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user))
+      (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas))
       && !(github.event.action == 'opened' && github.event.pull_request.draft == true)
     runs-on: ubuntu-latest
     # 暴走した1本で枠を溶かさない。手元では3分ほど。
@@ -128,7 +152,7 @@ jobs:
     name: windows-latest / Node 24.x
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-      && (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user))
+      && (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas))
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -160,7 +184,7 @@ jobs:
   # だから PR では回さない。**手で頼んだときと、週に一度だけ。**
   bundle:
     name: bundle / Windows
-    if: github.event_name != 'pull_request' && !inputs.real && !inputs.user
+    if: github.event_name != 'pull_request' && !inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -234,7 +258,7 @@ jobs:
   # 判定は出来たファイルを node で動かした出力（`scripts/check-user.mjs`）。
   user-setup:
     name: user / setup.exe を組む
-    if: github.event_name == 'workflow_dispatch' && inputs.user
+    if: github.event_name == 'workflow_dispatch' && (inputs.user || inputs.work || inputs.blocks || inputs.large)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -272,9 +296,10 @@ jobs:
 
   user:
     name: user / Windows
+    if: inputs.user
     needs: user-setup
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -294,7 +319,7 @@ jobs:
         run: npm i --no-save --no-audit --no-fund playwright-core
       - name: 入れた形で、頼んだファイルが出来て動くか
         shell: pwsh
-        run: node scripts/check-user.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4174 --find "$env:ProgramData\AdaptiveAIStudio" --find "$env:USERPROFILE" --shots shots
+        run: node scripts/check-user.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4174 --find "$env:ProgramData\AdaptiveAIStudio" --find "$env:USERPROFILE" --shots shots $(if ('${{ inputs.without_network }}' -eq 'true') { '--without-network' })
       # 落ちたときに中身を追えるよう、本体の記録（logs）と会話（conversations）も上げる。
       # artifact は作業場の下しか上げられない（別のドライブを渡すと上げる所で落ちた）ので、写してから上げる
       - name: 本体の記録を写す
@@ -310,6 +335,190 @@ jobs:
         if: always()
         with:
           name: user-shots
+          path: shots
+          retention-days: 7
+
+  # 働くかの確かめ。user と同じ入れ方で入れ、checks/work.json を全部回す（足すだけ。絞らない）
+  work:
+    name: work / Windows
+    if: inputs.work
+    needs: user-setup
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-setup
+      - name: setup.exe を黙って入れる
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\AdaptiveAIStudio-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: 入れた形で、既定の質問と作業に働くか
+        shell: pwsh
+        run: node scripts/check-work.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4176 --work "$env:RUNNER_TEMP\work" --shots shots --out shots/work.json
+      - name: 本体の記録を写す
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($d in 'logs', 'conversations') {
+            $src = Join-Path $env:ProgramData "AdaptiveAIStudio\$d"
+            if (Test-Path $src) { Copy-Item -Recurse -Force $src (Join-Path shots $d) }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: work-shots
+          path: shots
+          retention-days: 7
+
+  # ブロックでつくる画面の確かめ。user と同じ入れ方で入れ、画面を押して組み、動かした結果で見る（足すだけ。絞らない）
+  blocks:
+    name: blocks / Windows
+    if: inputs.blocks
+    needs: user-setup
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-setup
+      - name: setup.exe を黙って入れる
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\AdaptiveAIStudio-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: 入れた形で、ブロックを組んで動かせるか
+        shell: pwsh
+        run: node scripts/check-blocks.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4177 --work "$env:RUNNER_TEMP\blocks" --shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blocks-shots
+          path: shots
+          retention-days: 7
+
+  # スマホから使う（docs/PHONE.md）の確かめ。配る形を組み、本物の小さなモデルで、PC の画面とスマホの見立てを押して見る（足すだけ。絞らない）。
+  # LAN の口は 127.0.0.2 に開ける（ランナーに私用の範囲の住所があるとは限らないため。関所の確かめとしては同じ）
+  phone:
+    name: phone / ubuntu-latest
+    if: inputs.phone
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - run: npm ci --no-audit --no-fund
+      - name: モデルを読む側を入れる（Linux）
+        run: npm i --no-save --no-audit --no-fund node-llama-cpp @node-llama-cpp/linux-x64
+      - name: 配る形を組む
+        run: npm run bundle
+      - name: 本物の小さなモデルを置く
+        run: |
+          mkdir -p "$RUNNER_TEMP/llm/gguf"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/llm/gguf/Qwen3-0.6B-Q4_K_M.gguf" "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: スマホから繋いで、頼んで、答えが出るか
+        env:
+          LLM_HOME: ${{ runner.temp }}/llm
+        run: node scripts/check-phone.mjs --start "sh dist/AdaptiveAIStudio/app/start.sh ui" --port 4177 --work "$RUNNER_TEMP/phone" --shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phone-shots
+          path: shots
+          retention-days: 7
+
+  # アイデアの拡張機能（docs/IDEAS.md）と、拡張機能の入れ物（docs/EXTENSIONS.md）の確かめ。配る形を組み、モデルを置かずに起こし、
+  # 画面でパネル「アイデア」を押して見る（足すだけ。絞らない）。モデルを読む側は入れない（札は語の掛け合わせで作る）
+  ideas:
+    name: ideas / ubuntu-latest
+    if: inputs.ideas
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - run: npm ci --no-audit --no-fund
+      - name: 配る形を組む
+        run: npm run bundle
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: モデルを置かずに、札を出して押せるか
+        run: node scripts/check-ideas.mjs --start "sh dist/AdaptiveAIStudio/app/start.sh ui" --port 4179 --work "$RUNNER_TEMP/ideas" --shots shots --out shots/ideas.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ideas-shots
+          path: shots
+          retention-days: 7
+
+  # 大きいモデルの確かめ（docs/PLACEMENT.md）。user と同じ入れ方で入れ、本物の 9B を置き、
+  # メモリをモデルより小さく見せて（試験の口）、画面で計画を見て・選んで・頼んで、答えを見る（足すだけ。絞らない）
+  large:
+    name: large / Windows
+    if: inputs.large
+    needs: user-setup
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      # runner の文脈はジョブの env では使えない（ワークフロー全体が読めなくなる）。ステップで渡す
+      - name: モデルの置き場を決める
+        shell: pwsh
+        run: Add-Content $env:GITHUB_ENV "LLM_HOME=$env:RUNNER_TEMP\llm"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-setup
+      - name: setup.exe を黙って入れる
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\AdaptiveAIStudio-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
+      - name: 本物の 9B のモデルを置く
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:LLM_HOME\gguf" | Out-Null
+          curl.exe -fL --retry 3 -o "$env:LLM_HOME\gguf\Qwen3.5-9B-Q4_K_M.gguf" "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf"
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: 入れた形で、メモリより大きいモデルを断らずに動かせるか
+        shell: pwsh
+        run: node scripts/check-large.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4178 --model-file "$env:LLM_HOME\gguf\Qwen3.5-9B-Q4_K_M.gguf" --work "$env:RUNNER_TEMP\large" --shots shots --out shots/large.json
+      - name: 本体の記録を写す
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($d in 'logs', 'conversations') {
+            $src = Join-Path $env:ProgramData "AdaptiveAIStudio\$d"
+            if (Test-Path $src) { Copy-Item -Recurse -Force $src (Join-Path shots $d) }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-shots
           path: shots
           retention-days: 7
 

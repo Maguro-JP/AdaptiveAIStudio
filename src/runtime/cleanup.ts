@@ -14,11 +14,13 @@
  * **黙って消さない。**消す物を決めるのはこちらだが、
  * 消したことを隠すと、次に何かが無くなったときに疑う先が増える。
  */
+import { existsSync } from 'node:fs';
 import { readdir, stat, rm, readFile, open } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { execFile } from 'node:child_process';
 import { binDir, modelsDir, stateDir } from '../core/home.ts';
 import { INDEX_FORMAT } from '../agent/code-index.ts';
+import { historyFile, readHistory } from './placement-history.ts';
 
 /**
  * 同じ名前の記録を、これだけ残す。
@@ -99,6 +101,13 @@ export async function findRemovable(opts: {
   now?: number;
   /** いま動いている llama-server の版（試験では外から渡す）。分からなければ undefined */
   runningTags?: () => Promise<Set<string> | undefined>;
+  /**
+   * 切ってある拡張機能のデータのフォルダ（docs/EXTENSIONS.md）。入っている拡張機能のデータは、使っているものなので挙げない。
+   * 呼ぶ側が、設定を読んで渡す（ここは設定を読まない）。
+   */
+  offExtensions?: ReadonlyArray<{ name: string; dir: string }>;
+  /** 入っている拡張機能の、取り直せるキャッシュのファイル（アイデアのフィードの `feed-cache.json`）。消しても、次に取るときに戻る。 */
+  caches?: ReadonlyArray<{ name: string; path: string }>;
 } ): Promise<Removable[]> {
   const found: Removable[] = [];
   const now = opts.now ?? Date.now();
@@ -300,6 +309,24 @@ export async function findRemovable(opts: {
         found.push({ path, bytes: s.size, why: `古い ${prefix} の記録（新しい ${KEEP_REPORTS} 件は残します）` });
       }
     }
+  }
+
+  // 置き方の実測の記録（placement-history.ts）。消すと、計画の速さは見当に戻り、読めなかった置き方ももう一度上から試す
+  const history = historyFile();
+  if (existsSync(history)) {
+    const count = (await readHistory()).length;
+    found.push({ path: history, bytes: await sizeOf(history), why: `置き方の実測の記録 ${count} 件（消すと、計画の速さは目安に戻り、読めなかった置き方ももう一度試します）` });
+  }
+
+  // 切ってある拡張機能のデータ。切っただけでは消さない（入れ直すと戻る）ので、消す道はここ
+  for (const ext of opts.offExtensions ?? []) {
+    if (!existsSync(ext.dir)) continue;
+    found.push({ path: ext.dir, bytes: await sizeOf(ext.dir), why: `切ってある拡張機能「${ext.name}」のデータ（消すと、入れ直しても戻りません）` });
+  }
+
+  for (const cache of opts.caches ?? []) {
+    if (!existsSync(cache.path)) continue;
+    found.push({ path: cache.path, bytes: await sizeOf(cache.path), why: `${cache.name}（消しても、次に取るときに取り直します。設定の URL は残ります）` });
   }
 
   return found.sort((a, b) => b.bytes - a.bytes);

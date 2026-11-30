@@ -42,6 +42,8 @@ function shownUrl(url: string): string {
 import { deepestUnder, judgeRoom, WINDOWS_MAX_PATH } from '../core/pathroom.ts';
 import { resolve } from 'node:path';
 import { probeBackend, describeBackend, GPU_NEEDS, type Backend, type LlamaLib } from '../runtime/inproc.ts';
+import { extensionDataDir, listExtensions } from '../extensions/registry.ts';
+import { IdeaService } from '../extensions/ideas/service.ts';
 const LLAMA_LIB = 'node-llama-cpp'; // 型検査に解決させない（src/runtime/inproc.ts 参照）
 
 const c = {
@@ -167,15 +169,12 @@ if (models.length > 0) {
   // 名前だけ .gguf の別物と、記憶に載らないものは、ここで言う。
   // 送ってから 503 を見るより、貼る出力で先に分かるほうが早い。
   if (runtime.id === 'inproc') {
-    const { looksLikeGguf, tooBigForRam } = await import('../runtime/inproc.ts');
-    const { totalmem } = await import('node:os');
+    const { looksLikeGguf } = await import('../runtime/inproc.ts');
     const dir = config.runtime?.modelsDir ?? defaultModelsDir();
     let usable = 0;
     for (const m of models) {
       if (await looksLikeGguf(join(dir, m.ref))) usable += 1;
       else add('モデル', 'warn', `${m.ref} は GGUF ではありません（先頭に印が無い。配布元の HTML の案内かも）`);
-      const big = tooBigForRam(m.sizeBytes, totalmem());
-      if (big) add('モデル', 'warn', `${m.ref}: ${big}`);
     }
     /*
      * **一つも読めないなら「動かせます」と言わない。**
@@ -360,12 +359,70 @@ let backend: Backend | undefined;
  * どれを読むか。**backend が分かってから**言う。分からなければ nvidia-smi の結果で代える
  * （そのときは、画面と同じ選び方）。
  */
+/**
+ * メモリより大きいモデルを、どう置くか。**backend が分かってから**言う（GPU に載る分を数えるため）。
+ *
+ * メモリより大きいだけでは「読めない」と言わない。どう置くかを言う。どう置いても入らないときは、何があれば動くかを言う
+ * （docs/PLACEMENT.md）。backend は、下で調べたものを使う。ここで読む側に訊くと、訊くためだけにモデルのプロセスを起こし、
+ * 起こしたまま doctor が終わらないことがあった（子として起こして出力を待つ形で、止まった）。
+ */
+const placementNotes = async () => {
+  if (runtime.id !== 'inproc') return;
+  const { tooBigForRam } = await import('../runtime/inproc.ts');
+  const { describePlacement, optionLines, pickOption, placementAlternatives, placementOptions, reportedRam } = await import('../runtime/placement.ts');
+  const { detectPlacementMachine, placementModelOf, refusalText } = await import('../runtime/placement-machine.ts');
+  const { chosenOption } = await import('../runtime/placement-choice.ts');
+  const { applyHistory, readHistory } = await import('../runtime/placement-history.ts');
+  const { catalogMatch, catalogVersions } = await import('../runtime/model-catalog.ts');
+  const { totalmem } = await import('node:os');
+  const dir = config.runtime?.modelsDir ?? defaultModelsDir();
+  const here = await detectPlacementMachine({
+    modelsDir: dir,
+    ...(backend && backend.gpu !== false && backend.vramBytes > 0
+      ? { gpu: { vramBytes: backend.vramBytes, ...(backend.devices?.[0] ? { name: backend.devices[0] } : {}) } }
+      : {}),
+    ...(backend?.cpu?.cores ? { cores: backend.cpu.cores } : {}),
+  });
+  // 別の版の候補は、取ってくる一覧に在るものだけ（画面と同じ）
+  const candidates = catalogVersions().map((v) => ({
+    id: v.id, family: v.family, quant: v.quant,
+    model: {
+      ref: v.id, fileBytes: v.bytes,
+      downloaded: models.some((m) => { const hit = catalogMatch(m.ref); return hit?.family === v.family && hit.quant === v.quant; }),
+      ...(v.facts ? { layers: v.facts.layers, kvBytesPerToken: v.facts.kvBytesPerToken, ...(v.facts.activeRatio ? { activeRatio: v.facts.activeRatio } : {}) } : {}),
+    },
+  }));
+  // 実測が在れば、速さの目安を実測で置き換える（画面と同じ。「実測」か「目安」かは一行に出る）
+  const past = await readHistory();
+  const tune = (p: Parameters<typeof applyHistory>[0], of: Parameters<typeof applyHistory>[1]) => applyHistory(p, of, here, past);
+  for (const m of models) {
+    const chosen = await chosenOption(m.ref);
+    // メモリに載る小さいモデルで、何も選んでいないものは言わない（今までどおり）
+    if (!tooBigForRam(m.sizeBytes, reportedRam(totalmem())) && chosen === 'auto') continue;
+    const facts = await placementModelOf(join(dir, m.ref), m.ref, m.sizeBytes);
+    const options = placementOptions(facts, here, {}, tune);
+    const plan = pickOption(options, chosen).plan;
+    const alternatives = placementAlternatives({ ...catalogMatch(m.ref), fileBytes: facts.fileBytes, plan }, candidates, here, {}, tune);
+    // 入らないときは、動く形を先に言う（「入りません」で終わらせない）
+    const works = alternatives.map((a) => `動く形: ${a.line}`);
+    if (plan.possible) {
+      add('モデル', 'ok', [
+        `${m.ref}: ${tooBigForRam(m.sizeBytes, reportedRam(totalmem())) ? 'メモリより大きいので、分けて置きます。' : ''}${describePlacement(plan)}`,
+        ...(options.length > 1 ? optionLines(options, chosen).map((l) => `置き方: ${l}`) : []),
+        ...works,
+      ].join('\n'));
+    } else add('モデル', 'warn', [...works, refusalText(m.ref, plan, facts, here)].join('\n'));
+  }
+};
+
 const whichModel = async () => {
   if (runtime.id !== 'inproc' || models.length <= 1) return;
   const { chooseModel, CHOICE_WHY } = await import('../runtime/inproc.ts');
   const { totalmem: ram } = await import('node:os');
+  const { reportedRam } = await import('../runtime/placement.ts');
   const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-  const picked = chooseModel(models, ram(), config.runtime?.model, {
+  // 画面（local-ready.ts）と同じメモリで選ぶ
+  const picked = chooseModel(models, reportedRam(ram()), config.runtime?.model, {
     hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
   });
   if (!picked) return;
@@ -454,6 +511,7 @@ if (runtime.id === 'inproc') {
     }
   }
 }
+await placementNotes();
 await whichModel();
 
 /* ---------- 置き場所の深さ ---------- */
@@ -486,6 +544,20 @@ if (process.platform === 'win32') {
 /* ---------- 外の道具（MCP） ---------- */
 
 step('外のツールを見ます');
+
+// 同梱の拡張機能（docs/EXTENSIONS.md）。入っているか、同梱のデータが読めるか、残したものの数を 1 行で出す
+for (const ext of listExtensions(config)) {
+  if (ext.id !== 'ideas') { add(`拡張機能 (${ext.name})`, 'ok', ext.enabled ? '入っています' : '切ってあります'); continue; }
+  try {
+    const s = await new IdeaService(extensionDataDir(ext.id)).status();
+    const data = `語 ${s.terms}・型 ${s.templates}・仕組み ${s.mechanisms}（出典つき。同梱は ${s.mechanismsTotal} 文、CC BY-SA 4.0）`;
+    const kept = `残した札 ${s.saved} 枚・筋 ${s.threads} 本・重みの育った語 ${s.grown} 個`;
+    if (s.unreadable) add(`拡張機能 (${ext.name})`, 'warn', `${data}。蔵を読めません: ${s.path}`, 'ほかのプログラムが開いていないか見てください。読めるようになるまで、残した札は保存されません');
+    else add(`拡張機能 (${ext.name})`, 'ok', `${ext.enabled ? '入っています' : '切ってあります（設定 → 拡張機能 で入れられます。データは残っています）'}。${data}。${kept}`);
+  } catch (e) {
+    add(`拡張機能 (${ext.name})`, 'bad', `同梱のデータを読めません: ${(e as Error).message}`, '入れ直してください（src/extensions/ideas/data が欠けています）');
+  }
+}
 
 // 繋がらない理由でいちばん多いのは、合言葉が無いこと。**値は出さない。**
 // 名前が環境にあるか（data/.env から読めたか）だけを言う。
