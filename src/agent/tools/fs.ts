@@ -9,6 +9,7 @@ import { applyEdit, nearestTo } from './write-kind.ts';
 import { Ignores } from '../ignore.ts';
 import { contentOf, readPrior, isAbsent, type FileContent } from '../../harness/put-back.ts';
 import { decodeForReading } from './decode.ts';
+import { syntaxProblem, syntaxNote } from './syntax.ts';
 
 /**
  * utf8 で読めない中身の代わりに、差分へ出す一行。
@@ -565,7 +566,10 @@ async function commit(
     const { added, removed } = diffStat(applied);
     // **書いたものを、書いた側から知らせる。**提案そのままの差分と食い違うため。
     ctx.wrote?.(display, applied, created);
-    return ok((created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial);
+    const done = (created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial;
+    // **書いたあとに構文を確かめ、壊れていたらその場で言う。**言わなければ、動かすまで誰も気付かない（src/agent/tools/syntax.ts）
+    const broken = opaque ? undefined : await syntaxProblem(abs, body);
+    return ok(broken === undefined ? done : `${done}\n${syntaxNote(display, broken)}`);
   });
 }
 
