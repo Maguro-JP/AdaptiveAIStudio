@@ -24,7 +24,7 @@ import { resolve, join, isAbsolute, relative } from 'node:path';
 import type { AasConfig } from '../config.ts';
 import { buildRegistry } from './build.ts';
 import { ChatOrchestrator } from './orchestrator.ts';
-import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork, type EscalateSource } from './network-provider.ts';
+import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork, type CodingSource, type EscalateSource } from './network-provider.ts';
 import { DefaultSource, DEFAULT_LOCATION, fetchEnabled } from './knowledge-source.ts';
 import { setupAutopilot, resolveCandidates, stateDir, type AutopilotBundle } from './autopilot-setup.ts';
 import { buildHarness } from './harness-setup.ts';
@@ -320,6 +320,8 @@ export interface SessionOptions {
    * 置かなければ回さない。手元のモデルの一覧と置き方の計画を知っている入口（画面）が渡す。
    */
   escalate?: EscalateSource;
+  /** コードの作業に使うモデル（docs/CODING.md）。置かなければ回さない。 */
+  coding?: CodingSource;
   /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。置かなければ既定のまま。 */
   abilities?: () => Abilities | undefined;
   /**
@@ -554,6 +556,7 @@ export class Session {
       ...(opts.onLog ? { log: (level: 'info' | 'warn', message: string) => opts.onLog?.(level, message) } : {}),
       ...(fetchEnabled() ? { source: new DefaultSource({ location: () => config.location ?? DEFAULT_LOCATION }) } : {}),
       ...(opts.escalate ? { escalate: opts.escalate } : {}),
+      ...(opts.coding ? { coding: opts.coding } : {}),
       ...(opts.abilities ? { abilities: opts.abilities } : {}),
     });
     registry.register(network);

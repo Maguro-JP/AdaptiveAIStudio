@@ -2224,6 +2224,7 @@ const DIR_NOTES = {
 async function loadCfg() {
   // 回す先は、選んであるモデルで変わる。一覧を読み直すたびに、こちらも読み直す
   void loadEscalate();
+  void loadCoding();
   void loadAbilities();
   // 返ってくるまでの間、空欄のまま黙らない。**読んでいることを出す。**
   $('cfgNote').style.whiteSpace = 'pre-line';
@@ -2867,6 +2868,46 @@ $('escalateOn').onchange = async () => {
     return;
   }
   showEscalate(r.body);
+};
+/**
+ * コードの作業に使うモデル。おまかせ・使わない・置いてあるモデルから選ぶ。いまどのモデルで行うかと、この PC での具合を 1 行で出す。
+ * 選ぶと、その場で保存して結果を言う。保存できなければ選ぶ前に戻す。
+ */
+function showCoding(r) {
+  const sel = $('codingChoice');
+  sel.textContent = '';
+  const add = (value, label) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    sel.appendChild(o);
+  };
+  add('auto', 'おまかせ（置いてある中で大きいもの）');
+  add('off', '使わない（会話のモデルで行う）');
+  for (const m of r.models ?? []) add(m, m);
+  sel.value = r.choice;
+  sel.dataset.saved = r.choice;
+  $('codingStatus').textContent = r.line ?? '';
+}
+async function loadCoding() {
+  const r = await getJson('/api/coding').catch(() => null);
+  if (r) showCoding(r);
+}
+$('codingChoice').onchange = async () => {
+  const sel = $('codingChoice');
+  const before = sel.dataset.saved ?? 'auto';
+  sel.disabled = true;
+  $('codingStatus').textContent = '保存しています…';
+  const r = await ask('/api/coding', {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ choice: sel.value }),
+  }, '保存できませんでした');
+  sel.disabled = false;
+  if (!r || !r.ok) {
+    sel.value = before;
+    $('codingStatus').textContent = r?.body?.error ?? '保存できませんでした';
+    return;
+  }
+  showCoding(r.body);
 };
 /**
  * 足しの力の入り切り。1 つずつチェックで切り替え、その場で保存して結果を言う。保存できなければ押す前に戻す。

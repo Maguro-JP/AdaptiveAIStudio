@@ -135,6 +135,11 @@ export interface NetworkOptions {
    * 押し戻しが続いたときに訊く。今の中の候補を渡し、回す先（候補の名前）か、回せない理由を返させる。
    */
   escalate?: EscalateSource;
+  /**
+   * コードの作業（ツールを渡す頼み）に使うモデル（docs/CODING.md）。置かなければ回さない（今までどおり）。
+   * 作業の頼みのたびに訊く。今の中の候補を渡し、回す先（候補の名前）か、置き換えない・回せない理由を返させる。
+   */
+  coding?: CodingSource;
   /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。訊かれるたびに読む（切り替えが次の頼みから効く）。 */
   abilities?: () => Abilities | undefined;
 }
@@ -149,6 +154,28 @@ export type EscalateAnswer =
   | { state: 'none'; why: string };
 
 export type EscalateSource = (inner: readonly string[]) => Promise<EscalateAnswer>;
+
+/** コードの作業を、どのモデルで行うか。合図は英語、見せる言葉は `label` と `why`。 */
+export type CodingAnswer =
+  /** 設定で切ってある・置き換えない（今のモデルのまま）。何も言わない。 */
+  | { state: 'off' }
+  | { state: 'keep' }
+  /** 回す先が在る。`candidate` は `provider:モデル` の名前。 */
+  | { state: 'ready'; candidate: string; label: string; fromSsd?: boolean }
+  /** 指名されたモデルを使えない。理由を 1 行で言う。 */
+  | { state: 'none'; why: string };
+
+export type CodingSource = (inner: readonly string[]) => Promise<CodingAnswer>;
+
+/** コードの作業に使うモデルが速いメモリ（VRAM と RAM）に入り切らないときの 1 行。断らない。 */
+export function codingSsdNote(label: string): string {
+  return `コードの作業に使うモデル（${label}）は、この PC の速いメモリ（VRAM と RAM）に入り切らず SSD から読むので、待ちが増えます`;
+}
+
+/** コードの作業の頼みか: ツールを渡していて、裏の問い合わせ（aux）でない。会話（問いかけ）にはツールを渡さない。 */
+export function isCodingWork(input: Pick<ChatInput, 'tools' | 'aux'>): boolean {
+  return (input.tools?.length ?? 0) > 0 && !input.aux;
+}
 
 /** 回す先が速いメモリ（VRAM と RAM）に入り切らないときの 1 行。 */
 export function ssdNote(label: string): string {
@@ -233,6 +260,9 @@ export class NetworkProvider implements ChatProvider {
   readonly #liveRetryWaitMs: number;
   readonly #liveTimeoutMs: number;
   readonly #escalate: EscalateSource | undefined;
+  readonly #coding: CodingSource | undefined;
+  /** コードの作業の行き先を、どの頼みについて言ったか（頼みごとに一度だけ言う）。 */
+  #codingSaidFor = '';
   /** 回した・回さなかった、を言った頼み（最後の利用者の一言の位置と中身）。同じ頼みの中で、同じ一行を繰り返さない。 */
   #saidFor = '';
   readonly #abilities: () => Abilities | undefined;
@@ -257,6 +287,43 @@ export class NetworkProvider implements ChatProvider {
     this.#liveRetryWaitMs = opts.liveRetryWaitMs ?? 1000;
     this.#liveTimeoutMs = opts.liveTimeoutMs ?? LIVE_FETCH_TIMEOUT_MS;
     this.#escalate = opts.escalate;
+    this.#coding = opts.coding;
+  }
+
+  /**
+   * コードの作業の頼みなら、コードの作業に使うモデルを先頭にした候補を返す。回さないときは、渡された候補のまま。
+   * 回したこと・指名されたモデルを使えない理由は、頼みごとに一度だけ言う（記録と、画面の会話に出る出来事）。
+   * 会話（ツールを渡さない問いかけ）と裏の問い合わせは、ここでは動かさない。
+   */
+  async #routeCoding(input: ChatInput, candidates: string[]): Promise<{ candidates: string[]; events: ChatEvent[] }> {
+    if (!this.#coding || !isCodingWork(input)) return { candidates, events: [] };
+    const answer = await this.#coding(candidates).catch((e: unknown): CodingAnswer => ({ state: 'none', why: `コードの作業に使うモデルを調べられませんでした（${errorText(e)}）` }));
+    if (answer.state === 'off' || answer.state === 'keep') return { candidates, events: [] };
+    let at = input.messages.length;
+    for (let i = input.messages.length - 1; i >= 0; i--) {
+      if (input.messages[i]!.role === 'user' && !input.messages[i]!.nudge) { at = i; break; }
+    }
+    const key = `${at}:${lastUserSaid(input.messages).slice(0, 80)}:${answer.state === 'ready' ? answer.candidate : answer.why}`;
+    const first = this.#codingSaidFor !== key;
+    this.#codingSaidFor = key;
+    if (answer.state === 'none') {
+      if (!first) return { candidates, events: [] };
+      const text = `${answer.why}。今のモデルで続けます`;
+      this.#log('info', `ネットワーク: ${text}`);
+      return { candidates, events: [{ type: 'notice', text }] };
+    }
+    // もう先頭なら、回す必要が無い（何も言わない）
+    if (candidates[0] === answer.candidate) return { candidates, events: [] };
+    const next = [answer.candidate, ...candidates.filter((c) => c !== answer.candidate)];
+    if (!first) return { candidates: next, events: [] };
+    this.#log('info', `ネットワーク: コードの作業なので、${answer.label} に回します`);
+    const events: ChatEvent[] = [{ type: 'fallback', from: candidates[0] ?? '', to: answer.candidate, reason: 'コードの作業なので、コードの作業に使うモデルに回します' }];
+    if (answer.fromSsd) {
+      const text = codingSsdNote(answer.label);
+      this.#log('info', `ネットワーク: ${text}`);
+      events.push({ type: 'notice', text });
+    }
+    return { candidates: next, events };
   }
 
   /**
@@ -508,7 +575,10 @@ export class NetworkProvider implements ChatProvider {
     // 要る事実を挙げる段は、今までどおり普段のモデルで（大きいモデルは、答える所にだけ使う）
     const system = await this.#withKnowledge({ ...input, candidates }, signal, used);
     // 確かめで押し戻された頼みだけ、大きいモデルを先頭にする。行き先を選ぶ所は、ここ一つ（専用の別経路は作らない）
-    const routed = await this.#routeUp(input, candidates);
+    // コードの作業の頼みは、最初からコードの作業に使うモデルで（押し戻しを待たない。docs/CODING.md）
+    const coded = await this.#routeCoding(input, candidates);
+    for (const ev of coded.events) yield ev;
+    const routed = await this.#routeUp(input, coded.candidates);
     for (const ev of routed.events) yield ev;
     const next: ChatInput = { ...input, candidates: routed.candidates };
     if (system !== undefined) next.system = system;

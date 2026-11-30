@@ -11,8 +11,9 @@
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
 import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
-import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
+import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type CodingAnswer, type EscalateAnswer } from '../core/network-provider.ts';
 import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
+import { codingLine, codingMode, pickCodingModel, type CodingPick } from '../runtime/coding-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
 import { proposalHere, actionRequest } from '../agent/proposals.ts';
@@ -34,7 +35,7 @@ import { revertLines, type RevertPick } from '../agent/hunks.ts';
 import { buildCompletionInput, cleanCompletion } from '../core/completion.ts';
 import { writeEnvValue } from '../core/env.ts';
 import { canRun } from '../core/which.ts';
-import { saveAbility, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
+import { saveAbility, saveCoding, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
 import { extensionById, extensionDataDir, extensionEnabled, extensionForPath, listExtensions, offPanelKinds } from '../extensions/registry.ts';
 import { IdeaService, IdeasError } from '../extensions/ideas/service.ts';
 import { autoThemes } from '../extensions/ideas/themes.ts';
@@ -760,6 +761,8 @@ export class UiServer {
       onLog: (level, text) => this.broadcast({ type: 'log', level, text }),
       // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
       escalate: (inner) => this.#escalateTarget(inner),
+      // コードの作業に使うモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
+      coding: (inner) => this.#codingAnswer(inner),
       // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
       abilities: () => this.#opts.config.abilities,
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
@@ -2212,6 +2215,37 @@ export class UiServer {
       return send(res, 200, {
         enabled,
         target: target.state === 'ready' ? { ready: true, label: target.label } : { ready: false, why: target.state === 'none' ? target.why : '' },
+      });
+    }
+
+    /*
+     * コードの作業に使うモデル（docs/CODING.md）。GET は今の選び方と、いまコードの作業をどのモデルで行うか（この PC での具合つき）。
+     * PUT は { choice }（auto おまかせ・off 使わない・置いてあるモデルの名前）。保存したら、いま動いている設定にも入れる（次の頼みから効く）。
+     */
+    if (path === '/api/coding' && (req.method === 'GET' || req.method === 'PUT')) {
+      const runtime = await this.#localRuntime();
+      const models = await runtime.list().catch(() => []);
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { choice?: unknown };
+        const choice = typeof body.choice === 'string' ? body.choice : '';
+        if (choice !== 'auto' && choice !== 'off' && !models.some((m) => m.ref === choice)) {
+          return send(res, 400, { error: 'choice（auto・off・置いてあるモデルの名前）が要ります' });
+        }
+        await saveCoding(choice);
+        if (choice === 'auto') delete this.#opts.config.coding;
+        else this.#opts.config.coding = choice === 'off' ? { enabled: false } : { model: choice };
+      }
+      const cfg = this.#opts.config.coding;
+      const mode = codingMode(cfg);
+      const got = await this.#codingTarget(innerCandidates(this.#session?.candidates ?? [])).catch((e: unknown) => ({
+        pick: { state: 'keep', why: `調べられませんでした（${e instanceof Error ? e.message : String(e)}）` } as CodingPick, current: undefined as string | undefined,
+      }));
+      return send(res, 200, {
+        choice: mode === 'named' ? cfg!.model : mode,
+        models: models.map((m) => m.ref),
+        state: got.pick.state,
+        ...(got.pick.state === 'ready' ? { model: got.pick.ref, fit: got.pick.fit ?? '' } : {}),
+        line: codingLine(got.pick, got.current),
       });
     }
 
@@ -4069,6 +4103,49 @@ export class UiServer {
     const read = parsePolish(out, asked);
     await ideas.setPolished(read.texts);
     return { cards: await ideas.cards(Object.keys(read.texts)), ...(read.best ? { best: read.best } : {}) };
+  }
+
+  /**
+   * コードの作業を、どのモデルで行うか（docs/CODING.md）。選ぶのは `pickCodingModel`、動くか・具合は置き方の計画（`planHere`）。
+   * 返すのは、選んだ結果と、いま会話に使っているモデル（設定の画面の 1 行に使う）。
+   */
+  async #codingTarget(inner: readonly string[]): Promise<{ pick: CodingPick; current: string | undefined; provider: string }> {
+    const cfg = this.#opts.config.coding;
+    const head = inner[0];
+    const cut = head ? head.indexOf(':') : -1;
+    const provider = cut > 0 ? head!.slice(0, cut) : 'inproc';
+    if (codingMode(cfg) === 'off') return { pick: { state: 'off' }, current: cut > 0 ? head!.slice(cut + 1) : this.#opts.config.runtime?.model, provider };
+    const runtime = await this.#localRuntime();
+    if (runtime.id !== 'inproc') return { pick: { state: 'keep', why: 'この中で読む動かし方（inproc）のときだけ、コードの作業に別のモデルを使えます' }, current: undefined, provider };
+    const models = await runtime.list();
+    const backend = this.#lastBackend;
+    const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0]
+      ?? await this.#modelToRead(models, backend);
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const pick = await pickCodingModel({
+      models,
+      ...(current ? { current } : {}),
+      ...(cfg ? { config: cfg } : {}),
+      chatNamed: Boolean(this.#opts.config.runtime?.model),
+      plan: async (m) => {
+        if (!(await looksLikeGguf(modelPath(dir, m.ref)))) return { possible: false };
+        const { plan } = await planHere({
+          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
+          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+        });
+        return { possible: plan.possible, fit: plan.fit };
+      },
+    });
+    return { pick, current, provider };
+  }
+
+  /** ネットワークの送り口に返す形にする。 */
+  async #codingAnswer(inner: readonly string[]): Promise<CodingAnswer> {
+    const { pick, provider } = await this.#codingTarget(inner);
+    if (pick.state === 'off') return { state: 'off' };
+    if (pick.state === 'keep') return { state: 'keep' };
+    if (pick.state === 'none') return { state: 'none', why: pick.why };
+    return { state: 'ready', candidate: `${provider}:${pick.ref}`, label: pick.ref, ...(pick.fit === 'ssd' ? { fromSsd: true } : {}) };
   }
 
   async #escalateTarget(inner: readonly string[], evenIfOff = false): Promise<EscalateAnswer> {

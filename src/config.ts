@@ -72,6 +72,13 @@ export interface AasConfig {
    */
   escalate?: { enabled?: boolean; model?: string };
   /**
+   * コードの作業（ツールを使う・ファイルを書く頼み）に使うモデル（docs/CODING.md、src/runtime/coding-model.ts）。
+   * 書かなければおまかせ（置いてある中で、今のモデルより大きく動くもの。コード向きの名前のものを先に）。
+   * `model` を書くと、そのモデルをそのまま使う（速いメモリに入り切らなくても断らない）。`enabled: false` で使わない。
+   * おまかせのとき、会話のモデルを指名してあれば（`runtime.model`）置き換えない。設定の画面で変えられる。
+   */
+  coding?: { enabled?: boolean; model?: string };
+  /**
    * 足しの力の入り切り（src/core/abilities.ts、docs/NETWORK-MODEL.md の「足しの力」）。書かなければ既定
    * （答えの形を縛る: 入り、長い文の区切り読み: 入り、批評: 切り）。設定の画面で変えられる。
    */
