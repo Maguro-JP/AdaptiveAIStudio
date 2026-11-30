@@ -734,6 +734,8 @@ async function refreshState() {
 const run = {
   since: 0,
   timer: 0,
+  /** 回している間の進み（何トークン目か）。本文が出ない間も増える。0 は、まだ届いていない。 */
+  tokens: 0,
   set(state, text) {
     const box = $('run');
     box.dataset.state = state;
@@ -749,12 +751,15 @@ const run = {
       clearInterval(this.timer);
       this.timer = 0;
       this.since = 0;
+      this.tokens = 0;
       $('runTime').textContent = '';
     }
   },
   tick() {
     const sec = Math.floor((Date.now() - this.since) / 1000);
-    $('runTime').textContent = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
+    const time = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
+    // 時間だけでは、進んでいるのか固まっているのかが分からない。届いていれば、何トークン目かも出す
+    $('runTime').textContent = this.tokens > 0 ? `${time}・${this.tokens} トークン目` : time;
   },
 };
 
@@ -849,6 +854,10 @@ function listen() {
       run.set(e.busy ? 'busy' : 'idle', e.busy ? WAITING_REPLY : '待機中');
       // 動いている間は切り替えさせない。切り替えると、返事が別の会話に混ざる。
       drawConversations();
+    }
+    // 回している間の進み（何トークン目か）。本文が出ない間も届く。経過した時間の横に出す
+    if (e.type === 'progress' && Number.isFinite(e.tokens)) {
+      if (run.since) { run.tokens = e.tokens; run.tick(); }
     }
     /*
      * **読み込みの進み具合を、いつも見える所に出す。**

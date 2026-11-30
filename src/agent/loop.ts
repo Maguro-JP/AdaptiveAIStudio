@@ -69,6 +69,8 @@ export interface AgentOptions {
   maxNudges?: number;
   temperature?: number;
   maxTokens?: number;
+  /** 回している間の進み（何トークン目か）。送り口へそのまま渡す（画面の「動いています」の横に出すため）。 */
+  onProgress?: (tokens: number) => void;
   /**
    * 口を借りる優先度。作る側が決めて渡す（本番の会話は最優先、役職は既定の中）。
    * 同じ Agent を本番と裏の両方が使うので、ここに決め打ちしない。
@@ -211,6 +213,7 @@ export class Agent {
           temperature: this.#opts.temperature,
           maxTokens: this.#opts.maxTokens,
           ...(this.#opts.priority !== undefined ? { priority: this.#opts.priority } : {}),
+          ...(this.#opts.onProgress ? { onProgress: this.#opts.onProgress } : {}),
           tools,
         },
         signal,

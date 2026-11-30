@@ -315,6 +315,8 @@ export interface SessionOptions {
   approve(req: ApprovalRequest, meta?: { requestKey: string }): Promise<ApprovalAnswer>;
   /** 画面や端末へ流したいもの。省略可。 */
   onLog?(level: 'info' | 'warn' | 'error', text: string): void;
+  /** 回している間の進み（何トークン目か）。画面の「動いています」の横に出す。 */
+  onProgress?(tokens: number): void;
   /**
    * 確かめで押し戻された頼みを回す、大きいモデル（docs/NETWORK-MODEL.md の「大きいモデルは要るときだけ」）。
    * 置かなければ回さない。手元のモデルの一覧と置き方の計画を知っている入口（画面）が渡す。
@@ -2419,6 +2421,7 @@ export class Session {
       maxTokens: this.config.maxTokens,
       // **本番の会話は最優先。**裏の仕事（役職・判じ・補完）より先に口を借りる。
       priority: Priority.top,
+      ...(this.#opts.onProgress ? { onProgress: (tokens: number) => this.#opts.onProgress?.(tokens) } : {}),
       // **実際に立てた窓を渡す。**渡さないと既定の 8192 で見積もるので、
       // 狭い窓を広いと思って溢れさせるか、広い窓を狭いと思って刈りすぎる。
       contextTokens: this.contextTokens,

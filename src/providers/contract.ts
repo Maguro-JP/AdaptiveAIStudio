@@ -112,6 +112,11 @@ export interface ProviderRequest {
   tools?: ToolSchema[];
   /** 優先度。無ければ既定（中）。inproc の口の貸し出し順に効く。外の相手（雲）は見ない。 */
   priority?: Priority;
+  /**
+   * 回している間の進み（何トークン目か）を受け取る。本文が出ない間（入力を読む間・ツールの呼び出しを組む間）も呼ばれる。
+   * 中で読む口の合図（`: working <数>`）から取る。数を言わない相手では呼ばれない。
+   */
+  onProgress?: (tokens: number) => void;
   /** 補助の呼び出し（会話の続きではない）。inproc は補助用の口で回し、会話の続きを壊さない。外の相手は見ない。 */
   aux?: boolean;
   /**
