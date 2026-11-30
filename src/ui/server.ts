@@ -23,7 +23,7 @@ import { describeNet, withoutPlaces } from '../runtime/net-why.ts';
 import { UnfinishedWork, type Unfinished, resumePrompt, whyText, MAX_OPEN } from '../core/unfinished.ts';
 import { githubLaunch } from '../core/github-mcp.ts';
 import { CATALOG, BUILTIN, findEntry, specFrom, needsNpx } from '../mcp/catalog.ts';
-import { connectService, disconnectService } from '../core/mcp-connect.ts';
+import { connectService, disconnectService, probeService, connectHint, type ConnectTest } from '../core/mcp-connect.ts';
 import { stat } from 'node:fs/promises';
 import { Goals, progressOf, isSettled, type Goal } from '../core/goals.ts';
 import { StrideBook, strideText } from '../agent/stride.ts';
@@ -3306,6 +3306,8 @@ export class UiServer {
           // 配る数で数える（検問所で止めたツールは配らない。繋がり具合の表示と同じ数にする）
           tools: client ? deliverableCount(client) : 0,
           failure: client?.failure ?? null,
+          // 理由から分かる次の手（トークンを入れ直す・ネットワークを確かめる）。理由だけ出して、手は読む人に考えさせていた
+          hint: client?.failure ? connectHint(client.failure, spec) ?? null : null,
           // **まだ試していない**のと、**試して駄目だった**のは違う。
           // 一緒にすると「つながりませんでした（理由は不明）」になる（実際になった）。
           tried: client !== undefined,
@@ -3330,12 +3332,13 @@ export class UiServer {
           about: e.about,
           remote: e.url !== undefined,
           hasLocal: e.local !== undefined || e.command !== undefined,
-          needsNpx: needsNpx(e),
+          // 同梱してある GitHub のツールは node で直に起こす（npm は要らない）。カタログの既定（npx）のまま「npm が要る」と出していた
+          needsNpx: e.id === 'github-local' ? githubLaunch().command === 'npx' : needsNpx(e),
           unverified: e.unverified === true,
           retired: e.retired ?? null,
           connected: have[e.id] !== undefined,
           secrets: (e.secrets ?? []).map((sec) => ({
-            env: sec.env, about: sec.about, where: sec.where ?? null,
+            env: sec.env, about: sec.about, where: sec.where ?? null, hint: sec.hint ?? null,
             set: (process.env[sec.env] ?? '').trim() !== '',
           })),
         })),
@@ -3394,14 +3397,36 @@ export class UiServer {
        * いまは足す口（`session.services`）が在るので、畳まずに起こす。
        */
       let live: string | undefined;
+      /*
+       * 押した答えに、繋がったか・なぜ駄目かを返す（画面は verify を付けて頼む）。
+       *
+       * ここは設定に書いて「次の依頼のときから使えます」と返すだけだった。トークンが違っても、外へ出られなくても同じ文で、
+       * 分かるのは次に頼んだときだった。動いているセッションが無ければ一度だけ起こして確かめ、在ればそこへ足した結果を返す。
+       * トークンがまだ足りないときは試さない（足りないと分かっているものを起こして「起こせませんでした」と言わない）。
+       */
+      let test: ConnectTest | undefined;
+      const verify = (body as { verify?: unknown } | undefined)?.verify === true;
+      const lacking = got.missing.length > 0;
       const now = this.#session;
-      if (now && body?.enabled !== false) {
+      if (now && body?.enabled !== false && !(verify && lacking)) {
         const up = await now.services.onConnected?.(entry.id, spec as McpServerSpec);
         live = up === false ? '起こせませんでした（立ち上げ直すと繋がることがあります）' : undefined;
+        if (verify && up === true) {
+          const client = now.mcpClients.find((c) => c.name === entry.id);
+          test = { ok: true, tools: client ? deliverableCount(client) : 0, remote: (spec as McpServerSpec).url !== undefined };
+        } else if (verify && up === false) {
+          // 足せなかった理由は、もう一度だけ起こして聞く（足す口は、繋がったかどうかしか返さない）
+          test = await probeService(entry.id, spec as McpServerSpec);
+          if (test.ok) test = { ok: false, remote: test.remote, failure: live!, hint: 'アプリを立ち上げ直してから、もう一度「繋ぎ直す」を押してください。' };
+          else live = undefined; // 理由が分かったので、理由のほうを出す
+        }
+      } else if (verify && !lacking && body?.enabled !== false) {
+        test = await probeService(entry.id, spec as McpServerSpec);
       }
       return send(res, 200, {
         id: got.id, path: got.path, missing: got.missing, notes: got.notes,
         ...(live ? { note: live } : {}),
+        ...(test ? { test } : {}),
       });
     }
 

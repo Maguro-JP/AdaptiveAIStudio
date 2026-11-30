@@ -1808,7 +1808,8 @@ export class Session {
      * **訊かれただけなのか、作業を頼まれたのかを、ここで一度だけ決める。**
      * 決めた結果は、この 1ターンの中で変えない（途中で服が変わると話が割れる）。
      */
-    const chat = looksLikeChat(instruction);
+    // 繋いである外のツールが持っているもの（GitHub の issue・PR・リポジトリ）を訊く文は、ツールを渡す側に倒す
+    const chat = looksLikeChat(instruction, { services: this.mcpClients.map((c) => c.name) });
     const started = Date.now();
     const checkpoint = new Checkpoint(this.root);
     /*

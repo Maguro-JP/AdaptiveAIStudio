@@ -19,6 +19,7 @@ import { rm, stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sweepable } from './sweepable.mjs';
+import { startFakeGithub } from './fake-github.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(root, 'dist', 'check-bundle');
@@ -89,9 +90,12 @@ console.log('\n== その中の画面を起こして、通す');
 const small = join(out, 'check-config.json');
 await writeFile(small, JSON.stringify({ maxTokens: 32 }, null, 2));
 
+// 画面で GitHub を繋ぐと、押した答えを返すために一度名乗りに行く。本物へ出ないよう、手元の偽の GitHub に向ける
+// （通すトークンは、sweep が欄に入れる偽の値）
+const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' });
 const ui = spawn(node, [join(app, 'scripts', 'run.mjs'), 'ui'], {
   cwd: app, stdio: ['ignore', 'pipe', 'inherit'],
-  env: { ...process.env, AAS_UI_PORT: '0', AAS_CONFIG: small },
+  env: { ...process.env, AAS_UI_PORT: '0', AAS_CONFIG: small, AAS_GITHUB_MCP_URL: fakeGithub.url },
 });
 let url = '';
 try {
@@ -129,6 +133,7 @@ try {
       .catch((e) => { throw new Error(`sweep が通りませんでした: ${e.message}`); });
   }
 } finally {
+  await fakeGithub.close();
   /*
    * 止めて、**止まったことまで見る。**
    *

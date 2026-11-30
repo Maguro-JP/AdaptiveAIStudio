@@ -59,16 +59,33 @@ const ASKS_A_QUESTION = [
 const CHAT_MAX_CHARS = 80;
 
 /**
+ * 繋いである外のツールが持っているものを指している形。鍵は繋ぎ先の名前の頭（`github`・`github-local`）。
+ *
+ * GitHub を繋いであるのに「開いている issue は？」「私のリポジトリは？」を雑談と読んでいた。雑談にはツールを渡さないので、
+ * モデルは GitHub を見ずに、それらしい答えを作る。繋いでいないときは今までどおり（「GitHub って何？」は問いかけのまま）。
+ */
+const POINTS_AT_SERVICE: Array<[prefix: string, re: RegExp]> = [
+  ['github', /github|ギットハブ|\b(issues?|prs?|pull\s?requests?)\b|イシュー|プルリク|リポジトリ|ブランチ|コミット/i],
+];
+
+/** 繋いである外のツールの話か（`services` は、いま繋いである繋ぎ先の名前）。 */
+export function pointsAtService(text: string, services: readonly string[]): boolean {
+  return POINTS_AT_SERVICE.some(([prefix, re]) => services.some((name) => name.toLowerCase().startsWith(prefix)) && re.test(text));
+}
+
+/**
  * 問いかけ・雑談として扱ってよいか。
  *
  * true なら、作業者の決まりもツールも載せずに、素直に答えさせる。
+ * `services` に繋いである外のツールの名前を渡すと、そのツールが持っているものを訊く文は作業として扱う。
  */
-export function looksLikeChat(text: string): boolean {
+export function looksLikeChat(text: string, opts: { services?: readonly string[] } = {}): boolean {
   const t = text.trim();
   if (!t) return false;
   // 長いものは、作業の説明であることが多い。安全側（作業）へ倒す。
   if (t.length > CHAT_MAX_CHARS) return false;
   if (POINTS_AT_CODE.some((re) => re.test(t))) return false;
+  if (opts.services && pointsAtService(t, opts.services)) return false;
   if (ASKS_FOR_WORK.some((re) => re.test(t))) return false;
   // ここまでで「作業の合図が無い短い文」。**問いの合図が在るものだけ**を通す。
   return ASKS_A_QUESTION.some((re) => re.test(t));

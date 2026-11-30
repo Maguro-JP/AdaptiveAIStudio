@@ -702,9 +702,17 @@ await check('見本帳から GitHub を繋ぐ', async () => {
     const field = card.locator('input[type="password"]').first();
     await field.fill('ghp_sweep_dummy');
     await card.locator('button.primary').click();
-    await p.waitForTimeout(1800);
+    // 押した答えは、繋いで確かめてから出る。出るまで待つ（途中の「確かめています…」で判じない）。
+    // 起こす側（check.mjs・check-bundle.mjs）は、本体を AAS_GITHUB_MCP_URL で手元の偽の GitHub に向けている。
+    // 向けていない本体に対して回すと、本物の繋ぎ先へ、この偽のトークンで名乗りに行く（断られるだけで、何も起きない）
+    await p.waitForFunction(() => {
+      const t = document.getElementById('ghNote')?.textContent ?? '';
+      return t !== '' && !/確かめています…$/.test(t);
+    }, null, { timeout: 40000 });
     const note = await p.locator('#ghNote').innerText();
     if (!note.includes('設定に書きました')) throw new Error(`繋げていない: ${note.slice(0, 100)}`);
+    // 繋がったか・なぜ駄目かを、押した答えで言うこと（「次の依頼のときから使えます」とだけ言う形に戻さない）
+    if (!/つながりました|つながりませんでした/.test(note)) throw new Error(`繋がったかどうかを言っていない: ${note.slice(0, 100)}`);
     // **入れた値を画面に残さない。**
     const left = await card.locator('input[type="password"]').first().inputValue();
     if (left !== '') throw new Error('合言葉が入力欄に残っている');
