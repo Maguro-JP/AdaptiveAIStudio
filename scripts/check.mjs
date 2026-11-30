@@ -24,6 +24,7 @@ import { lookTreeOrEmpty } from './git-tree.mjs';
 import { treeMoved } from './pushed-tree.mjs';
 import { findBrowser } from './find-browser.mjs';
 import { installHooks } from './hooks.mjs';
+import { startFakeGithub } from './fake-github.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -135,6 +136,9 @@ async function sweep() {
     ].join('\n') + '\n');
   }
 
+  // 画面で GitHub を繋ぐと、押した答えを返すために一度名乗りに行く。本物へ出ないよう、手元の偽の GitHub に向ける
+  // （通すトークンは、sweep が欄に入れる偽の値）
+  const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' });
   const port = await freePort();
   const ui = spawn(process.execPath, [
     '--experimental-strip-types', '--no-warnings', join(root, 'src', 'cli', 'ui.ts'),
@@ -148,6 +152,7 @@ async function sweep() {
       AAS_UI_PORT: String(port),
       // 画面を開かない。開けても、この場では見る人がいない。
       AAS_UI_NO_OPEN: '1',
+      AAS_GITHUB_MCP_URL: fakeGithub.url,
     },
   });
   let log = '';
@@ -177,6 +182,7 @@ async function sweep() {
       join(root, 'scripts', 'sweep.mjs'), `http://127.0.0.1:${port}/`, '--no-model',
     ], { ...process.env, AAS_SWEEP_BROWSER: ready.browser });
   } finally {
+    await fakeGithub.close();
     ui.kill('SIGKILL');
   }
 }

@@ -994,7 +994,7 @@ async function loadMcp() {
 
   if (!d.servers?.length) {
     box.append(Object.assign(document.createElement('div'),
-      { className: 'empty', textContent: 'まだ繋いでいません。上で GitHub の合言葉を入れて「繋ぐ」を押してください。' }));
+      { className: 'empty', textContent: 'まだ繋いでいません。上で GitHub のトークンを入れて「繋ぐ」を押してください。' }));
     return;
   }
   for (const s of d.servers) {
@@ -1006,8 +1006,8 @@ async function loadMcp() {
     const v = document.createElement('span');
     const state = !s.enabled ? '切ってあります'
       : !s.canRun ? `その命令がありません: ${s.command.split(' ')[0]}`
-      : s.running ? `つながっています（道具 ${s.tools} 件）`
-      : s.tried ? `つながりませんでした: ${s.failure ?? '理由は不明'}`
+      : s.running ? `つながっています（ツール ${s.tools} 件）`
+      : s.tried ? `つながりませんでした: ${s.failure ?? '理由は不明'}${s.hint ? `（${s.hint}）` : ''}`
       : '次の依頼のときに立ち上がります';
     const secrets = (s.secrets ?? []).map((x) => `${x.name}: ${x.set ? 'あり' : 'まだ'}`).join(' / ');
     v.textContent = secrets ? `${state}  ｜  ${secrets}` : state;
@@ -1015,6 +1015,44 @@ async function loadMcp() {
     row.append(k, v);
     box.append(row);
   }
+}
+
+/**
+ * 最後に押した札と、その答え。札を描き直すときに、その札の中（押したボタンのすぐ下）に出す。
+ * 答えは札の並びの下（#ghNote）にだけ出していたので、上のほうの札で押すと、答えが画面の外に出て、押しても何も起きないように見えた。
+ */
+let mcpAnswer = null;
+function setMcpAnswer(id, text, good = false) {
+  mcpAnswer = { id, text, good };
+  $('ghNote').className = good ? 'repairs good' : 'repairs';
+  $('ghNote').textContent = text;
+}
+
+/**
+ * 「繋ぐ」を押した答え。繋がったか、なぜ駄目か、次に何をするかを言う。
+ *
+ * トークンが足りないのに「次の依頼のときから使えます」と添えていた（足りない・使える、が同じ答えに並んだ）。
+ * 試した結果（test）が返っていれば、それを先に言う。値（トークン）は、ここには来ない。
+ */
+function connectAnswer(name, body) {
+  const missing = body.missing ?? [];
+  const lines = [];
+  if (missing.length > 0) {
+    lines.push(`${name} は、まだ使えません。${missing.map((m) => `${m.about}（${m.env}）`).join('・')}を上の欄に入れて、もう一度「繋ぐ」を押してください。`);
+  } else if (body.test?.ok) {
+    lines.push(body.test.remote
+      ? `${name} につながりました（ツール ${body.test.tools} 件）。次の依頼から使えます。`
+      : `${name} のツールを起こせました（${body.test.tools} 件）。トークンが通るかは、最初に使うときに分かります。`);
+  } else if (body.test) {
+    lines.push(`${name} につながりませんでした: ${body.test.failure ?? '理由は不明'}`);
+    if (body.test.hint) lines.push(body.test.hint);
+  }
+  lines.push(`設定に書きました: ${body.path}`);
+  lines.push(...(body.notes ?? []));
+  // 起こせなかったと言われたら、そう出す（読んでいなかったので、繋がらないのに「使えます」と言っていた）
+  if (body.note) lines.push(body.note);
+  else if (missing.length === 0 && !body.test) lines.push('次の依頼のときから使えます。');
+  return lines.join('\n');
 }
 
 /**
@@ -1062,7 +1100,9 @@ async function loadMcpCatalog() {
     if (e.needsNpx) tags.push(['npm が要る', 'warn']);
     if (e.unverified) tags.push(['繋ぎ先は未確認', 'warn']);
     if (e.retired) tags.push(['廃止', 'bad']);
-    if (e.connected) tags.push(['繋いであります', 'good']);
+    // トークンが入っていないものを「繋いであります」と言わない（設定には書いてあるが、まだ使えない）
+    const lacking = (e.secrets ?? []).some((sec) => !sec.set);
+    if (e.connected) tags.push(lacking ? ['トークンがまだ', 'warn'] : ['繋いであります', 'good']);
     for (const [text, cls] of tags) {
       head.append(Object.assign(document.createElement('span'), { className: `tag ${cls}`, textContent: text }));
     }
@@ -1086,34 +1126,51 @@ async function loadMcpCatalog() {
       row.append(name, input);
       card.append(row);
       if (sec.where) {
-        card.append(Object.assign(document.createElement('div'),
-          { className: 'dim mono', textContent: sec.where }));
+        // 作る頁は、押して開けるようにする（字で出していただけなので、打ち直すか写すしかなかった）。行き先はカタログに書いた https だけ
+        const where = document.createElement('div');
+        where.className = 'dim mcp-where';
+        if (/^https:\/\//.test(sec.where)) {
+          // 見出しには行き先の名前を出す（どの相手の頁でも同じ文にすると、開く前にどこへ行くのか分からない）
+          const link = Object.assign(document.createElement('a'),
+            { href: sec.where, target: '_blank', rel: 'noopener noreferrer', textContent: `作る頁を開く（${new URL(sec.where).host}）` });
+          where.append(link, Object.assign(document.createElement('span'), { className: 'mono', textContent: `  ${sec.where}` }));
+        } else {
+          where.className = 'dim mono';
+          where.textContent = sec.where;
+        }
+        card.append(where);
+      }
+      // 作り方と、要る権限。入れる前に読めるように、欄のすぐ下に出す
+      if (sec.hint) {
+        card.append(Object.assign(document.createElement('div'), { className: 'dim mcp-hint', textContent: sec.hint }));
       }
       fields.push([sec.env, input]);
     }
 
     const bar = document.createElement('div');
     bar.className = 'btnbar';
+    const waiting = Object.assign(document.createElement('p'), { className: 'repairs mcp-answer' });
+    waiting.setAttribute('role', 'status');
     const connect = async (prefer) => {
       const secrets = {};
       for (const [env, input] of fields) if (input.value.trim()) secrets[env] = input.value.trim();
-      $('ghNote').textContent = `${e.name} に繋いでいます…`;
+      setMcpAnswer(e.id, `${e.name} に繋いで、確かめています…`);
+      waiting.textContent = '繋いで、確かめています…';
       const r = await ask('/api/mcp/connect', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: e.id, secrets, ...(prefer ? { prefer } : {}) }),
+        // verify: 押した答えに、繋がったか・なぜ駄目かを返してもらう
+        body: JSON.stringify({ id: e.id, secrets, verify: true, ...(prefer ? { prefer } : {}) }),
       }, `${e.name} に繋げませんでした`);
       // **値は画面に残さない。**入れたら消す。
       for (const [, input] of fields) input.value = '';
-      if (!r) { $('ghNote').textContent = '繋げませんでした'; return; }
+      if (!r || !r.ok) {
+        setMcpAnswer(e.id, r?.body?.error ?? '繋げませんでした');
+        waiting.textContent = mcpAnswer.text;
+        return;
+      }
       const body = r.body;
-      if (!r.ok) { $('ghNote').textContent = body.error ?? '繋げませんでした'; return; }
-      $('ghNote').textContent = [
-        `${e.name} を設定に書きました: ${body.path}`,
-        ...(body.missing ?? []).map((m) => `まだ要ります: ${m.about}（${m.env}）`),
-        ...(body.notes ?? []),
-        // 起こせなかったと言われたら、そう出す（読んでいなかったので、繋がらないのに「使えます」と言っていた）
-        ...(body.note ? [body.note] : ['次の依頼のときから使えます。']),
-      ].join('\n');
+      // 繋がったときだけ、良い知らせの色にする
+      setMcpAnswer(e.id, connectAnswer(e.name, body), body.test?.ok === true && (body.missing ?? []).length === 0);
       await loadMcpCatalog();
       await loadMcp();
     };
@@ -1146,18 +1203,24 @@ async function loadMcpCatalog() {
         if (!off1) { off.disabled = false; return; }
         // 断られたときは、外したと言わない（設定を書き換えられなかった・もう繋いでいない）。一覧は読み直す（もう外れていることがある）
         if (!off1.ok) {
-          $('ghNote').textContent = off1.body?.error ?? `${e.name} を外せませんでした`;
+          setMcpAnswer(e.id, off1.body?.error ?? `${e.name} を外せませんでした`);
           off.disabled = false;
           await loadMcpCatalog();
           return;
         }
-        $('ghNote').textContent = `${e.name} を外しました。`;
+        setMcpAnswer(e.id, `${e.name} を外しました。`);
         await loadMcpCatalog();
         await loadMcp();
       };
       bar.append(off);
     }
     card.append(bar);
+    // 押した答えは、押した札の中に出す（描き直しても残す）。押した直後の「確かめています…」もここに出る
+    card.append(waiting);
+    if (mcpAnswer?.id === e.id) {
+      waiting.textContent = mcpAnswer.text;
+      waiting.className = mcpAnswer.good ? 'repairs good mcp-answer' : 'repairs mcp-answer';
+    }
     box.append(card);
   }
 }

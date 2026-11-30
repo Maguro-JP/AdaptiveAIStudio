@@ -1202,6 +1202,13 @@ dialog.wide { width: min(46rem, 92vw); }
   border: 1px solid var(--line);
 }
 .mcp-card .field-row input { min-width: 0; }
+/* トークンを作る頁（押して開く）と、作り方・要る権限。欄のすぐ下に、小さく出す */
+.mcp-where a { color: var(--accent); }
+.mcp-hint { white-space: pre-wrap; font-size: .8rem; }
+/* 押した答えは、押した札の中に出す。空の間は場所を取らない */
+.mcp-answer:empty { display: none; }
+/* 押した答えが良い知らせのときは、注意の色にしない */
+.repairs.good { color: var(--good); }
 
 /* 元から入っているもの。繋ぐ先と混ぜない。 */
 .mcp-builtin {

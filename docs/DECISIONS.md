@@ -161,6 +161,7 @@
 - ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 - 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
 - 221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
+- GitHub 連携を入れた形で確かめ、繋いだ答えに理由と手を出す
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14494,3 +14495,22 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 移していないもの: 語の重みを評価で育てる仕組み、直前のアイデアの語を引き継ぐ連想の連鎖、外から仕組みの一文を採る採取（mechanisms）。仕組みを使う文型は、語彙に仕組みが無い間は自動で選ばれない
 - 語彙の調整: IDEAMAN の語彙 169 語のうち 2 語は、この置き場で別の意味に使う語（repo map、パネル）を含むため除いた（`test/wording.test.ts` の上限は上げない決まりに従う）
 - 触る場所: `src/agent/ideas.ts`・`src/agent/idea-lexicon.ts`（新規）、`src/harness/idle-modes.ts`、`src/core/session.ts`、`test/agent-ideas.test.ts`（新規。main では `test/ideas.test.ts`。取り込みで、拡張機能の試験と名前が重なったので変えた）、`docs/INITIATIVE.md`
+
+## 2026-11-30  GitHub 連携を入れた形で確かめ、繋いだ答えに理由と手を出す
+
+- 決めたこと: 入れた形で GitHub 連携を確かめる物差しを足す（`scripts/check-github.mjs`、項目は `checks/github.ids`、足すだけ）。CI は入力 `github` で、setup.exe を Windows に入れて回す。本物の GitHub とトークンは使わず、手元（127.0.0.1）に立てた偽の GitHub（`scripts/fake-github.mjs`）と偽のモデルを相手にする
+- 理由: 画面に口は在ったが、入れた形で繋いで何かをする確かめが 1 つも無かった。初めての人として歩くと、トークンの種類と権限が書いていない、トークンなしで押しても「次の依頼のときから使えます」と出る、違うトークンでも同じ文で、分かるのは次に頼んだとき、繋いであっても「開いている issue は？」は雑談と読まれてツールが配られない、で止まる
+- 決めたこと: 「繋ぐ」を押した答えに、繋がったか・なぜ駄目か・次の手を出す。画面は `verify` を付けて頼み、本体は、動いているセッションが無ければ一度だけ起こして確かめて止め（`probeService`）、在ればそこへ足した結果を返す。トークンが足りないときは試さず、足りないと言う。理由（相手の言い分）から次の手を作る（`connectHint`。401・403・404・429・5xx・返事なし・外へ出られない・起こせない）
+- 決めたこと: 札に、トークンを作る頁（押して開ける。カタログに書いた https だけ）と、作り方・要る権限（`GITHUB_TOKEN_HINT`）を出す。トークンが入っていない札は「繋いであります」ではなく「トークンがまだ」と出す。同梱してある手元のサーバーには「npm が要る」と出さない
+- 決めたこと: 繋いである外のツールが持っているもの（GitHub の issue・PR・リポジトリ・ブランチ・コミット）を訊く文は、問いかけではなく作業として扱い、ツールを配る（`looksLikeChat` に繋いである名前を渡す）。繋いでいないときは今までどおり
+- 決めたこと: CI で組む setup.exe（`user-setup`）にも、release と同じく `@modelcontextprotocol/server-github` を入れる（入れていなかったので、CI の setup.exe だけ「手元で動かす」が起きない形だった）
+- AI の判断（私の推測）: 偽物は MCP の層に立てる。入れた形の本筋は遠くの MCP サーバー（`https://api.githubcopilot.com/mcp/`）で、こちらから変えられるのは住所だけ。同梱の手元のサーバーは API の向き先を `https://api.github.com` に決め打ちしていて（`dist/` を読んで確かめた）、偽の REST へ向ける口が無い。fetch を替える前置きや TLS の中継で向け直す形は、保守の止まったサーバーの中身を試すことになるので採らない
+- AI の判断（私の推測）: 繋ぎ先を替える口は環境変数 `AAS_GITHUB_MCP_URL`（`githubMcpUrl`）。トークンを載せて出る先なので、受けるのは https か loopback の http だけ。それ以外は無かったことにして、決まった繋ぎ先のまま使う
+- AI の判断（私の推測）: `verify` を付けない頼み（会話からの `connect_service`、今までの試験）は、今までどおり書くだけ。既定で試すと、トークンの立っている機械で試験が npx を起こして外へ出る
+- AI の判断（私の推測）: 手元のサーバーは、起こせたことだけを言い、トークンが通るかは最初に使うときに分かると添える（このサーバーは、起きるときにトークンを確かめない）
+- 確かめたこと: 配る形（`npm run bundle`。GitHub に繋ぐツールを入れて組んだもの）を Linux で起こし、`scripts/check-github.mjs` の全部が通った。直しを外すと、対応する試験と確かめが落ちることを見た。Windows の setup.exe では回していない（CI の入力 `github` は起こしていない）
+- 確かめた外の事実（2026-11-30）: `@modelcontextprotocol/server-github` は npm で deprecated（最新 2025.4.8、"Archived and unmaintained; no security guarantees"）、元のリポジトリは 2025-05-29 に archive。GitHub が出している `github/github-mcp-server` は MIT で保守されている（v2.3.0、2026-11-24。Windows・macOS・Linux の実行ファイルを配る。`GITHUB_HOST` で向き先を変えられる）。出どころは `docs/GITHUB.md`「繋ぐ相手のいま」
+- 選ばなかった案: 手元のサーバーを `github/github-mcp-server` に置き換える。土台の選択で、実行ファイルを 1 つ同梱に足すことになる（実行ファイルを増やさない道との兼ね合い）ので、利用者が決める。選択肢は `docs/reports/pending.md`
+- 選ばなかった案: 本体に `git push` を通す。取り返しのつかない操作として規則が止めている決まり（`src/harness/builtin-rules.ts`）は変えていない。push は自分の手か、GitHub のツール（GitHub の側へ直に書く）で行う
+- 未了: 本物のトークンで遠くの MCP サーバーに繋いだ確かめ（ツールの名前と数、Fine-grained tokens が通るか）。モデルが GitHub のツールを自分で選べるか。一人で全部やる作業者（役職を選ばない普段の頼み）は、外のツールと書く権限の両方を持つ（今までどおり。役職の決まりは情報担当に効いている）
+- 触る場所: `src/core/mcp-connect.ts`、`src/mcp/catalog.ts`、`src/core/intent.ts`、`src/core/session.ts`、`src/ui/server.ts`、`src/ui/web/app.js`、`src/ui/web/style.css`、`scripts/check-github.mjs`・`scripts/fake-github.mjs`・`checks/github.ids`（新規）、`test/github-connect.test.ts`・`test/github-checks.test.ts`（新規）、`test/intent.test.ts`、`.github/workflows/ci.yml`、`docs/GITHUB.md`（新規）

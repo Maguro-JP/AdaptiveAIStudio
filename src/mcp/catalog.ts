@@ -19,6 +19,13 @@ export interface Secret {
   about: string;
   /** どこで取るか。 */
   where?: string;
+  /**
+   * 作り方と、要る権限。人に見せる。
+   *
+   * 名前と場所だけを出していたので、初めての人は「どの種類を、どの権限で作るのか」で止まった。
+   * 権限が足りないトークンは繋ぐところまでは通り、PR を作る段で初めて 403 になる。作る前に言う。
+   */
+  hint?: string;
 }
 
 /**
@@ -95,6 +102,37 @@ export interface CatalogEntry {
   wantsRoot?: boolean;
 }
 
+/**
+ * GitHub のトークンの作り方と権限（確かめた日: 2026-11-30。出どころは docs/GITHUB.md）。
+ *
+ * 権限の名前は GitHub の画面の綴りのまま書く（訳すと、画面で探せない）。
+ */
+export const GITHUB_TOKEN_HINT = [
+  '作る場所: GitHub の Settings → Developer settings → Personal access tokens。',
+  'Fine-grained tokens なら、使うリポジトリを選び、Repository permissions の Contents・Issues・Pull requests を Read and write、Metadata を Read-only にします。読むだけなら、どれも Read-only で足ります。',
+  'Tokens (classic) なら、scope は repo（組織のチームも見るなら read:org）。',
+  '期限を付けて作り、切れたらここで入れ直します。値はパスワードと同じに扱ってください。',
+].join('\n');
+
+/**
+ * GitHub の遠くの繋ぎ先を、環境変数 `AAS_GITHUB_MCP_URL` で替える。
+ *
+ * 入れた形で「繋いで、読んで、PR を頼む」を、本物の GitHub とトークンに頼らずに確かめるための口
+ * （`scripts/check-github.mjs` が、手元に立てた偽の相手へ向ける）。
+ * トークンを載せて出る先なので、受けるのは https か、自分の機械（loopback）の http だけ。
+ * それ以外（よその機械への http・読めない綴り）は無かったことにして、決まった繋ぎ先のまま使う。
+ */
+export function githubMcpUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const given = env.AAS_GITHUB_MCP_URL?.trim();
+  if (!given) return undefined;
+  let u: URL;
+  try { u = new URL(given); } catch { return undefined; }
+  if (u.username || u.password) return undefined;
+  if (u.protocol === 'https:') return u.toString();
+  const loopback = u.hostname === 'localhost' || u.hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(u.hostname);
+  return u.protocol === 'http:' && loopback ? u.toString() : undefined;
+}
+
 const npx = (pkg: string, ...rest: string[]) => ({
   command: 'npx', args: ['-y', pkg, ...rest], needsNpx: true,
 });
@@ -114,8 +152,9 @@ export const CATALOG: CatalogEntry[] = [
     headersFrom: { Authorization: 'GITHUB_TOKEN' },
     secrets: [{
       env: 'GITHUB_TOKEN',
-      about: 'GitHub の合言葉（personal access token）',
+      about: 'GitHub のトークン（personal access token）',
       where: 'https://github.com/settings/tokens',
+      hint: GITHUB_TOKEN_HINT,
     }],
   },
   {
@@ -183,7 +222,12 @@ export const CATALOG: CatalogEntry[] = [
     about: '外へ出られない機械のときは、こちら。同梱してあれば npm も要らない',
     ...npx('@modelcontextprotocol/server-github'),
     envFrom: { GITHUB_PERSONAL_ACCESS_TOKEN: 'GITHUB_TOKEN' },
-    secrets: [{ env: 'GITHUB_TOKEN', about: 'GitHub の合言葉（personal access token）' }],
+    secrets: [{
+      env: 'GITHUB_TOKEN',
+      about: 'GitHub のトークン（personal access token）',
+      where: 'https://github.com/settings/tokens',
+      hint: GITHUB_TOKEN_HINT,
+    }],
     retired: '作り手側で止まっています（2025年に archived）。動きますが、直りません。',
   },
 ];
@@ -206,7 +250,9 @@ export function specFrom(entry: CatalogEntry, opts: { root?: string; prefer?: 'r
 } {
   const wantLocal = opts.prefer === 'local';
   if (entry.url && !wantLocal) {
-    return { url: entry.url, ...(entry.headersFrom ? { headersFrom: entry.headersFrom } : {}) };
+    // GitHub の繋ぎ先だけは、確かめの口で替えられる（`githubMcpUrl`）
+    const url = (entry.id === 'github' ? githubMcpUrl() : undefined) ?? entry.url;
+    return { url, ...(entry.headersFrom ? { headersFrom: entry.headersFrom } : {}) };
   }
   const local = entry.local;
   if (local) {

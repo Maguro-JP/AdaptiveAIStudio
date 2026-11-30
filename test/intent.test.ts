@@ -70,3 +70,26 @@ describe('合図が無いものは、作業へ倒す', () => {
     test(`「${q}」は問い`, () => assert.equal(looksLikeChat(q), true));
   }
 });
+
+/**
+ * GitHub を繋いであるのに「開いている issue は？」を雑談と読んでいた。雑談にはツールを渡さないので、
+ * モデルは GitHub を見ずに、それらしい答えを作る。繋いであるときだけ、作業の側に倒す。
+ */
+describe('繋いである外のツールが持っているものを訊く文', () => {
+  const asks = ['開いている issue は？', '私のリポジトリは？', 'PR は？', 'GitHub のプルリクを教えて', 'main のブランチは？'];
+  for (const q of asks) {
+    test(`GitHub を繋いであれば作業:「${q}」`, () => {
+      assert.equal(looksLikeChat(q, { services: ['github'] }), false);
+      assert.equal(looksLikeChat(q, { services: ['github-local'] }), false);
+    });
+    test(`繋いでいなければ今までどおり問いかけ:「${q}」`, () => {
+      assert.equal(looksLikeChat(q), true);
+      assert.equal(looksLikeChat(q, { services: [] }), true);
+      assert.equal(looksLikeChat(q, { services: ['playwright'] }), true);
+    });
+  }
+  test('繋いであっても、関係の無い問いは問いかけのまま', () => {
+    assert.equal(looksLikeChat('明日の天気は？', { services: ['github'] }), true);
+    assert.equal(looksLikeChat('express って何？', { services: ['github'] }), true);
+  });
+});
