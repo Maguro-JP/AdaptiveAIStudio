@@ -75,6 +75,16 @@ on:
         description: 'setup.exe を Windows に入れ、画面から本物のモデルにコードの課題（checks/code.json の全部）を頼み、出来たコードを判定で動かして、コードを書く力を数字で見る（scripts/check-code.mjs）。これだけを回す'
         type: boolean
         default: false
+      code_model:
+        description: 'code と一緒に使う。物差しを回すモデル（どの大きさからコードの作業がまともに通るかを比べる。docs/CODING.md）。default は、画面のボタンで取る既定のモデル'
+        type: choice
+        options: [default, Qwen3-0.6B, Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-9B]
+        default: default
+      code_runs:
+        description: 'code と一緒に使う。全部の課題を回す回数（課題ごとの通った回数の表が出る）'
+        type: choice
+        options: ['1', '3']
+        default: '1'
       blocks:
         description: 'setup.exe を Windows に入れ、ブロックでつくる画面を押して FizzBuzz と傘の手順を組み、動かした結果を見る（scripts/check-blocks.mjs の全部）。これだけを回す'
         type: boolean
@@ -389,7 +399,7 @@ jobs:
     if: inputs.code
     needs: user-setup
     runs-on: windows-latest
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -405,9 +415,18 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
       - name: 画面を押す部品を入れる
         run: npm i --no-save --no-audit --no-fund playwright-core
+      # モデルを指名したときだけ、そのモデルを取ってきて、そのモデル 1 つだけで回す（check-code の --model-file）
+      - name: 指名されたモデルを置く
+        if: inputs.code_model != 'default'
+        shell: pwsh
+        run: |
+          $name = '${{ inputs.code_model }}'
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\code-model" | Out-Null
+          curl.exe -fL --retry 3 -o "$env:RUNNER_TEMP\code-model\$name-Q4_K_M.gguf" "https://huggingface.co/unsloth/$name-GGUF/resolve/main/$name-Q4_K_M.gguf"
+          Add-Content $env:GITHUB_ENV "AAS_CODE_MODEL_FILE=$env:RUNNER_TEMP\code-model\$name-Q4_K_M.gguf"
       - name: 入れた形で、コードの課題が通るか
         shell: pwsh
-        run: node scripts/check-code.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4180 --work "$env:RUNNER_TEMP\code" --shots shots --out shots/code.json
+        run: node scripts/check-code.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4180 --work "$env:RUNNER_TEMP\code" --shots shots --out shots/code.json --runs ${{ inputs.code_runs || '1' }}
       - name: 本体の記録を写す
         if: always()
         shell: pwsh

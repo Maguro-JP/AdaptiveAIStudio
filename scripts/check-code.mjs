@@ -7,17 +7,22 @@
  *
  *   node scripts/check-code.mjs --start "<起こす命令>" --port <口> [--work <作業場>] [--shots <dir>] [--out <結果の json>]
  *     [--list <自分の一覧.json>] [--minutes <1 つの課題を待つ分。既定 20>]
+ *     [--model-file <.gguf の場所>] [--runs <全部の課題を回す回数。既定 1>]
+ *
+ * --model-file（または環境変数 AAS_CODE_MODEL_FILE）は、そのモデル 1 つだけで回す（モデルごとの力を比べるため）。
+ * 保存先を、そのファイルだけを置いたフォルダに向けて本体を起こす（AAS_MODELS_DIR。元のファイルは動かさない。固いリンクか写し）。
+ * --runs は、全部の課題をその回数だけ回し、最後に課題ごとの通った回数の表（== 表 <id>: k/n）を出す。課題は減らさない。
  *
  * 1 行ずつ「== PASS <id>: …」「== FAIL <id>: …」を出し、最後に「== 結果: n/m」。1 つでも落ちたら 1 で終わる。
  * 数字の読み方と、大きいモデルの使い方は docs/CODING.md。
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve, dirname } from 'node:path';
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { findAppBrowser } from '../src/core/app-window.ts';
-import { judgeCode, prepare, readChecks, summary } from './code-judge.mjs';
+import { judgeCode, prepare, readChecks, summary, table } from './code-judge.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -27,9 +32,11 @@ const port = Number(opt('--port') ?? 4180);
 const shots = opt('--shots');
 const out = opt('--out');
 const minutes = Number(opt('--minutes') ?? 20);
+const runs = Math.max(1, Math.floor(Number(opt('--runs') ?? 1)) || 1);
+const modelFile = opt('--model-file') ?? (process.env.AAS_CODE_MODEL_FILE || undefined);
 const work = resolve(opt('--work') ?? join(tmpdir(), `aas-code-check-${Date.now()}`));
 if (!start) {
-  console.error('使い方: node scripts/check-code.mjs --start "<起こす命令>" --port <口> [--work <作業場>] [--shots <dir>] [--out <結果の json>] [--list <一覧>] [--minutes <分>]');
+  console.error('使い方: node scripts/check-code.mjs --start "<起こす命令>" --port <口> [--work <作業場>] [--shots <dir>] [--out <結果の json>] [--list <一覧>] [--minutes <分>] [--model-file <.gguf>] [--runs <回数>]');
   process.exit(2);
 }
 mkdirSync(work, { recursive: true });
@@ -42,7 +49,20 @@ if (own) checks.push(...readChecks(readFileSync(own, 'utf8')).map((c) => ({ ...c
 const say = (s) => console.log(`[${new Date().toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo' })}] ${s}`);
 const api = (p, init) => fetch(`http://127.0.0.1:${port}${p}`, { signal: AbortSignal.timeout(30_000), ...init }).then((r) => r.json()).catch(() => ({}));
 
-const app = spawn(start, { shell: true, stdio: 'inherit', detached: process.platform !== 'win32', env: { ...process.env, AAS_UI_PORT: String(port), AAS_UI_NO_OPEN: '1' } });
+/** 指名されたモデル 1 つだけを置いたフォルダを作る（元のファイルは動かさない）。 */
+function onlyModel(file) {
+  const src = resolve(file);
+  if (!existsSync(src)) { console.error(`モデルのファイルがありません: ${src}`); process.exit(2); }
+  const dir = join(work, 'only-model');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, basename(src));
+  try { linkSync(src, dest); } catch { copyFileSync(src, dest); }
+  return dir;
+}
+const modelsDir = modelFile ? onlyModel(modelFile) : undefined;
+
+const app = spawn(start, { shell: true, stdio: 'inherit', detached: process.platform !== 'win32', env: { ...process.env, AAS_UI_PORT: String(port), AAS_UI_NO_OPEN: '1', ...(modelsDir ? { AAS_MODELS_DIR: modelsDir } : {}) } });
 function stopAll() {
   try {
     if (process.platform === 'win32') execFileSync('taskkill', ['/T', '/F', '/PID', String(app.pid)], { stdio: 'ignore' });
@@ -114,13 +134,16 @@ try {
     await new Promise((r) => setTimeout(r, 5000));
   }
   const coding = await api('/api/coding');
-  say(`話せる状態です。作業場: ${work}${coding.line ? `、コードの作業: ${coding.line}` : ''}`);
+  say(`話せる状態です。作業場: ${work}${modelFile ? `、モデル: ${basename(modelFile)}` : ''}${coding.line ? `、コードの作業: ${coding.line}` : ''}`);
 
-  for (const c of checks) {
+  // 全部の課題を、決めた回数だけ回す（課題は減らさない）
+  const todo = Array.from({ length: runs }, (_, i) => checks.map((c) => ({ c, run: i + 1 }))).flat();
+  for (const { c, run } of todo) {
     const t0 = Date.now();
     let verdict;
+    const nth = runs > 1 ? `（${run} 回目）` : '';
     try {
-      const dir = join(work, c.id.replace(/[^\w-]/g, '_'));
+      const dir = join(work, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}`);
       prepare(dir, c);
       await api('/api/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workRoot: dir }) });
       const { answer, timedOut } = await askOnScreen(page, c.ask);
@@ -130,9 +153,9 @@ try {
       verdict = { ok: false, why: `確かめの途中で落ちました: ${e.message}`, answer: '' };
     }
     if (!verdict.ok) failed += 1;
-    if (shots) await page.screenshot({ path: join(shots, `${c.id.replace(/[^\w-]/g, '_')}.png`) }).catch(() => undefined);
-    results.push({ id: c.id, ask: c.ask, ok: verdict.ok, why: verdict.why, answer: verdict.answer, seconds: Math.round((Date.now() - t0) / 1000) });
-    console.log(`== ${verdict.ok ? 'PASS' : 'FAIL'} ${c.id}: ${verdict.why}（${results.at(-1).seconds} 秒）／ 答え: ${String(verdict.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
+    if (shots) await page.screenshot({ path: join(shots, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}.png`) }).catch(() => undefined);
+    results.push({ id: c.id, run, ...(modelFile ? { model: basename(modelFile) } : {}), ask: c.ask, ok: verdict.ok, why: verdict.why, answer: verdict.answer, seconds: Math.round((Date.now() - t0) / 1000) });
+    console.log(`== ${verdict.ok ? 'PASS' : 'FAIL'} ${c.id}${nth}: ${verdict.why}（${results.at(-1).seconds} 秒）／ 答え: ${String(verdict.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 } catch (e) {
   console.log(`== FAIL 起動: ${e.message}`);
@@ -142,6 +165,7 @@ try {
   await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined);
   stopAll();
 }
-console.log(summary(results, checks.length));
+if (runs > 1) for (const line of table(results, checks.map((c) => c.id), runs)) console.log(line);
+console.log(summary(results, checks.length * runs));
 if (out) writeFileSync(out, JSON.stringify(results, null, 2));
 process.exit(failed > 0 ? 1 : 0);

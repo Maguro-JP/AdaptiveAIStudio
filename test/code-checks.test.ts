@@ -9,7 +9,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型の無い .mjs
-import { judgeCode, prepare, putFiles, readChecks, summary, JUDGE_FILE } from '../scripts/code-judge.mjs';
+import { judgeCode, prepare, putFiles, readChecks, summary, table, JUDGE_FILE } from '../scripts/code-judge.mjs';
 
 interface Check { id: string; ask: string; setup?: { file: string; content: string }[]; judge: string; solution: { file: string; content: string }[] }
 
@@ -40,7 +40,8 @@ describe('物差しは足すだけ', () => {
     for (const flag of ['--only', '--skip', '--exclude', 'skip:', 'todo:']) assert.equal(src.includes(flag), false, flag);
   });
   test('check-code は一覧の全部を回し、判定は code-judge に任せる', () => {
-    assert.match(src, /for \(const c of checks\)/);
+    assert.match(src, /checks\.map\(\(c\) => \(\{ c, run: i \+ 1 \}\)\)/);
+    assert.match(src, /for \(const \{ c, run \} of todo\)/);
     assert.match(src, /judgeCode\(dir, c\)/);
   });
 });
@@ -110,6 +111,16 @@ describe('判定（動かした結果で見る）', () => {
   test('数字の 1 行', () => {
     assert.equal(summary([{ ok: true }, { ok: false }, { ok: true }], 10), '== 結果: 2/10');
   });
+  test('何回か回したときの表: 課題ごとに、通った回数 / 回すと決めた回数', () => {
+    const rs = [{ id: 'a', ok: true }, { id: 'b', ok: false }, { id: 'a', ok: true }, { id: 'b', ok: true }, { id: 'a', ok: false }];
+    assert.deepEqual(table(rs, ['a', 'b', 'c'], 3), ['== 表 a: 2/3', '== 表 b: 1/3', '== 表 c: 0/3']);
+  });
+  test('モデルを指名して回す口（--model-file）と、回数（--runs）が在る。モデルは 1 つだけを置いたフォルダで起こす', () => {
+    assert.match(src, /opt\('--model-file'\) \?\? \(process\.env\.AAS_CODE_MODEL_FILE/);
+    assert.match(src, /AAS_MODELS_DIR: modelsDir/);
+    assert.match(src, /opt\('--runs'\)/);
+    assert.match(src, /summary\(results, checks\.length \* runs\)/);
+  });
   test('形の違う一覧は読まない', () => {
     assert.throws(() => readChecks(JSON.stringify({ checks: [{ id: 'a', ask: 'b' }] })), /課題の形/);
   });
@@ -125,6 +136,14 @@ describe('CI', () => {
     assert.match(job, /runs-on: windows-latest/);
     assert.match(job, /AdaptiveAIStudio-Setup\.exe/);
     assert.match(job, /scripts\/check-code\.mjs --start "wscript\.exe/);
+  });
+  test('CI でモデルを指名して回せる（入力 code_model）。指名したときだけ取ってきて、そのモデル 1 つで回す。回数（code_runs）も渡す', () => {
+    assert.match(ci, /^ {6}code_model:\n(?: {8}.*\n)*? {8}options: \[default, Qwen3-0\.6B, Qwen3\.5-2B, Qwen3\.5-4B, Qwen3\.5-9B\]/m);
+    const job = /^ {2}code:\n([\s\S]*?)(?=^ {2}\S)/m.exec(ci)?.[1] ?? '';
+    assert.match(job, /if: inputs\.code_model != 'default'/);
+    assert.match(job, /AAS_CODE_MODEL_FILE=/);
+    assert.match(job, /huggingface\.co\/unsloth\/\$name-GGUF\/resolve\/main\/\$name-Q4_K_M\.gguf/);
+    assert.match(job, /--runs \$\{\{ inputs\.code_runs \|\| '1' \}\}/);
   });
   test('code を選んだときは、ほかのジョブを回さず、setup.exe は組む', () => {
     assert.match(ci, /inputs\.user \|\| inputs\.work \|\| inputs\.code/);

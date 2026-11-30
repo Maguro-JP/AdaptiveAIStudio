@@ -64,6 +64,14 @@ export function readChecks(json) {
   return list;
 }
 
+/**
+ * 課題ごとの通った回数の表（`== 表 <id>: k/n`）。何回か回したときに出す。
+ * 回していない回（途中で落ちた）は、通っていないものとして数える（分母は回すと決めた回数）。
+ */
+export function table(results, ids, runs) {
+  return ids.map((id) => `== 表 ${id}: ${results.filter((r) => r.id === id && r.ok).length}/${runs}`);
+}
+
 /** 数字の 1 行（`== 結果: n/m`）。 */
 export function summary(results, total) {
   return `== 結果: ${results.filter((r) => r.ok).length}/${total}`;
