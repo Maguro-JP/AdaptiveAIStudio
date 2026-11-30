@@ -78,6 +78,12 @@ async function approveShown(page) {
   }
 }
 
+/** 本体が、これだけ続けて応えなければ、落ちたものとして扱う（3 秒おきに訊く）。 */
+const APP_GONE_AFTER = 10;
+class AppGone extends Error {
+  constructor() { super('本体が応えなくなりました（落ちたか、外から終了されました）'); }
+}
+
 /** 送って、手が空くまで待ち、その会話の最後の答えを返す。 */
 async function askOnScreen(page, text) {
   await api('/api/conversations', { method: 'POST' });
@@ -89,10 +95,14 @@ async function askOnScreen(page, text) {
   const until = Date.now() + minutes * 60_000;
   let timedOut = false;
   await page.waitForTimeout(3000);
+  let silent = 0;
   for (;;) {
     await approveShown(page);
     const s = await api('/api/approvals');
     if (s.busy === false && !s.planning) break;
+    // 本体が応えなくなったら、時間切れまで待たない（落ちた本体を、課題ごとに何分も待っていた）
+    silent = s.busy === undefined ? silent + 1 : 0;
+    if (silent >= APP_GONE_AFTER) throw new AppGone();
     if (Date.now() > until) { timedOut = true; break; }
     await page.waitForTimeout(3000);
   }
@@ -111,6 +121,7 @@ async function askOnScreen(page, text) {
 const results = [];
 let browser;
 let failed = 0;
+let gone = false;
 try {
   say(`起こします: ${start}`);
   for (let i = 0; ; i += 1) {
@@ -142,6 +153,13 @@ try {
     const t0 = Date.now();
     let verdict;
     const nth = runs > 1 ? `（${run} 回目）` : '';
+    // 本体が落ちたあとの課題は、待たずに落とす（通ったことにはしない。数にも入れる）
+    if (gone) {
+      failed += 1;
+      results.push({ id: c.id, run, ask: c.ask, ok: false, why: '本体が落ちていたので、頼めませんでした', answer: '', seconds: 0 });
+      console.log(`== FAIL ${c.id}${nth}: 本体が落ちていたので、頼めませんでした`);
+      continue;
+    }
     try {
       const dir = join(work, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}`);
       prepare(dir, c);
@@ -150,6 +168,7 @@ try {
       verdict = { ...judgeCode(dir, c), answer };
       if (timedOut) verdict.why += `（${minutes} 分で止めました）`;
     } catch (e) {
+      if (e instanceof AppGone) gone = true;
       verdict = { ok: false, why: `確かめの途中で落ちました: ${e.message}`, answer: '' };
     }
     if (!verdict.ok) failed += 1;

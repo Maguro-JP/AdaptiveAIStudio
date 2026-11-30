@@ -2445,6 +2445,8 @@ export class UiServer {
       // 「終了」は必ず効く。作業中なら、承認待ちを拒否で解き、作業と子の処理を止めてから終わる
       // （作業中に 409 で断ると、承認待ちのまま終われなかった。記録の書き出しは stop() が行う）
       const busy = (session && this.#busyNow(session)) || this.#prep > 0 || this.#queue.length > 0;
+      // 誰が終了を頼んだかを記録に残す（作業の途中で本体が止まったとき、画面からか・別のプログラムからかを後から言えるように）
+      this.broadcast({ type: 'log', level: 'info', text: `終了を頼まれました（${String(req.headers['user-agent'] ?? '名乗りなし').slice(0, 80)}）` });
       if (busy) {
         this.#cancelAll();
         this.broadcast({ type: 'log', level: 'warn', text: '作業中の依頼を止めて終了します' });
