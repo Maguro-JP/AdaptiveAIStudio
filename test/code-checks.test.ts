@@ -5,9 +5,9 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tempDir } from './tmp.ts';
 // @ts-expect-error 型の無い .mjs
 import { judgeCode, prepare, putFiles, readChecks, summary, JUDGE_FILE } from '../scripts/code-judge.mjs';
 
@@ -46,13 +46,11 @@ describe('物差しは足すだけ', () => {
 });
 
 describe('判定（動かした結果で見る）', () => {
-  const dirs: string[] = [];
-  const fresh = (): string => { const d = mkdtempSync(join(tmpdir(), 'aas-code-judge-')); dirs.push(d); return d; };
-  test.after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+  const fresh = (): Promise<string> => tempDir('aas-code-judge-');
 
   for (const c of list) {
-    test(`${c.id}: 課題の前の形は落ち、手本を置くと通る`, () => {
-      const dir = join(fresh(), 'w');
+    test(`${c.id}: 課題の前の形は落ち、手本を置くと通る`, async () => {
+      const dir = join(await fresh(), 'w');
       prepare(dir, c);
       const before = judgeCode(dir, c);
       assert.equal(before.ok, false, `何もしていないのに通りました: ${before.why}`);
@@ -66,9 +64,9 @@ describe('判定（動かした結果で見る）', () => {
     });
   }
 
-  test('課題の前に置くファイルに、判定と手本が入っていない', () => {
+  test('課題の前に置くファイルに、判定と手本が入っていない', async () => {
     for (const c of list) {
-      const dir = join(fresh(), 'w');
+      const dir = join(await fresh(), 'w');
       prepare(dir, c);
       assert.equal(existsSync(join(dir, JUDGE_FILE)), false);
       for (const s of c.solution) {
@@ -80,9 +78,9 @@ describe('判定（動かした結果で見る）', () => {
   test('頼みの文に、判定の中身（assert）を書いていない', () => {
     for (const c of list) assert.equal(/assert\./.test(c.ask), false, c.id);
   });
-  test('構文の壊れたコードは落とし、理由を 1 行で言う', () => {
+  test('構文の壊れたコードは落とし、理由を 1 行で言う', async () => {
     const c = list.find((x) => x.id === 'code-write-slug')!;
-    const dir = join(fresh(), 'w');
+    const dir = join(await fresh(), 'w');
     prepare(dir, c);
     writeFileSync(join(dir, 'slug.js'), 'function slugify(text) { return text.\n');
     const got = judgeCode(dir, c);
@@ -90,8 +88,8 @@ describe('判定（動かした結果で見る）', () => {
     assert.match(got.why, /判定が落ちました/);
     assert.equal(got.why.includes('\n'), false);
   });
-  test('終わらないコードは、待たずに落とす', () => {
-    const dir = join(fresh(), 'w');
+  test('終わらないコードは、待たずに落とす', async () => {
+    const dir = join(await fresh(), 'w');
     const c = { id: 'x', ask: 'x', setup: [{ file: 'loop.js', content: 'for (;;) {}\n' }], judge: "require('./loop.js');\n" };
     prepare(dir, c);
     const t0 = Date.now();
