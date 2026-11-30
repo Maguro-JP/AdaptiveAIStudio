@@ -9,9 +9,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型の無い .mjs
-import { judgeCode, prepare, putFiles, readChecks, summary, table, JUDGE_FILE } from '../scripts/code-judge.mjs';
+import { judgeCode, prepare, putFiles, readChecks, summary, table, groupCounts, ANSWER_FILE, JUDGE_FILE } from '../scripts/code-judge.mjs';
 
-interface Check { id: string; ask: string; setup?: { file: string; content: string }[]; judge: string; solution: { file: string; content: string }[] }
+interface Check { id: string; group: string; ask: string; setup?: { file: string; content: string }[]; judge: string; solution: { file: string; content: string }[] }
 
 const root = join(import.meta.dirname, '..');
 const text = readFileSync(join(root, 'checks', 'code.json'), 'utf8');
@@ -123,6 +123,49 @@ describe('判定（動かした結果で見る）', () => {
   });
   test('形の違う一覧は読まない', () => {
     assert.throws(() => readChecks(JSON.stringify({ checks: [{ id: 'a', ask: 'b' }] })), /課題の形/);
+    assert.throws(() => readChecks(JSON.stringify({ checks: [{ id: 'a', ask: 'b', judge: 'c' }] })), /課題の組/);
+    assert.equal(readChecks(JSON.stringify({ checks: [{ id: 'a', ask: 'b', judge: 'c' }] }), 'narrow')[0].group, 'narrow');
+  });
+});
+
+describe('2 組（狭く切った 1 つの仕事・何手も続く作業）', () => {
+  test('どの課題も、narrow か multi のどちらかに入っている。どちらの組にも 4 個以上ある', () => {
+    for (const c of list) assert.ok(c.group === 'narrow' || c.group === 'multi', c.id);
+    assert.ok(list.filter((c) => c.group === 'narrow').length >= 4);
+    assert.ok(list.filter((c) => c.group === 'multi').length >= 4);
+  });
+  test('multi の課題は、前に置くファイルが在る（読む → 直す の作業）。2 つ以上のファイルにまたがるものが 3 個以上ある', () => {
+    const multi = list.filter((c) => c.group === 'multi');
+    for (const c of multi) assert.ok((c.setup ?? []).length >= 1, c.id);
+    assert.ok(multi.filter((c) => (c.setup ?? []).length >= 2).length >= 3);
+  });
+  test('組ごとの通った数: 分母は、その組の課題の数 × 回すと決めた回数', () => {
+    const checks = [{ id: 'a', group: 'narrow' }, { id: 'b', group: 'narrow' }, { id: 'c', group: 'multi' }];
+    const rs = [{ id: 'a', ok: true }, { id: 'b', ok: false }, { id: 'c', ok: true }, { id: 'a', ok: true }];
+    assert.deepEqual(groupCounts(rs, checks, 2), { narrow: { passed: 2, total: 4 }, multi: { passed: 1, total: 2 } });
+  });
+  test('check-code は、答えを作業場に置いてから判定し、組ごとの数と段を出す', () => {
+    assert.match(src, /writeFileSync\(join\(dir, ANSWER_FILE\)/);
+    assert.ok(src.indexOf('writeFileSync(join(dir, ANSWER_FILE)') < src.indexOf('judgeCode(dir, c)'));
+    assert.match(src, /== 組 narrow/);
+    assert.match(src, /== 組 multi/);
+    assert.match(src, /== 段: \$\{CODING_TIER_LABEL\[tierOf\(counts\.narrow, counts\.multi\)\]\}/);
+    assert.equal(ANSWER_FILE, 'aas-answer.txt');
+  });
+  test('答えの文を見る課題: 形の崩れた答え（囲み・余分な言葉）は落とす', async () => {
+    const put = async (id: string, answer: string) => {
+      const c = list.find((x) => x.id === id)!;
+      const dir = join(await tempDir('aas-code-answer-'), 'w');
+      prepare(dir, c);
+      writeFileSync(join(dir, ANSWER_FILE), answer);
+      return judgeCode(dir, c).ok;
+    };
+    assert.equal(await put('say-json', '{"name":"Aoi","age":31,"tags":["a","b"]}'), true);
+    assert.equal(await put('say-json', '```json\n{"name":"Aoi","age":31,"tags":["a","b"]}\n```'), false);
+    assert.equal(await put('say-json', 'こちらです: {"name":"Aoi","age":31,"tags":["a","b"]}'), false);
+    assert.equal(await put('say-classify', ' Bug。'), true);
+    assert.equal(await put('say-classify', 'これは bug です'), false);
+    assert.equal(await put('say-summary', '小太郎は毎朝起きて鳩を追いかけます。そのあと眠ります。'), false);
   });
 });
 

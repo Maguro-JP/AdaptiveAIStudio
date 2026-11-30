@@ -8,3 +8,7 @@ code-read-and-add
 code-json-config
 code-cli-sum
 code-async-retry
+say-classify
+say-json
+say-summary
+code-multi-rename

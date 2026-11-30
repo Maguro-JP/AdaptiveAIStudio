@@ -11,6 +11,12 @@ import { dirname, join } from 'node:path';
 /** 判定のファイルの名前。課題のファイルとぶつからない名前にする。 */
 export const JUDGE_FILE = 'aas-judge.cjs';
 
+/** 答えの文を置くファイルの名前（答えの文を見る課題の判定が読む）。 */
+export const ANSWER_FILE = 'aas-answer.txt';
+
+/** 課題の組。narrow: 狭く切った 1 つの仕事。multi: 何手も続く・複数のファイルにまたがる作業。 */
+export const GROUPS = ['narrow', 'multi'];
+
 /** 判定を待つ上限（ミリ秒）。終わらないコード（無限ループ）は落とす。 */
 export const JUDGE_TIMEOUT_MS = 20_000;
 
@@ -55,11 +61,16 @@ export function judgeCode(dir, check, node = process.execPath) {
   }
 }
 
-/** 一覧を読んで、形を確かめる（id・頼み・判定が在る）。 */
-export function readChecks(json) {
+/**
+ * 一覧を読んで、形を確かめる（id・頼み・判定・組が在る）。
+ * `fallbackGroup` は、組の書いていない課題の組（その回だけ足す自分の一覧のため。既定の一覧には渡さない）。
+ */
+export function readChecks(json, fallbackGroup) {
   const list = JSON.parse(json).checks;
   for (const c of list) {
+    if (fallbackGroup && c.group === undefined) c.group = fallbackGroup;
     if (!c.id || !c.ask || !c.judge) throw new Error(`課題の形が違います: ${JSON.stringify(c).slice(0, 80)}`);
+    if (!GROUPS.includes(c.group)) throw new Error(`課題の組（group）が narrow でも multi でもありません: ${c.id}`);
   }
   return list;
 }
@@ -70,6 +81,19 @@ export function readChecks(json) {
  */
 export function table(results, ids, runs) {
   return ids.map((id) => `== 表 ${id}: ${results.filter((r) => r.id === id && r.ok).length}/${runs}`);
+}
+
+/**
+ * 組ごとの通った数（`{ narrow: { passed, total }, multi: { passed, total } }`）。
+ * 分母は、その組の課題の数 × 回すと決めた回数（回していない回は、通っていないものとして数える）。
+ */
+export function groupCounts(results, checks, runs = 1) {
+  const out = {};
+  for (const g of GROUPS) {
+    const ids = new Set(checks.filter((c) => c.group === g).map((c) => c.id));
+    out[g] = { passed: results.filter((r) => ids.has(r.id) && r.ok).length, total: ids.size * runs };
+  }
+  return out;
 }
 
 /** 数字の 1 行（`== 結果: n/m`）。 */

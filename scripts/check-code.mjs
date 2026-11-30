@@ -22,7 +22,8 @@ import { basename, join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { findAppBrowser } from '../src/core/app-window.ts';
-import { judgeCode, prepare, readChecks, summary, table } from './code-judge.mjs';
+import { ANSWER_FILE, groupCounts, judgeCode, prepare, readChecks, summary, table } from './code-judge.mjs';
+import { CODING_TIER_LABEL, tierOf } from '../src/runtime/coding-fitness.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -44,7 +45,7 @@ if (shots) mkdirSync(shots, { recursive: true });
 
 const checks = readChecks(readFileSync(join(here, '..', 'checks', 'code.json'), 'utf8'));
 const own = opt('--list');
-if (own) checks.push(...readChecks(readFileSync(own, 'utf8')).map((c) => ({ ...c, id: `list:${c.id}` })));
+if (own) checks.push(...readChecks(readFileSync(own, 'utf8'), 'narrow').map((c) => ({ ...c, id: `list:${c.id}` })));
 
 const say = (s) => console.log(`[${new Date().toLocaleTimeString('ja-JP', { timeZone: 'Asia/Tokyo' })}] ${s}`);
 const api = (p, init) => fetch(`http://127.0.0.1:${port}${p}`, { signal: AbortSignal.timeout(30_000), ...init }).then((r) => r.json()).catch(() => ({}));
@@ -165,6 +166,8 @@ try {
       prepare(dir, c);
       await api('/api/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workRoot: dir }) });
       const { answer, timedOut } = await askOnScreen(page, c.ask);
+      // 答えの文を見る課題のために、答えを作業場に置いてから判定する
+      writeFileSync(join(dir, ANSWER_FILE), `${String(answer).trim()}\n`);
       verdict = { ...judgeCode(dir, c), answer };
       if (timedOut) verdict.why += `（${minutes} 分で止めました）`;
     } catch (e) {
@@ -173,7 +176,7 @@ try {
     }
     if (!verdict.ok) failed += 1;
     if (shots) await page.screenshot({ path: join(shots, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}.png`) }).catch(() => undefined);
-    results.push({ id: c.id, run, ...(modelFile ? { model: basename(modelFile) } : {}), ask: c.ask, ok: verdict.ok, why: verdict.why, answer: verdict.answer, seconds: Math.round((Date.now() - t0) / 1000) });
+    results.push({ id: c.id, group: c.group, run, ...(modelFile ? { model: basename(modelFile) } : {}), ask: c.ask, ok: verdict.ok, why: verdict.why, answer: verdict.answer, seconds: Math.round((Date.now() - t0) / 1000) });
     console.log(`== ${verdict.ok ? 'PASS' : 'FAIL'} ${c.id}${nth}: ${verdict.why}（${results.at(-1).seconds} 秒）／ 答え: ${String(verdict.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 } catch (e) {
@@ -185,6 +188,11 @@ try {
   stopAll();
 }
 if (runs > 1) for (const line of table(results, checks.map((c) => c.id), runs)) console.log(line);
+// 組ごとの数と、そこから決まる段（docs/CODING.md。境の数は推測）
+const counts = groupCounts(results, checks, runs);
+console.log(`== 組 narrow（狭く切った 1 つの仕事）: ${counts.narrow.passed}/${counts.narrow.total}`);
+console.log(`== 組 multi（何手も続く作業）: ${counts.multi.passed}/${counts.multi.total}`);
+console.log(`== 段: ${CODING_TIER_LABEL[tierOf(counts.narrow, counts.multi)]}`);
 console.log(summary(results, checks.length * runs));
 if (out) writeFileSync(out, JSON.stringify(results, null, 2));
 process.exit(failed > 0 ? 1 : 0);
