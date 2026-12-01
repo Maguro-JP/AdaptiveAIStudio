@@ -196,6 +196,37 @@ describe('起動と停止', () => {
   });
 });
 
+describe('実際に開いたコンテキストウィンドウ', () => {
+  test('読んだら、計画の文脈の長さを返す（設定の希望ではなく、実際に開いた大きさ）', async () => {
+    const dir = await modelsDir(['qwen2.5-coder-32b.gguf']);
+    // 希望は 32768。狭い機械ではプランナが 2048 まで縮める。
+    // 返すのが希望の 32768 なら、この試験は落ちる（実際に開いた方を返していることの証拠）。
+    const small = { ...REFERENCE_MACHINE, vramBytes: 0, ramBytes: 8 * 1024 ** 3 };
+    const rt = runtime(dir, { desiredContext: 32768, machine: small });
+    started.push(rt);
+    const loaded = await rt.ensureLoaded('qwen2.5-coder-32b.gguf');
+    assert.equal(loaded.plan!.contextLength, 2048, '前提: プランナが縮めている');
+    assert.equal(rt.windowOf('qwen2.5-coder-32b.gguf'), 2048);
+  });
+
+  test('読んでいないものは分からない（見積もりで埋めない）', async () => {
+    const dir = await modelsDir(['a-7b.gguf']);
+    const rt = runtime(dir);
+    assert.equal(rt.windowOf('a-7b.gguf'), undefined);
+    assert.equal(rt.windowOf('無い.gguf'), undefined);
+  });
+
+  test('解放したら、もう開いていないので分からない', async () => {
+    const dir = await modelsDir(['a-7b.gguf']);
+    const rt = runtime(dir);
+    started.push(rt);
+    await rt.ensureLoaded('a-7b.gguf');
+    assert.equal(typeof rt.windowOf('a-7b.gguf'), 'number');
+    await rt.unload('a-7b.gguf');
+    assert.equal(rt.windowOf('a-7b.gguf'), undefined);
+  });
+});
+
 async function rtEnsure(rt: LlamaCppRuntime, _dir: string, ref: string) {
   return rt.ensureLoaded(ref);
 }

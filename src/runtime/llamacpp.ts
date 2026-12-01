@@ -189,6 +189,25 @@ export class LlamaCppRuntime implements LocalRuntime {
     return [...this.#running.keys()];
   }
 
+  /**
+   * 実際に開いたコンテキストウィンドウ（1 会話ぶん）。
+   *
+   * **開く側と、見積もる側が別の数字を持たない。**中で読む道（inproc）は
+   * そうしているのに、こちらは持っていなかった。上の層は設定の
+   * `desiredContext`（既定 8192）で見積もるしかなく、プランナが
+   * 機械に合わせて文脈を縮めたとき（`plan.degradations` に出る）、
+   * **見積りより狭いコンテキストウィンドウへ、見積りどおりの大きさの依頼を送り続ける。**
+   * llama-server は入らない分を黙って落とすので、返事が来ない・
+   * 途中で切れる、としてしか見えない。
+   *
+   * `--ctx-size` には会話の数ぶん（contextLength × parallel）を渡して
+   * いるので、1 会話ぶんは計画の `contextLength` そのもの。
+   * 読んでいないもの・解放したものは、分からないので undefined。
+   */
+  windowOf(ref: string): number | undefined {
+    return this.#running.get(ref)?.plan.contextLength;
+  }
+
   /** プランナが計算した実行設定。起動前に利用者へ見せるためにも使う。 */
   planFor(ref: string): Plan | undefined {
     // 書いてあるもの > 登録済みの諸元 > 名前からの推測、の順で信じる。
