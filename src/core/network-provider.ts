@@ -589,22 +589,31 @@ export class NetworkProvider implements ChatProvider {
     for (const ev of critic.events) yield ev;
     const held: ChatEvent[] = [];
     let said = '';
+    // 「JSON だけを返して」と頼まれた答えも持っておき、包み（```）を剥がしてから出す（裏の問い合わせには手を入れない）
+    const bare = !input.aux && wantsBareJson(lastUserSaid(input.messages));
+    const hold = Boolean(critic.candidate) || bare;
+    let calledTool = false;
     for await (const ev of this.#orchestrator.run(next, signal)) {
       if (ev.type === 'done') ok = true;
       else if (ev.type === 'failed') failed = true;
+      else if (ev.type === 'toolCall') calledTool = true;
       // 批評するときは、本文と終わりを持っておき、批評のあとで出す（ほかの出来事はそのまま流す）
-      if (critic.candidate && (ev.type === 'text' || ev.type === 'done')) {
+      if (hold && (ev.type === 'text' || ev.type === 'done')) {
         if (ev.type === 'text') said += ev.delta;
         held.push(ev);
         continue;
       }
       yield ev;
     }
-    if (critic.candidate) {
-      const fixed = ok && !failed && said.trim() ? await this.#critique(input, said, critic.candidate, signal) : undefined;
-      if (fixed !== undefined) {
-        yield { type: 'notice', text: '大きいモデルが答えを批評し、直した答えを出します' };
-        yield { type: 'text', delta: fixed };
+    if (hold) {
+      const fixed = critic.candidate && ok && !failed && said.trim() ? await this.#critique(input, said, critic.candidate, signal) : undefined;
+      if (fixed !== undefined) yield { type: 'notice', text: '大きいモデルが答えを批評し、直した答えを出します' };
+      // ツールを呼んだ回の本文（途中経過）は剥がさない。答えの全部が 1 つの囲みで、中身が JSON のときだけ
+      const peeled = bare && !calledTool && ok && !failed ? peelJsonFence(fixed ?? said) : undefined;
+      if (peeled !== undefined) this.#log('info', 'ネットワーク: JSON だけを頼まれたので、答えの囲み（```）を剥がして出します');
+      const out = peeled ?? fixed;
+      if (out !== undefined) {
+        yield { type: 'text', delta: out };
         for (const ev of held) if (ev.type !== 'text') yield ev;
       } else {
         for (const ev of held) yield ev;
@@ -633,6 +642,31 @@ export class NetworkProvider implements ChatProvider {
   async canSeeImages(_model: string, signal?: AbortSignal): Promise<boolean> {
     return this.#orchestrator.canSeeImages(innerCandidates(this.#inner())[0], signal);
   }
+}
+
+/**
+ * 利用者が「JSON だけを返して」と頼んだか（囲みを書かないで・JSON だけ・JSON のみ）。
+ * 小さいモデルは、そう頼まれても答えを ```json で包む（物差しの say-json で 0.6B・2B・4B が毎回落ちた。docs/CODING.md）。
+ * 言葉で見るだけ（当たらなければ何もしない）。
+ */
+export function wantsBareJson(text: string): boolean {
+  if (!/json/i.test(text)) return false;
+  const noFence = /(囲み|```|コードブロック|code ?block|フェンス|fence)[^。\n]{0,24}(書かない|使わない|付けない|つけない|なし|無し|不要|いらない|要らない|without|no\b)/i.test(text)
+    || /(without|no)\s+(code ?blocks?|fences?|```|markdown)/i.test(text);
+  const only = /json[^。\n]{0,16}(だけ|のみ)/i.test(text) || /only\s+(the\s+)?json|json\s+only/i.test(text);
+  return noFence || only;
+}
+
+/**
+ * 答えの全部が 1 つの囲み（```）で、その中身が JSON として読めるときだけ、中身を返す。
+ * 囲みの外に文が在る・囲みが 2 つ在る・中身が JSON でないなら undefined（答えには手を入れない）。
+ */
+export function peelJsonFence(said: string): string | undefined {
+  const m = /^\s*```[\w-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*$/.exec(said);
+  if (!m || m[1]!.includes('```')) return undefined;
+  const inner = m[1]!.trim();
+  try { JSON.parse(inner); } catch { return undefined; }
+  return inner;
 }
 
 /** 最後の利用者の一言。押し戻し（`nudge`）の文は飛ばす。 */
