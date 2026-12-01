@@ -395,3 +395,79 @@ describe('途中で手を止めたら、押し戻す', () => {
     } finally { await on.close(); }
   });
 });
+
+/**
+ * ファイルを書いていないのに「作成しました」「修正が完了しました」と答える（物差しで、2B と 0.6B の落ち方。docs/CODING.md）。
+ * ツールの記録と照らし、ファイルを変えうるツールが一度も成功していなければ押し戻す。
+ */
+describe('書いていないのに「作成しました」と答えたら、ツールの記録と照らして押し戻す', () => {
+  test('**読んだだけで「修正が完了しました」と合図つきで答えたら、押し戻して書かせる**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt の修正が完了しました。\n${DONE_MARK}\n` },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(r.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '書いていないことを伝える押し戻しが届いていない');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('**押し戻しても書かないまま「作成しました」と言い続けたら、済んだと言わない**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt を書き換えました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '押し戻しは一度だけ');
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'noProgress', '書いていないのに完了と言っている');
+      assert.match(String(last.detail), /ファイルを書くツールは一度も成功していません/);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('書いたあとの「作成しました」は押し戻さない（対）。会話（作業の頼みでない）も押し戻さない', async () => {
+    const wrote = await run([
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(!wrote.events.some((e) => e.type === 'nudged'), '書いたあとの返事を押し戻している');
+      assert.equal(wrote.events.at(-1)?.type === 'finished' && (wrote.events.at(-1) as { reason: string }).reason, 'completed');
+    } finally { await wrote.close(); }
+    const talk = await run([{ text: '前の版では、この関数を修正しました。' }], undefined, false);
+    try {
+      assert.ok(!talk.events.some((e) => e.type === 'nudged'), '会話の返事を押し戻している');
+    } finally { await talk.close(); }
+  });
+
+  test('言い切りの見分け: 書いた・直した、を拾う。これからやる・書いていないと言っている、は拾わない（対）', async () => {
+    const { claimsWritten } = await import('../src/agent/work-style.ts');
+    for (const t of ['slug.js を作成しました。', '修正が完了しました。', 'ファイルが正常に作成されました。', 'median.js を直しました', '変更完了です']) assert.equal(claimsWritten(t), true, t);
+    for (const t of ['slug.js を作成します。', 'まだ書いていません。修正できませんでした', 'この関数は合計を返します。', '確認しました']) assert.equal(claimsWritten(t), false, t);
+  });
+
+  test('**作業の頼みで、コードを本文に書いたまま切れたら、続きを本文に書かせず、ツールで書かせる**', async () => {
+    const r = await run([
+      { text: 'a.txt を作成します。\n```\n中身\n中身\n', finish: 'length' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true, 'メモを書き換えて');
+    try {
+      assert.ok(r.asked.some((a) => a.includes('続きを本文に書かないでください')), 'ツールで書かせる押し戻しが届いていない');
+      assert.ok(!r.asked.some((a) => a.includes('切れたところから続きを書いてください')), '本文の続きを求めている');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await r.close(); }
+    // 会話の長い答えが切れたときは、今までどおり続きを求める（対）
+    const talk = await run([{ text: '説明です。\n```\n例\n', finish: 'length' }, { text: '続きです。' }], undefined, false);
+    try {
+      assert.ok(talk.asked.some((a) => a.includes('切れたところから続きを書いてください')));
+    } finally { await talk.close(); }
+  });
+});

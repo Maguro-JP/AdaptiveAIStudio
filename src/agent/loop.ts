@@ -13,7 +13,8 @@ import type { ChatOrchestrator, ChatEvent } from '../core/orchestrator.ts';
 import type { Tool, ToolContext, ApprovalRequest, ApprovalAnswer, RequestScope } from './tools/types.ts';
 import { ToolTextFilter } from './tool-text.ts';
 import { DoneMark, DONE_MARK } from './done.ts';
-import { ANNOUNCE_NUDGE, EMPTY_CUTOFF_NUDGE, announcesAction, claimsVerified, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
+import { ANNOUNCE_NUDGE, CODE_CUTOFF_NUDGE, EMPTY_CUTOFF_NUDGE, UNWRITTEN_CLAIM_NUDGE, announcesAction, claimsVerified, claimsWritten, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
+import { mayChangeFiles } from './tools/write-kind.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
 
 export type AgentEvent =
@@ -128,6 +129,11 @@ export class Agent {
     let ranOk = false;
     // 根拠の無い言い切りを押し戻したか（一度だけ。二度目は押し戻さず、そのまま返す）
     let claimNudged = false;
+    // この依頼で、ファイルを変えうるツール（書く・直す・コマンド）が一度でも成功したか。「作成しました」の根拠に数えるのはこれだけ
+    let wroteOk = false;
+    // 書いていないのに「作成しました」と答えたのを押し戻したか（一度だけ。押し戻しても書かなければ、済んだとは言わない）
+    let unwrittenNudged = false;
+    const canWrite = [...this.#tools.keys()].some((name) => mayChangeFiles(name));
     let giveUpNudged = false;
     // 「直します」と言っただけでツールを呼ばずに返したのを押し戻したか（一度だけ）
     let announceNudged = false;
@@ -356,9 +362,23 @@ export class Agent {
           history.push({
             role: 'user',
             nudge: true,
-            content: '返事が出力の上限で切れています。切れたところから続きを書いてください。'
-              + '書き直さず、続きだけを、短くまとめて書いてください。',
+            // 作業の頼みでコードを本文に書いたまま切れたなら、続きを本文に書かせない（2B が同じ並びを 3 回書き直して終わった）
+            content: Boolean(this.#opts.expectsWork) && !wroteOk && canWrite && /```/.test(text)
+              ? CODE_CUTOFF_NUDGE
+              : '返事が出力の上限で切れています。切れたところから続きを書いてください。'
+                + '書き直さず、続きだけを、短くまとめて書いてください。',
           });
+          continue;
+        }
+        /*
+         * 作業の頼みに「作成しました」「修正が完了しました」と答えたのに、この依頼でファイルを変えうるツールが一度も成功していない。
+         * ツールの記録と照らす（読むだけのツールは数えない）。一度だけ押し戻し、それでも書かなければ、済んだとは言わない
+         */
+        if (Boolean(this.#opts.expectsWork) && canWrite && !wroteOk && !unwrittenNudged && nudges < maxNudges && claimsWritten(text)) {
+          unwrittenNudged = true;
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: UNWRITTEN_CLAIM_NUDGE });
           continue;
         }
         // 作業の頼みに、ツールを使わずコードの塊を本文で返した（ファイルは出来ていない）。答えただけとは読まない
@@ -401,11 +421,15 @@ export class Agent {
         if (declaredDone || (!usedTools && !codeInsteadOfTool) || nudges >= maxNudges) {
           // 合図が出た / 一度も道具を使っていない（＝答えただけ） /
           // 押し戻しを使い切った。**動かないものは、動かないと言う。**
-          const stalled = !declaredDone && (usedTools || pushedForCode);
+          // 押し戻しても書かないまま「作成しました」と言い続けたなら、合図が在っても済んだとは言わない
+          const unwritten = unwrittenNudged && !wroteOk && claimsWritten(text);
+          const stalled = unwritten || (!declaredDone && (usedTools || pushedForCode));
           yield {
             type: 'finished',
             reason: stalled ? 'noProgress' : 'completed',
-            ...(stalled
+            ...(unwritten
+              ? { detail: 'ファイルを作った・直したと答えましたが、ファイルを書くツールは一度も成功していません（ファイルは変わっていません）。' }
+              : stalled
               ? {
                 // 押し戻しを切ってあるときに「0 回押し戻しましたが、動きませんでした」と
                 // 言っていた。押し戻していないのだから嘘になる（本物の重みで確かめた回に
@@ -498,6 +522,7 @@ export class Agent {
         history.push({ role: 'tool', toolCallId: call.id, content: result });
         answered.add(call.id);
         if (!isError && RUN_TOOLS.has(call.name)) ranOk = true;
+        if (!isError && mayChangeFiles(call.name)) wroteOk = true;
         yield { type: 'toolEnd', call, result, isError };
       }
       } finally {
