@@ -9,22 +9,34 @@
  * 宣言を比べ、消えた名前を、後の姿の同じファイルと、ほかの全部のファイルで探す。
  *
  * 見る宣言（行の形で拾う。文法までは解かない。拾い過ぎは「消させない」側に倒れるので構わない）:
- *   広い  関数・クラス・型・メソッド（`foo(a) {` の形）・Python の def、字下げの無い const/let/var
- *         → 同じファイルと、ほかの全部のファイルで探す
- *   狭い  import で受けた名前・require で受けた名前・字下げのある const/let/var
- *         → 同じファイルだけで探す（ほかのファイルからは見えない）
+ *   広い      関数・クラス・型・メソッド（`foo(a) {` の形）・Python の def、字下げの無い const/let/var
+ *             → 同じファイルと、ほかの全部のファイルで探す
+ *   モジュール Python の import で受けた名前（`from .util import helper`）。ほかのファイルが `from pkg import helper` で
+ *             このモジュールから import できる（ruff の F401 がちょうど指す行）
+ *             → 同じファイルと、このモジュールの名前か相対の import（`from . import`）を含むほかのファイルで探す
+ *   狭い      JS/TS の import・require で受けた名前・字下げのある const/let/var
+ *             → 同じファイルだけで探す（ほかのファイルからは見えない。外へ出すなら export が要り、それは下で見る）
+ *
+ * 外へ出している口（JS/TS）も、消える・閉じるなら使っている所を探す:
+ *   - `export` を外した名前、`export { a }`・`module.exports = { a }`・`exports.a =` から外した名前 → 名前で探す
+ *   - `export * from './x'` を外した → `./x` が外へ出している名前で探す（読めない先なら確かめられないので断る）
+ *   - default（`export default …`・`module.exports = …`）を外した → 名前では探せない（受け取る側が名前を決める）ので、
+ *     このファイルを道で指しているほかのファイル（`'./a'`・`'./a.ts'`）を探す
  */
 import { readFile, stat } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { basename, dirname, extname, posix } from 'node:path';
 import { type Tool, type ToolContext, fail } from './tools/types.ts';
 import { isWriteTool, plannedContent, writePath } from './tools/write-kind.ts';
 import { workspaceFiles } from './tools/fs.ts';
 import { realSafeResolve, safeResolve, toDisplayPath } from './tools/paths.ts';
 import { decodeForReading } from './tools/decode.ts';
 import { isAbsent, readRegularText } from '../harness/put-back.ts';
-import { commandWriteTargets, unshell } from '../harness/builtin-rules.ts';
+import { commandProblem } from './cleanup-commands.ts';
 
-export type DeclScope = 'wide' | 'local';
+export { commandRewrites, commandProblem } from './cleanup-commands.ts';
+
+export type DeclScope = 'wide' | 'module' | 'local';
+const SCOPE_RANK: Record<DeclScope, number> = { local: 0, module: 1, wide: 2 };
 
 const ID = '[A-Za-z_$][\\w$]*';
 /** メソッドの形（`name(…) {`）に見えても宣言ではない語 */
@@ -61,14 +73,15 @@ function importNames(clause: string): string[] {
 }
 
 /**
- * 宣言の名前と広さ。同じ名前が広い・狭いの両方で出たら、広い方を取る（探す範囲を狭めない）。
+ * 宣言の名前と広さ。同じ名前が二つの広さで出たら、広い方を取る（探す範囲を狭めない）。
  * `path` は拡張子で書き方（Python かそれ以外か）を決めるためだけに使う。
  */
 export function declarations(text: string, path: string): Map<string, DeclScope> {
   const out = new Map<string, DeclScope>();
   const put = (name: string | undefined, scope: DeclScope) => {
     if (!name || NOT_NAMES.has(name)) return;
-    if (out.get(name) !== 'wide') out.set(name, scope);
+    const was = out.get(name);
+    if (was === undefined || SCOPE_RANK[scope] > SCOPE_RANK[was]) out.set(name, scope);
   };
   const body = text.replace(/\r\n/g, '\n');
 
@@ -77,18 +90,20 @@ export function declarations(text: string, path: string): Map<string, DeclScope>
     for (const m of body.matchAll(/^[ \t]*class[ \t]+([A-Za-z_]\w*)/gm)) put(m[1], 'wide');
     // 字下げの無い代入は、ほかのファイルから import できる
     for (const m of body.matchAll(/^([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)/gm)) put(m[1], 'wide');
-    // `from x import a, b as c`（括弧で複数行に分けた形も）・`import a.b as c`
+    // `from x import a, b as c`（括弧で複数行に分けた形も）・`import a.b as c`。
+    // import した名前は、ほかのファイルがこのモジュールから import できる（`pkg/__init__.py` の `from .util import helper` を
+    // main.py が `from pkg import helper` で使う）。字下げのある import も、`try:`・`if TYPE_CHECKING:` の中ならモジュールの名前になる
     for (const m of body.matchAll(/^[ \t]*from[ \t]+[\w.]+[ \t]+import[ \t]+(\([\s\S]*?\)|[^\n]+)/gm)) {
       for (const part of m[1]!.replace(/[()]/g, '').split(',')) {
         const name = part.trim().match(/(?:^|\s)as\s+(\w+)\s*$/)?.[1] ?? part.trim().split(/\s+/)[0];
-        if (name && name !== '*' && /^\w+$/.test(name)) put(name, 'local');
+        if (name && name !== '*' && /^\w+$/.test(name)) put(name, 'module');
       }
     }
     for (const m of body.matchAll(/^[ \t]*import[ \t]+([^\n]+)/gm)) {
       for (const part of m[1]!.split(',')) {
         const p = part.trim();
         const name = p.match(/\sas\s+(\w+)$/)?.[1] ?? p.split('.')[0];
-        if (name && /^\w+$/.test(name)) put(name, 'local');
+        if (name && /^\w+$/.test(name)) put(name, 'module');
       }
     }
     return out;
@@ -126,8 +141,47 @@ export function declarations(text: string, path: string): Map<string, DeclScope>
 const EXPORT_DECL = new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function\\s*\\*?|(?:abstract\\s+)?class|const\\s+enum|const|let|var|enum|interface|type)\\s+(${ID})`);
 
 /**
- * 外へ出している名前（JS/TS の `export`）。宣言を残したまま export だけを外しても、ほかのファイルからは使えなくなる。
- * Python には外へ出す書き方が無いので空。
+ * default を外へ出していることを表す名前。名前では探せない（受け取る側が `import h from './a'` と名前を決める）ので、
+ * 外したときは、このファイルを道で指しているほかのファイルを探す。
+ */
+export const DEFAULT_EXPORT = 'default';
+
+/** `module.exports = { a, b: c, d() {} }` の `{` から対になる `}` までの、一番上の鍵。`...x` はほかの所の名前なので数えない */
+function objectKeys(text: string, open: number): string[] {
+  let depth = 0;
+  let quote = '';
+  let part = '';
+  const parts: string[] = [];
+  for (let i = open; i < text.length; i += 1) {
+    const c = text[i]!;
+    if (quote) {
+      if (c === '\\') { part += c + (text[i + 1] ?? ''); i += 1; continue; }
+      if (c === quote) quote = '';
+      part += c;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { quote = c; part += c; continue; }
+    if (c === '{' || c === '(' || c === '[') { depth += 1; if (depth === 1) continue; }
+    if (c === '}' || c === ')' || c === ']') {
+      depth -= 1;
+      if (depth === 0) { parts.push(part); break; }
+    }
+    if (c === ',' && depth === 1) { parts.push(part); part = ''; continue; }
+    part += c;
+  }
+  const keys: string[] = [];
+  for (const p of parts.map((s) => s.trim()).filter(Boolean)) {
+    if (p.startsWith('...')) continue;
+    const key = p.match(/^(?:async\s+)?(?:[gs]et\s+)?\*?\s*\[?\s*['"]?([A-Za-z_$][\w$]*)/)?.[1];
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+/**
+ * 外へ出している名前（JS/TS の `export`・CommonJS の `module.exports`・`exports.x`）。宣言を残したまま外へ出すのをやめても、
+ * ほかのファイルからは使えなくなる。default は `DEFAULT_EXPORT` で表す。`export * from` は `starExports` で別に見る。
+ * Python には外へ出す書き方が無いので空（import した名前は、宣言の側で「モジュール」として見る）。
  */
 export function exportsOf(text: string, path: string): Set<string> {
   const out = new Set<string>();
@@ -136,11 +190,71 @@ export function exportsOf(text: string, path: string): Set<string> {
   for (const line of body.split('\n')) {
     const m = line.match(EXPORT_DECL);
     if (m && !NOT_NAMES.has(m[1]!)) out.add(m[1]!);
+    if (/^\s*export\s+default\b/.test(line) || /^\s*export\s*=/.test(line)) out.add(DEFAULT_EXPORT);
+    const ns = line.match(new RegExp(`^\\s*export\\s+(?:type\\s+)?\\*\\s+as\\s+(${ID})\\s+from\\b`));
+    if (ns) out.add(ns[1]!);
+    const named = line.match(new RegExp(`^\\s*(?:module\\.)?exports\\.(${ID})\\s*=(?!=)`));
+    if (named) out.add(named[1] === 'default' ? DEFAULT_EXPORT : named[1]!);
   }
+  // `export { a, b as c }`・`export { x as default }`・`export { default } from './y'`
   for (const m of body.matchAll(/^[ \t]*export[ \t]+(?:type[ \t]+)?\{([^}]*)\}/gm)) {
     for (const name of importNames(m[1]!)) out.add(name);
   }
+  // `module.exports = …` は、まるごと default として受け取られる（`const a = require('./a')`）。中の鍵は名前でも使われる
+  for (const m of body.matchAll(/^[ \t]*module\.exports[ \t]*=(?!=)[ \t]*/gm)) {
+    out.add(DEFAULT_EXPORT);
+    const at = m.index! + m[0].length;
+    if (body[at] === '{') for (const key of objectKeys(body, at)) out.add(key);
+  }
   return out;
+}
+
+/** `export * from './x'`（`export type * from` も）の行き先。名前を持たないので、行き先が外へ出している名前を読んで確かめる */
+export function starExports(text: string, path: string): Set<string> {
+  const out = new Set<string>();
+  if (extname(path).toLowerCase() === '.py') return out;
+  for (const m of text.replace(/\r\n/g, '\n').matchAll(/^[ \t]*export[ \t]+(?:type[ \t]+)?\*[ \t]*from[ \t]*(['"])([^'"\n]+)\1/gm)) out.add(m[2]!);
+  return out;
+}
+
+const RESOLVE_EXT = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.js', '.jsx', '.mjs', '.cjs'];
+
+/**
+ * `export * from` の行き先が外へ出している名前（default は除く。`export *` は default を渡さない）。行き先の中の `export *` も辿る。
+ * 読めない行き先（包みの名前・無いファイル・深すぎる）があれば、その理由を返す（確かめられないので、消させない）。
+ */
+async function starNames(
+  root: string, from: string, spec: string, depth = 0,
+): Promise<{ names: Set<string>; files: Set<string> } | { why: string }> {
+  if (depth > 4) return { why: `export * from '${spec}' の先が深すぎて辿り切れません` };
+  if (!spec.startsWith('.')) return { why: `export * from '${spec}' は作業場の外（包み）を指しているので、外へ出す名前を数えられません` };
+  const base = posix.normalize(posix.join(posix.dirname(from), spec));
+  const stem = base.replace(/\.(?:[cm]?js|jsx)$/, '');
+  const candidates = [base, ...RESOLVE_EXT.map((e) => `${stem}${e}`), ...RESOLVE_EXT.map((e) => `${base}/index${e}`)];
+  for (const rel of candidates) {
+    const abs = await realSafeResolve(root, rel);
+    if (!abs) continue;
+    let text: string;
+    try {
+      text = await readRegularText(abs);
+    } catch (e) {
+      // 無い・フォルダ（`'./lib'` は `lib/index.ts` を指す）なら次の形を当てる
+      if (isAbsent(e) || (e as { code?: unknown }).code === 'ENOTFILE') continue;
+      return { why: `export * from '${spec}' の先（${rel}）を読めません` };
+    }
+    const shown = toDisplayPath(root, abs);
+    const names = exportsOf(text, shown);
+    names.delete(DEFAULT_EXPORT);
+    const files = new Set([shown]);
+    for (const inner of starExports(text, shown)) {
+      const r = await starNames(root, shown, inner, depth + 1);
+      if ('why' in r) return r;
+      for (const n of r.names) names.add(n);
+      for (const f of r.files) files.add(f);
+    }
+    return { names, files };
+  }
+  return { why: `export * from '${spec}' の先が見つからないので、外へ出す名前を数えられません` };
 }
 
 /** 語として当たる形（`foo` は `foobar`・`$foo` に当てない）。 */
@@ -158,27 +272,78 @@ function firstLineOf(text: string, name: string): number {
 }
 
 export interface References {
-  /** 名前 → 見つかった所（`path:行`。名前ごとに 3 件まで） */
+  /** 問いの鍵 → 見つかった所（`path:行`。鍵ごとに 3 件まで） */
   hits: Map<string, string[]>;
   /** 作業場を全部は見られなかった理由。在れば「使われていない」とは言えない */
   incomplete?: string;
 }
 
+/** 作業場で探す一つの問い */
+export interface ReferenceQuery {
+  /** 結果の鍵（名前か `DEFAULT_EXPORT`） */
+  key: string;
+  /** 行に当てる形 */
+  test: RegExp;
+  /** 速く外すため、ファイルが文字として含むかを先に見る語（無ければ全部の行を当てる） */
+  quick?: string;
+  /** 探さないファイル（作業場からの道） */
+  except: ReadonlySet<string>;
+  /** ファイルの中に、これも在るときだけ数える（Python のモジュールの名前の import） */
+  needs?: RegExp;
+}
+
+/** 名前で探す問い */
+export function nameQuery(name: string, except: Iterable<string>, needs?: RegExp): ReferenceQuery {
+  return { key: name, test: wordPattern(name), quick: name, except: new Set(except), ...(needs ? { needs } : {}) };
+}
+
+/** Python のファイルのモジュールの名前（`pkg/util.py` → `util`、`pkg/__init__.py` → `pkg`） */
+function pythonModuleName(path: string): string {
+  const stem = basename(path).replace(/\.py$/i, '');
+  if (stem !== '__init__') return stem;
+  const dir = basename(dirname(path));
+  return dir === '' || dir === '.' ? stem : dir;
+}
+
 /**
- * 名前が、ほかのファイルで使われているか。作業場を一度だけ見て回り、全部の名前をまとめて探す。
+ * Python のモジュールが import で受けた名前を、ほかのファイルが使えるのは、そのファイルがこのモジュールを指すとき
+ * （`from pkg import helper`・`import pkg` の `pkg.helper`・`from . import helper`）。そう見える行を含むファイルだけで数える。
+ */
+function viaModule(path: string): RegExp {
+  const name = pythonModuleName(path).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w$])${name}(?![\\w$])|^[ \\t]*from[ \\t]+\\.`, 'm');
+}
+
+/**
+ * このファイルを道で指す文字列（`'./a'`・`'../src/a.ts'`・`require('./a.js')`）。道の形（`/` の後ろ）だけを見る
+ * （ただの `"a"` は包みの名前か文字で、このファイルではない）。`index.ts` は、フォルダの名前（`'./lib'`）と `'.'`・`'..'` でも指される。
+ */
+export function moduleQuery(path: string, except: Iterable<string>): ReferenceQuery {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const ext = '(?:\\.(?:[cm]?[jt]sx?|d\\.ts))?';
+  const stem = basename(path).replace(/\.(?:d\.ts|[cm]?[jt]sx?)$/i, '');
+  const names = [`${esc(stem)}${ext}`];
+  const dir = basename(dirname(path));
+  if (stem === 'index' && dir !== '' && dir !== '.') names.push(`${esc(dir)}(?:/index${ext})?`);
+  const here = stem === 'index' ? '|\\.{1,2}(?:/\\.\\.)*/?' : '';
+  const test = new RegExp(`(['"\`])(?:[^'"\`\\n]*/(?:${names.join('|')})${here})\\1`);
+  return { key: DEFAULT_EXPORT, test, ...(stem === 'index' ? {} : { quick: stem }), except: new Set(except) };
+}
+
+/**
+ * 問いが、ほかのファイルで当たるか。作業場を一度だけ見て回り、全部の問いをまとめて探す。
  * 注釈・文字列・文書の中に出てくる名前も「使われている」に数える（消したら文書が古くなる。消させない側に倒す）。
  */
 export async function findReferences(
-  root: string, names: string[], exceptPath: string, signal?: AbortSignal,
+  root: string, queries: ReferenceQuery[], signal?: AbortSignal,
 ): Promise<References> {
   const hits = new Map<string, string[]>();
-  if (names.length === 0) return { hits };
+  if (queries.length === 0) return { hits };
   const listed = await workspaceFiles(root);
   const skipped: string[] = listed.incomplete ? [listed.incomplete] : [];
-  const patterns = names.map((n) => [n, wordPattern(n)] as const);
   for (const rel of listed.files) {
     if (signal?.aborted) { skipped.push('止めたので、途中までしか探していません'); break; }
-    if (rel === exceptPath) continue;
+    if (queries.every((q) => q.except.has(rel))) continue;
     const abs = await realSafeResolve(root, rel);
     if (!abs) continue;
     let text: string;
@@ -195,16 +360,18 @@ export async function findReferences(
       if (!isAbsent(e)) skipped.push(`読めずに見ていないファイル: ${rel}`);
       continue;
     }
-    // 速く外すため、まず文字として含むかだけを見る
-    for (const [name, re] of patterns) {
-      if (!text.includes(name)) continue;
-      const found = hits.get(name) ?? [];
+    const lines = text.split('\n');
+    for (const q of queries) {
+      if (q.except.has(rel)) continue;
+      // 速く外すため、まず文字として含むかだけを見る
+      if (q.quick !== undefined && !text.includes(q.quick)) continue;
+      if (q.needs && !q.needs.test(text)) continue;
+      const found = hits.get(q.key) ?? [];
       if (found.length >= 3) continue;
-      const lines = text.split('\n');
       for (let i = 0; i < lines.length && found.length < 3; i += 1) {
-        if (re.test(lines[i]!)) found.push(`${rel}:${i + 1}`);
+        if (q.test.test(lines[i]!)) found.push(`${rel}:${i + 1}`);
       }
-      if (found.length > 0) hits.set(name, found);
+      if (found.length > 0) hits.set(q.key, found);
     }
   }
   return skipped.length > 0 ? { hits, incomplete: skipped.slice(0, 3).join('。') } : { hits };
@@ -238,34 +405,66 @@ export async function removalProblem(
   if (after === undefined) return undefined; // 当たらない edit。書くツールが「見つかりません」と返す
   after = after.replace(/\r\n/g, '\n');
 
+  const shown = toDisplayPath(ctx.root, abs);
   const was = declarations(before, path);
   const now = declarations(after, path);
   const gone = [...was].filter(([n]) => !now.has(n));
-  // 宣言は残したまま export だけを外した名前（ほかのファイルからは使えなくなる）
-  const stillExported = exportsOf(after, path);
-  const shut = [...exportsOf(before, path)].filter((n) => now.has(n) && !stillExported.has(n));
+  const goneNames = new Set(gone.map(([n]) => n));
+
+  // 外へ出す口。閉じた名前は、宣言を残しても、ほかのファイルからは使えなくなる
+  const exportedBefore = exportsOf(before, path);
+  const exportedAfter = exportsOf(after, path);
+  // 外した `export * from` の先が外へ出していた名前（名前を持たない行なので、先を読んで数える）
+  const starsAfter = starExports(after, path);
+  const fromStar = new Set<string>();
+  const starFiles = new Set<string>();
+  for (const spec of starExports(before, path)) {
+    if (starsAfter.has(spec)) continue;
+    const r = await starNames(ctx.root, shown, spec);
+    if ('why' in r) return `${r.why}。書いていません`;
+    for (const n of r.names) {
+      if (!exportedBefore.has(n)) fromStar.add(n);
+      exportedBefore.add(n);
+    }
+    for (const f of r.files) starFiles.add(f);
+  }
+  const shut = [...exportedBefore].filter((n) => !exportedAfter.has(n));
   if (gone.length === 0 && shut.length === 0) return undefined;
-  if (gone.length + shut.length > MAX_NAMES) {
-    return `一度に消す宣言が多すぎます（${gone.length + shut.length} 個）。${MAX_NAMES} 個以下に分けて、一つずつ使われていないことを確かめながら消してください。書いていません`;
+  const named = new Set([...goneNames, ...shut.filter((n) => !fromStar.has(n))]);
+  if (named.size > MAX_NAMES) {
+    return `一度に消す宣言が多すぎます（${named.size} 個）。${MAX_NAMES} 個以下に分けて、一つずつ使われていないことを確かめながら消してください。書いていません`;
   }
 
-  const shown = toDisplayPath(ctx.root, abs);
   const problems: string[] = [];
   for (const [n] of gone) {
     const line = firstLineOf(after, n);
     if (line > 0) problems.push(`${n}: 書いた後の ${shown} の ${line} 行目でまだ使われています`);
   }
-  const wide = [
-    ...gone.filter(([n, scope]) => scope === 'wide' && firstLineOf(after!, n) === 0).map(([n]) => n),
-    ...shut,
-  ];
-  const refs = await findReferences(ctx.root, wide, shown, ctx.signal);
-  for (const n of wide) {
-    const at = refs.hits.get(n);
+  const queries: ReferenceQuery[] = [];
+  const asked = new Set<string>();
+  for (const n of shut) {
+    if (goneNames.has(n) && firstLineOf(after, n) > 0) continue; // 同じファイルでまだ使っている（上で言った）
+    // default は受け取る側が名前を決めるので、このファイルを道で指している所を探す
+    if (n === DEFAULT_EXPORT) queries.push(moduleQuery(shown, [shown]));
+    else queries.push(nameQuery(n, fromStar.has(n) ? [shown, ...starFiles] : [shown]));
+    asked.add(n);
+  }
+  for (const [n, scope] of gone) {
+    if (asked.has(n) || scope === 'local' || firstLineOf(after, n) > 0) continue;
+    queries.push(nameQuery(n, [shown], scope === 'module' ? viaModule(shown) : undefined));
+    asked.add(n);
+  }
+  const refs = await findReferences(ctx.root, queries, ctx.signal);
+  for (const q of queries) {
+    const at = refs.hits.get(q.key);
     if (!at) continue;
-    problems.push(shut.includes(n)
-      ? `${n}: export を外すと、使っているほかのファイルが読めなくなります（${at.join(', ')}）`
-      : `${n}: ほかのファイルでまだ使われています（${at.join(', ')}）`);
+    if (q.key === DEFAULT_EXPORT) {
+      problems.push(`default: export default（module.exports）を外すと、このファイルを読んでいるほかのファイルが壊れます（${at.join(', ')}）`);
+    } else if (goneNames.has(q.key)) {
+      problems.push(`${q.key}: ほかのファイルでまだ使われています（${at.join(', ')}）`);
+    } else {
+      problems.push(`${q.key}: export を外すと、使っているほかのファイルが読めなくなります（${at.join(', ')}）`);
+    }
   }
   if (problems.length > 0) {
     return [
@@ -274,29 +473,15 @@ export async function removalProblem(
       '呼んでいる所を先に直すか、消すのをやめてください。注釈や文書に名前が残っているだけなら、そちらを先に直してください。',
     ].join('\n');
   }
-  if (refs.incomplete && wide.length > 0) {
-    return `作業場を全部は探せなかったので、${wide.join(', ')} が使われていないとは確かめられません（${refs.incomplete}）。書いていません`;
+  if (refs.incomplete && queries.length > 0) {
+    return `作業場を全部は探せなかったので、${queries.map((q) => q.key).join(', ')} が使われていないとは確かめられません（${refs.incomplete}）。書いていません`;
   }
   return undefined;
 }
 
-/** 命令で作業場を書き換える形か。清掃員には差分の見えるツールで書かせる（命令の書き換えは、消える宣言を確かめられない）。 */
-export function commandRewrites(command: string): string | undefined {
-  const flat = unshell(command);
-  if (commandWriteTargets(command).length > 0) return 'ファイルへ書き出す・移す・消す命令';
-  // 中で何を書くか読めない形（`node -e`・`python -c`）
-  if (/(?:^|[;&|]\s*)(?:node|deno|bun)\b[^;&|]*\s(?:-e|--eval|-p|--print)\b/i.test(flat)) return '命令の中に書いた script';
-  if (/(?:^|[;&|]\s*)(?:python3?|py)\b[^;&|]*\s-c\b/i.test(flat)) return '命令の中に書いた script';
-  // 作業場のファイルを替える git の操作
-  if (/\bgit\b[^;&|]*\s(?:apply|checkout|restore|rm|mv|stash|reset|clean|am|cherry-pick|merge|rebase|revert|pull|switch)\b/i.test(flat)) return '作業場のファイルを替える git の操作';
-  // 自分で直す lint・整形（どのファイルを直したかが差分に出ない）
-  if (/\s--(?:fix|write)\b/i.test(flat) || /\bgofmt\b[^;&|]*\s-w\b/i.test(flat)) return '自分で直す lint・整形';
-  return undefined;
-}
-
 /**
- * 清掃員のツールを包む。書くツールは消える宣言を確かめてから通し、命令は作業場を書き換える形を断る。
- * ほかのツール（読む・探す・協議）はそのまま。
+ * 清掃員のツールを包む。書くツールは消える宣言を確かめてから通し、命令は確かめの命令と読むだけの命令だけを通す
+ * （`cleanup-commands.ts`）。ほかのツール（読む・探す・協議）はそのまま。
  */
 export function guardRemovals(tool: Tool): Tool {
   const name = tool.schema.name;
@@ -315,10 +500,12 @@ export function guardRemovals(tool: Tool): Tool {
       schema: tool.schema,
       async run(args, ctx) {
         const command = typeof args.command === 'string' ? args.command : '';
-        const why = commandRewrites(command);
+        const why = await commandProblem(command, ctx.root);
         if (why) {
-          return fail(`清掃員は${why}を走らせません: ${command}。片付けは edit_file / write_file で行ってください`
-            + '（消す前に、使われていないかを確かめるため）。試験や lint の確かめ（書き換えない形）は走らせられます');
+          return fail(`清掃員は、この命令を走らせません（${why}）: ${command}\n`
+            + '片付けは edit_file / write_file で行ってください（消す前に、使われていないかを確かめるため）。'
+            + '走らせられるのは、試験・型・lint を直さない形で確かめる命令（npm test、node --test、pytest、tsc --noEmit、'
+            + 'eslint、ruff check --no-fix、prettier --check など）と、読むだけの命令です');
         }
         return tool.run(args, ctx);
       },

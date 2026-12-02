@@ -35,8 +35,8 @@ import { readFileTool, listFilesTool, searchTextTool, writeFileTool, editFileToo
 import { createShowFileTool, type ShowHook } from '../agent/tools/show.ts';
 import { createReplaceSelectionTool, type SelectionSource, type PatchHook } from '../agent/tools/patch.ts';
 import { createRunCommandTool } from '../agent/tools/shell.ts';
-import { createFetchUrlTool, DEFAULT_ALLOWED_HOSTS } from '../agent/tools/network.ts';
-import { watchSecurity, describeSecurityWatch, OSV_HOST, type OsvOptions } from '../agent/security-watch.ts';
+import { createFetchUrlTool } from '../agent/tools/network.ts';
+import { watchSecurity, describeSecurityWatch, osvAccess, type OsvOptions } from '../agent/security-watch.ts';
 import { createDeliberateTool } from '../agent/tools/deliberate.ts';
 import { buildInspector } from './inspector-setup.ts';
 import { startMcpServers, connectInto } from './mcp-setup.ts';
@@ -1211,18 +1211,15 @@ export class Session {
   }
 
   /**
-   * 脆弱性の見回りで、既知の脆弱性を照会してよいか。考えごとの外を読む決まり（`approve` の network）と揃える:
-   * 外への道を閉じている・行き先の許可リストに無い・尋ねる設定・考えごとに外を読ませない、のどれかなら照会しない（理由を返す）。
+   * 脆弱性の見回りで、既知の脆弱性を照会してよいか（決まりは `osvAccess`。考えごとの外を読む決まりと揃える）。
+   * 設定と考えごとの選択肢を、そのまま渡す。
    */
   #osvAccess(signal: AbortSignal): OsvOptions | { skipped: string } {
-    const net = this.config.network ?? {};
-    if (net.enabled === false) return { skipped: '設定で外への道を閉じています（network.enabled）' };
-    if (!(net.allowedHosts ?? DEFAULT_ALLOWED_HOSTS).includes(OSV_HOST)) {
-      return { skipped: `行き先の許可リストに ${OSV_HOST} がありません（network.allowedHosts）` };
-    }
-    if (this.config.agent?.approval === 'ask') return { skipped: '外へ出るたびに尋ねる設定です。見回りは尋ねられないので照会していません（agent.approval）' };
-    if (this.#opts.approveThinking === false) return { skipped: '暇なときの考えごとに外を読ませない設定です' };
-    return { signal, ...(net.timeoutMs !== undefined ? { timeoutMs: net.timeoutMs } : {}) };
+    return osvAccess({
+      network: this.config.network,
+      approval: this.config.agent?.approval,
+      approveThinking: this.#opts.approveThinking,
+    }, signal);
   }
 
   /**

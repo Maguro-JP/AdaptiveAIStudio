@@ -20,7 +20,7 @@ import { BUILTIN_DUTIES, weeklyVulnWatch } from '../src/harness/builtin-duties.t
 import { describeCadence } from '../src/harness/duties.ts';
 import {
   inventoryDependencies, readLockfile, readRequirements, queryOsv, scanText, scanSource,
-  watchSecurity, describeSecurityWatch, OSV_BATCH_URL, type DependencyEntry,
+  watchSecurity, describeSecurityWatch, osvAccess, publicNpmName, OSV_BATCH_URL, OSV_HOST, type DependencyEntry,
 } from '../src/agent/security-watch.ts';
 import type { Tool } from '../src/agent/tools/types.ts';
 
@@ -37,13 +37,16 @@ async function workspace(files: Record<string, string>): Promise<string> {
   return root;
 }
 
+/** 公開の registry の tarball の URL（本物の package-lock.json の resolved の形） */
+const tgz = (name: string, version: string): string => `https://registry.npmjs.org/${name}/-/${name.replace(/^@[^/]+\//, '')}-${version}.tgz`;
+
 const LOCK = JSON.stringify({
   name: 'w', lockfileVersion: 3,
   packages: {
     '': { name: 'w', dependencies: { lodash: '^4.17.0' } },
-    'node_modules/lodash': { version: '4.17.20' },
-    'node_modules/@scope/pkg': { version: '1.0.0' },
-    'node_modules/a/node_modules/lodash': { version: '4.17.21' },
+    'node_modules/lodash': { version: '4.17.20', resolved: tgz('lodash', '4.17.20') },
+    'node_modules/@scope/pkg': { version: '1.0.0', resolved: tgz('@scope/pkg', '1.0.0') },
+    'node_modules/a/node_modules/lodash': { version: '4.17.21', resolved: tgz('lodash', '4.17.21') },
     'packages/inner': { version: '0.0.1' },
     'node_modules/inner': { link: true, resolved: 'packages/inner' },
   },
@@ -122,7 +125,7 @@ describe('依存の棚卸し', () => {
   });
 
   test('package-lock.json（v1）の入れ子も取る', () => {
-    const v1 = JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: '1.0.0', dependencies: { b: { version: '2.0.0' } } }, c: { version: 'file:../c' } } });
+    const v1 = JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: '1.0.0', resolved: tgz('a', '1.0.0'), dependencies: { b: { version: '2.0.0', resolved: tgz('b', '2.0.0') } } }, c: { version: 'file:../c' } } });
     assert.deepEqual(readLockfile(v1, 'package-lock.json').map((p) => `${p.name}@${p.version}`), ['a@1.0.0', 'b@2.0.0']);
   });
 
@@ -130,6 +133,70 @@ describe('依存の棚卸し', () => {
     const r = readRequirements('Jinja2==2.4.1  # 古い\nrequests>=2.0\n-r other.txt\nurllib3[socks]==1.26.0 ; python_version > "3"\n\n', 'requirements.txt');
     assert.deepEqual(r.pinned.map((p) => `${p.ecosystem}:${p.name}@${p.version}`), ['PyPI:jinja2@2.4.1', 'PyPI:urllib3@1.26.0']);
     assert.deepEqual(r.unpinned, ['requests（requirements.txt）']);
+  });
+
+  test('**pip-compile --generate-hashes の形も読む**（行の続きに --hash が並ぶ形、一行に --hash を付けた形）', () => {
+    const hash = (c: string) => `sha256:${c.repeat(64)}`;
+    const text = [
+      'certifi==2023.7.22 \\', `    --hash=${hash('a')} \\`, `    --hash=${hash('b')}`, '    # via requests',
+      'requests==2.31.0 \\', `    --hash=${hash('c')}`, '    # via -r requirements.in',
+      `urllib3==1.26.0 --hash=${hash('d')}`, '',
+    ].join('\n');
+    const r = readRequirements(text, 'requirements.txt');
+    assert.deepEqual(r.pinned.map((p) => `${p.name}@${p.version}`), ['certifi@2023.7.22', 'requests@2.31.0', 'urllib3@1.26.0']);
+    assert.deepEqual(r.unpinned, []);
+  });
+
+  test('pypi.org 以外の場所を指す requirements の依存は、どれが社内の物か分からないので照会に送らない', () => {
+    const priv = readRequirements('--extra-index-url https://pypi.corp.example/simple\ncorp-secret==1.0.0\nrequests==2.31.0\n', 'requirements.txt');
+    assert.deepEqual(priv.pinned, []);
+    assert.equal(priv.withheld, 2);
+    assert.equal(readRequirements('-i https://pypi.corp.example/simple\ncorp-secret==1.0.0\n', 'r.txt').withheld, 1);
+    const pub = readRequirements('--index-url https://pypi.org/simple\nrequests==2.31.0\n', 'requirements.txt');
+    assert.deepEqual(pub.pinned.map((p) => p.name), ['requests']);
+  });
+
+  test('**公開の registry 以外から取った npm の依存は、名前も URL も照会に送らない**（社内の registry・git・tarball）', async () => {
+    const v1 = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        'internal-tool': { version: 'git+https://git.corp.example/org/internal-tool.git#abc123' },
+        'tarball-dep': { version: 'https://files.corp.example/tarball-dep-1.0.0.tgz', resolved: 'https://files.corp.example/tarball-dep-1.0.0.tgz' },
+        lodash: { version: '4.17.20', resolved: tgz('lodash', '4.17.20') },
+      },
+    });
+    const v3 = JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'w' },
+        'node_modules/@corp/secret-sdk': { version: '1.2.3', resolved: 'https://npm.corp.example/@corp/secret-sdk/-/secret-sdk-1.2.3.tgz' },
+        'node_modules/gitdep': { version: '0.1.0', resolved: 'git+ssh://git@git.corp.example/org/gitdep.git#0123abc' },
+        'node_modules/left-pad': { version: '1.3.0', resolved: tgz('left-pad', '1.3.0') },
+      },
+    });
+    const root = await workspace({ 'package-lock.json': v3, 'old/package-lock.json': v1 });
+    const osv = fakeOsv((qs) => ({ results: qs.map(() => ({})) }));
+    const w = await watchSecurity(root, { osv: { fetchImpl: osv.fetchImpl } });
+    const sent = JSON.stringify(osv.sent.map((s) => s.body));
+    for (const secret of ['corp', 'internal-tool', 'secret-sdk', 'gitdep', 'tarball-dep', 'git+']) {
+      assert.ok(!sent.includes(secret), `${secret} を外へ送った: ${sent}`);
+    }
+    const names = (osv.sent[0]!.body as { queries: Array<{ package: { name: string } }> }).queries.map((q) => q.package.name);
+    assert.deepEqual(names.sort(), ['left-pad', 'lodash']);
+    const text = describeSecurityWatch(w);
+    assert.match(text, /照会に送っていない.*package-lock\.json の 2 件/);
+    assert.match(text, /old\/package-lock\.json の 2 件/);
+    assert.ok(!text.includes('secret-sdk'), '照会に送らなかった名前を下書きに書いた');
+  });
+
+  test('**別名で入れた包みは、本当の名前で照会する**（node_modules/foo の中身が lodash）', () => {
+    const v3 = JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/foo': { name: 'lodash', version: '4.17.20', resolved: tgz('lodash', '4.17.20') } } });
+    assert.deepEqual(readLockfile(v3, 'package-lock.json').map((p) => `${p.name}@${p.version}`), ['lodash@4.17.20']);
+    const v1 = JSON.stringify({ lockfileVersion: 1, dependencies: { foo: { version: 'npm:lodash@4.17.20', resolved: tgz('lodash', '4.17.20') } } });
+    assert.deepEqual(readLockfile(v1, 'package-lock.json').map((p) => `${p.name}@${p.version}`), ['lodash@4.17.20']);
+    assert.equal(publicNpmName(tgz('@scope/pkg', '1.0.0')), '@scope/pkg');
+    assert.equal(publicNpmName('https://registry.npmjs.org.evil.example/lodash/-/lodash-1.0.0.tgz'), undefined);
+    assert.equal(publicNpmName('http://registry.npmjs.org/lodash/-/lodash-1.0.0.tgz'), undefined);
   });
 
   test('作業場の宣言ファイルを集め、同じ名前と版は一つにする。壊れた宣言は理由を残して先へ進む', async () => {
@@ -295,7 +362,93 @@ describe('見回りの一回分', () => {
   });
 });
 
+describe('照会してよいかの決まり', () => {
+  const open = { network: { enabled: true, allowedHosts: [OSV_HOST] }, approval: 'autoEdit', approveThinking: true };
+
+  test('開いていれば照会する（止める合図と時間の上限を渡す）', () => {
+    const signal = new AbortController().signal;
+    const r = osvAccess({ ...open, network: { ...open.network, timeoutMs: 1234 } }, signal);
+    assert.ok(!('skipped' in r), JSON.stringify(r));
+    assert.equal(r.signal, signal);
+    assert.equal(r.timeoutMs, 1234);
+    assert.ok(!('skipped' in osvAccess({})), '何も書いていない設定（既定の許可リストに api.osv.dev がある）で照会しない');
+  });
+
+  test('**四つの決まりのどれか一つでも閉じていれば、照会しない**', () => {
+    const cases: Array<[Parameters<typeof osvAccess>[0], RegExp]> = [
+      [{ ...open, network: { enabled: false, allowedHosts: [OSV_HOST] } }, /network\.enabled/],
+      [{ ...open, network: { enabled: true, allowedHosts: ['registry.npmjs.org'] } }, /許可リストに api\.osv\.dev がありません/],
+      [{ ...open, approval: 'ask' }, /agent\.approval/],
+      [{ ...open, approveThinking: false }, /考えごとに外を読ませない/],
+    ];
+    for (const [setting, reason] of cases) {
+      const r = osvAccess(setting);
+      assert.ok('skipped' in r, `照会してしまう: ${JSON.stringify(setting)}`);
+      assert.match(r.skipped, reason);
+    }
+  });
+});
+
 describe('暇なときの考えごとにつながっている', () => {
+  /** 週の見回りを一回起こす。照会（api.osv.dev への POST）は偽の相手が受け、送られた数を返す。本物の外へは出ない */
+  async function watchInSession(patch: { network?: object; agent?: object }, opts: object = {}): Promise<{ sent: string; osvCalls: number }> {
+    const home = await tempDir('aas-secwatch-session-');
+    process.env.AAS_HOME = home;
+    process.env.AAS_STATE_DIR = join(home, 'state');
+    const { startFakeServer } = await import('./fake-server.ts');
+    const { Session } = await import('../src/core/session.ts');
+    const { DEFAULT_CONFIG } = await import('../src/config.ts');
+    const fake = await startFakeServer({ kind: 'stream', text: 'PROPOSAL\ntitle: x\nrationale: y\naction: z\n\nTASK_DONE' } as never);
+    const work = join(home, 'w');
+    await mkdir(join(work, 'src'), { recursive: true });
+    await writeFile(join(work, 'package-lock.json'), LOCK);
+    let osvCalls = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = url instanceof Request ? url.url : String(url);
+      if (new URL(target).hostname === OSV_HOST) {
+        osvCalls += 1;
+        const queries = JSON.parse(String(init?.body ?? '{}')).queries as unknown[];
+        return new Response(JSON.stringify({ results: queries.map(() => ({})) }), { headers: { 'content-type': 'application/json' } });
+      }
+      return realFetch(url, init);
+    }) as typeof fetch;
+    const config = {
+      ...DEFAULT_CONFIG,
+      providers: [{ id: 'p', kind: 'openai-compatible', baseUrl: fake.baseUrl, locality: 'local', models: ['m'] }],
+      candidates: ['p:m'], runtime: { kind: 'ollama' },
+      network: { inspector: { enabled: false }, ...patch.network },
+      agent: { root: work, approval: 'autoEdit', ...patch.agent },
+    } as never;
+    const s = await Session.create(config, { approve: () => Promise.resolve(false), ...opts } as never);
+    try {
+      const mode = BUILTIN_IDLE_MODES.find((m) => m.id === 'watch');
+      (s as unknown as { nextThought: () => Promise<unknown> }).nextThought = async () => ({ mode, dutyId: weeklyVulnWatch.id, reason: 'x' });
+      for await (const ev of s.think()) void ev;
+      return { sent: JSON.stringify(fake.bodies), osvCalls };
+    } finally {
+      globalThis.fetch = realFetch;
+      await s.close();
+      await fake.close();
+    }
+  }
+
+  test('**セッションは、設定と考えごとの選択肢をそのまま照会の決まりに渡す**（開いていれば照会し、どれか一つ閉じていれば照会しない）', async () => {
+    const opened = await watchInSession({ network: { enabled: true, allowedHosts: [OSV_HOST] } });
+    assert.equal(opened.osvCalls, 1, '開いているのに照会していない');
+    assert.match(opened.sent, /3 件を照会し、既知の脆弱性は見つかりませんでした/);
+    const closed: Array<[{ network?: object; agent?: object }, object, RegExp]> = [
+      [{ network: { enabled: true, allowedHosts: ['registry.npmjs.org'] } }, {}, /許可リストに api\.osv\.dev がありません/],
+      [{ network: { enabled: true, allowedHosts: [OSV_HOST] }, agent: { approval: 'ask' } }, {}, /agent\.approval/],
+      [{ network: { enabled: true, allowedHosts: [OSV_HOST] } }, { approveThinking: false }, /考えごとに外を読ませない/],
+    ];
+    for (const [patch, opts, reason] of closed) {
+      const r = await watchInSession(patch, opts);
+      assert.equal(r.osvCalls, 0, `閉じた設定で照会した: ${JSON.stringify({ patch, opts })}`);
+      assert.match(r.sent, reason);
+    }
+  });
+
   test('**週の日課で安全担当が起き、機械が数えた事実を受け取り、提案は「risk」になる**（外への道を閉じた設定では照会しない）', async () => {
     const home = await tempDir('aas-secwatch-session-');
     process.env.AAS_HOME = home;

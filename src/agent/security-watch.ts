@@ -21,7 +21,7 @@ import { basename } from 'node:path';
 import { workspaceFiles } from './tools/fs.ts';
 import { realSafeResolve } from './tools/paths.ts';
 import { decodeForReading } from './tools/decode.ts';
-import { readBoundedCut } from './tools/network.ts';
+import { readBoundedCut, DEFAULT_ALLOWED_HOSTS } from './tools/network.ts';
 import { isTestFile } from './test-patterns.ts';
 import { Ignores } from './ignore.ts';
 import { inspectInbound, inspectOutbound, frameOutside } from '../harness/gate.ts';
@@ -41,6 +41,11 @@ export interface Inventory {
   packages: DependencyEntry[];
   /** 版が決まっていないので照会できない依存（`requirements.txt` の `>=` など） */
   unpinned: string[];
+  /**
+   * 取ってきた場所が公開の場所（registry.npmjs.org・pypi.org）だと分からないので、照会に送らなかった依存（宣言ファイルごとの数）。
+   * 名前そのものが社内の物の名前のことがあるので、外へは出さず、ここにも名前を書かない
+   */
+  withheld: string[];
   /** 見た宣言ファイル */
   manifests: string[];
   /** 在るのに読めなかった宣言ファイルと理由 */
@@ -55,31 +60,67 @@ export function normalizePyPi(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-');
 }
 
-/** package-lock.json（lockfileVersion 1・2・3）から、入っている依存の名前と版を取る。 */
-export function readLockfile(text: string, from: string): DependencyEntry[] {
+/** 照会に送ってよい npm の registry。ここ以外（社内の registry・git・tarball の URL・手元のファイル）から取った依存は、名前も外へ出さない */
+export const NPM_REGISTRY_HOST = 'registry.npmjs.org';
+/** 照会に送ってよい版の形（`1.2.3`・`1.2.3-beta.1`）。URL や道が入った「版」は送らない */
+const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * 公開の npm registry の tarball の URL から、本当の名前を取る（`https://registry.npmjs.org/@s/p/-/p-1.0.0.tgz` → `@s/p`）。
+ * 別名で入れた包み（`node_modules/foo` の中身が lodash）も、URL は本当の名前を指すので、ここから取れば本当の名前で照会できる。
+ * 公開の registry でなければ undefined。
+ */
+export function publicNpmName(resolved: unknown): string | undefined {
+  if (typeof resolved !== 'string') return undefined;
+  let url: URL;
+  try {
+    url = new URL(resolved);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:' || url.hostname !== NPM_REGISTRY_HOST || url.port !== '' || url.username !== '' || url.password !== '') return undefined;
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return undefined;
+  }
+  return path.match(/^\/((?:@[^/@]+\/)?[^/@][^/]*)\/-\/[^/]+\.tgz$/)?.[1];
+}
+
+/**
+ * package-lock.json（lockfileVersion 1・2・3）から、入っている依存の名前と版を取る。
+ *
+ * 照会に送るのは、公開の registry（`registry.npmjs.org`）から取った依存だけ。`resolved` が社内の registry・git・tarball の URL・
+ * 手元のファイルなら、名前（`@corp/secret-sdk`）や URL（`git+https://git.corp.example/…`）が社内の情報なので送らない。
+ * 送らなかった数は `withheld` に足す（渡されたときだけ）。
+ */
+export function readLockfile(text: string, from: string, withheld?: { count: number }): DependencyEntry[] {
   const out: DependencyEntry[] = [];
+  const hold = (): void => { if (withheld) withheld.count += 1; };
   const data = JSON.parse(text.replace(/^﻿/, '')) as {
-    packages?: Record<string, { version?: unknown; link?: unknown }>;
+    packages?: Record<string, { version?: unknown; link?: unknown; resolved?: unknown }>;
     dependencies?: Record<string, unknown>;
   };
   if (data.packages && typeof data.packages === 'object') {
     for (const [key, entry] of Object.entries(data.packages)) {
       // 根（''）と、作業場の中の包み（workspaces。`node_modules/` を通らない・link）は、入れた依存ではない
-      const at = key.lastIndexOf('node_modules/');
-      if (at < 0 || !entry || typeof entry !== 'object' || entry.link === true) continue;
-      if (typeof entry.version !== 'string' || entry.version === '') continue;
-      out.push({ ecosystem: 'npm', name: key.slice(at + 'node_modules/'.length), version: entry.version, from });
+      if (key.lastIndexOf('node_modules/') < 0 || !entry || typeof entry !== 'object' || entry.link === true) continue;
+      const name = publicNpmName(entry.resolved);
+      if (!name || typeof entry.version !== 'string' || !SEMVER.test(entry.version)) { hold(); continue; }
+      out.push({ ecosystem: 'npm', name, version: entry.version, from });
     }
     return out;
   }
-  // lockfileVersion 1: 入れ子の dependencies
+  // lockfileVersion 1: 入れ子の dependencies。git の依存は version に URL が入る。別名は `npm:本当の名前@版`
   const walk = (deps: Record<string, unknown> | undefined, depth: number): void => {
     if (!deps || typeof deps !== 'object' || depth > 32) return;
-    for (const [name, raw] of Object.entries(deps)) {
-      const e = raw as { version?: unknown; dependencies?: Record<string, unknown> };
-      if (typeof e?.version === 'string' && !/^(?:file|link|git|github):/.test(e.version)) {
-        out.push({ ecosystem: 'npm', name, version: e.version, from });
-      }
+    for (const raw of Object.values(deps)) {
+      const e = raw as { version?: unknown; resolved?: unknown; dependencies?: Record<string, unknown> };
+      const name = publicNpmName(e?.resolved);
+      const version = typeof e?.version === 'string' ? e.version.replace(/^npm:(?:@[^/@]+\/)?[^@]+@/, '') : '';
+      if (name && SEMVER.test(version)) out.push({ ecosystem: 'npm', name, version, from });
+      else hold();
       walk(e?.dependencies, depth + 1);
     }
   };
@@ -87,15 +128,41 @@ export function readLockfile(text: string, from: string): DependencyEntry[] {
   return out;
 }
 
-/** requirements.txt から、`==` で版を決めた依存と、決めていない依存の名前を取る。 */
-export function readRequirements(text: string, from: string): { pinned: DependencyEntry[]; unpinned: string[] } {
+/** 照会に送ってよい PyPI の場所 */
+const PYPI_HOSTS = new Set(['pypi.org', 'pypi.python.org']);
+
+/** pip の requirements の一行に付く、その依存だけの選択肢（`--hash=sha256:…`・`--config-settings`）を落とす */
+function withoutOptions(spec: string): string {
+  return spec.replace(/\s+--?[A-Za-z][\s\S]*$/, '').trim();
+}
+
+/**
+ * requirements.txt から、`==` で版を決めた依存と、決めていない依存の名前を取る。
+ *
+ * pip-compile --generate-hashes の形（`requests==2.31.0 \` の後ろの行に `--hash=` が続く形、一行に `--hash=` を付けた形）も読む。
+ * 行末の `\` は次の行へ続く（pip の requirements の書き方）。
+ * 公開の PyPI でない場所を指す選択肢（`--index-url` が pypi.org 以外・`--extra-index-url`・`--no-index`・`--find-links`）があれば、
+ * そのファイルの依存はどれが社内の物か分からないので、照会に送らず `withheld` に数える。
+ */
+export function readRequirements(text: string, from: string): { pinned: DependencyEntry[]; unpinned: string[]; withheld: number } {
   const pinned: DependencyEntry[] = [];
   const unpinned: string[] = [];
-  for (const raw of text.replace(/\r\n/g, '\n').split('\n')) {
+  let privateIndex = false;
+  // 行の続き（`\` で終わる行）をつなげてから、注釈を落とす
+  const lines = text.replace(/\r\n/g, '\n').replace(/\\\n/g, ' ').split('\n');
+  for (const raw of lines) {
     const line = raw.replace(/(^|\s)#.*$/, '').trim();
-    // 空行・選択肢（-r・-e・--hash）・URL や道で指すものは、名前と版の組にならない
-    if (line === '' || line.startsWith('-') || /^[a-z][\w+.-]*:\/\//i.test(line) || /^[./\\]/.test(line)) continue;
-    const spec = line.split(';')[0]!.trim();
+    if (line.startsWith('-')) {
+      const opt = line.match(/^(-i|--index-url|--extra-index-url|--no-index|-f|--find-links)(?:[\s=]+(\S+))?/);
+      if (opt) {
+        const host = (() => { try { return new URL(opt[2] ?? '').hostname; } catch { return ''; } })();
+        if (!((opt[1] === '-i' || opt[1] === '--index-url') && PYPI_HOSTS.has(host))) privateIndex = true;
+      }
+      continue;
+    }
+    // 空行・URL や道で指すものは、名前と版の組にならない
+    if (line === '' || /^[a-z][\w+.-]*:\/\//i.test(line) || /^[./\\]/.test(line) || /\s@\s/.test(line)) continue;
+    const spec = withoutOptions(line.split(';')[0]!);
     const m = spec.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)\s*$/);
     if (m) pinned.push({ ecosystem: 'PyPI', name: normalizePyPi(m[1]!), version: m[2]!, from });
     else {
@@ -103,12 +170,13 @@ export function readRequirements(text: string, from: string): { pinned: Dependen
       if (name) unpinned.push(`${normalizePyPi(name)}（${from}）`);
     }
   }
-  return { pinned, unpinned };
+  if (privateIndex) return { pinned: [], unpinned, withheld: pinned.length };
+  return { pinned, unpinned, withheld: 0 };
 }
 
 /** 作業場の依存を棚卸しする。同じ名前と版は一つにまとめる。読めない宣言ファイルは理由を残して先へ進む。 */
 export async function inventoryDependencies(root: string, files?: string[]): Promise<Inventory> {
-  const inv: Inventory = { packages: [], unpinned: [], manifests: [], unreadable: [] };
+  const inv: Inventory = { packages: [], unpinned: [], withheld: [], manifests: [], unreadable: [] };
   const listed = files ?? (await workspaceFiles(root)).files;
   const manifests = listed.filter((f) => basename(f) === LOCKFILE || REQUIREMENTS.test(basename(f)));
   const seen = new Set<string>();
@@ -125,11 +193,15 @@ export async function inventoryDependencies(root: string, files?: string[]): Pro
     inv.manifests.push(rel);
     let got: DependencyEntry[];
     try {
-      if (basename(rel) === LOCKFILE) got = readLockfile(text, rel);
-      else {
+      if (basename(rel) === LOCKFILE) {
+        const held = { count: 0 };
+        got = readLockfile(text, rel, held);
+        if (held.count > 0) inv.withheld.push(`${rel} の ${held.count} 件（取ってきた場所が ${NPM_REGISTRY_HOST} ではない・分からない）`);
+      } else {
         const r = readRequirements(text, rel);
         got = r.pinned;
         inv.unpinned.push(...r.unpinned);
+        if (r.withheld > 0) inv.withheld.push(`${rel} の ${r.withheld} 件（pypi.org 以外の場所を指している）`);
       }
     } catch (e) {
       inv.unreadable.push(`${rel}（${e instanceof Error ? e.message : String(e)}）`);
@@ -188,6 +260,31 @@ export interface OsvOptions {
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+
+/** 照会してよいかを決める設定（セッションの設定と、考えごとの選択肢） */
+export interface OsvAccessSetting {
+  network?: { enabled?: boolean; allowedHosts?: string[]; timeoutMs?: number };
+  /** `agent.approval` */
+  approval?: string;
+  /** 暇なときの考えごとに外を読ませるか（false で閉じる） */
+  approveThinking?: boolean;
+}
+
+/**
+ * 脆弱性の見回りで、既知の脆弱性を照会してよいか。考えごとの外を読む決まり（セッションの `approve` の network）と揃える:
+ * 外への道を閉じている・行き先の許可リストに無い・外へ出るたびに尋ねる設定・考えごとに外を読ませない、のどれかなら照会しない（理由を返す）。
+ * 四つの決まりのどれかが抜けると、利用者が閉じたはずの道から外へ出る。
+ */
+export function osvAccess(setting: OsvAccessSetting, signal?: AbortSignal): OsvOptions | { skipped: string } {
+  const net = setting.network ?? {};
+  if (net.enabled === false) return { skipped: '設定で外への道を閉じています（network.enabled）' };
+  if (!(net.allowedHosts ?? DEFAULT_ALLOWED_HOSTS).includes(OSV_HOST)) {
+    return { skipped: `行き先の許可リストに ${OSV_HOST} がありません（network.allowedHosts）` };
+  }
+  if (setting.approval === 'ask') return { skipped: '外へ出るたびに尋ねる設定です。見回りは尋ねられないので照会していません（agent.approval）' };
+  if (setting.approveThinking === false) return { skipped: '暇なときの考えごとに外を読ませない設定です' };
+  return { ...(signal ? { signal } : {}), ...(net.timeoutMs !== undefined ? { timeoutMs: net.timeoutMs } : {}) };
 }
 
 /**
@@ -368,10 +465,11 @@ export async function scanSource(root: string, files?: string[]): Promise<Source
   const scan: SourceScan = { risks: [], scanned: 0, skippedTests: 0 };
   const notes: string[] = 'incomplete' in listed && listed.incomplete ? [listed.incomplete] : [];
   const targets = [...listed.files];
-  // 根の . で始まる秘密のファイルは、.gitignore で外していないときだけ見る（外していればリポジトリには入らない）
+  // 根の . で始まる秘密のファイルは、.gitignore で外していないときだけ見る（外していればリポジトリには入らない）。
+  // 作業場の一覧（workspaceFiles）は . で始まるものも拾うので、渡された一覧に在れば足さない（二度数えない）
   try {
     const ign = await Ignores.load(root);
-    for (const name of ROOT_SECRET_FILES) if (!ign.ignores(name, false)) targets.push(name);
+    for (const name of ROOT_SECRET_FILES) if (!ign.ignores(name, false) && !targets.includes(name)) targets.push(name);
   } catch (e) {
     notes.push(`.gitignore を読めないので、根の . で始まるファイル（.env など）は見ていません（${e instanceof Error ? e.message : String(e)}）`);
   }
@@ -436,6 +534,8 @@ export function describeSecurityWatch(w: SecurityWatch, max = 30): string {
     lines.push(`宣言: ${inv.manifests.join(', ')}`, `版の決まった依存 ${inv.packages.length} 件（npm ${npm} 件、PyPI ${pypi} 件）`);
   }
   if (inv.unpinned.length > 0) lines.push(`版が決まっていないので照会していない: ${inv.unpinned.slice(0, 10).join(', ')}${inv.unpinned.length > 10 ? ` 他 ${inv.unpinned.length - 10} 件` : ''}`);
+  // 名前が社内の物の名前のことがあるので、数だけを書く
+  if (inv.withheld.length > 0) lines.push(`社内の物かもしれないので照会に送っていない（既知の脆弱性は確かめていない）: ${inv.withheld.join(', ')}`);
   if (inv.unreadable.length > 0) lines.push(`読めなかった宣言: ${inv.unreadable.join(', ')}`);
 
   lines.push('', `## 既知の脆弱性（${OSV_HOST} への照会）`);
