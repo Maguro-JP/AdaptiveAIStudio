@@ -97,11 +97,13 @@ body {
 .side-open:hover { color: var(--text); }
 
 /* **名前が入る幅を残す。**同じ行に押しものを三つ並べたので、名前の枠が 107px
-   しか残らず、137px 要る名前が切れていた（実測）。余白から削る。 */
-.side-top { display: flex; align-items: center; gap: 4px; }
-.side-top .icon { padding: 0 5px; }
+   しか残らず、137px 要る名前が切れていた（実測）。余白から削る。
+   ▦（ブロックでつくる）を足して押しものが四つになり、また 5px 切れていた（枠 112px に 117px、
+   2026-12-02 に sweep で実測）。並びの隙間・押しものの横の余白・名前の前の丸との隙間を、もう一段詰める。 */
+.side-top { display: flex; align-items: center; gap: 2px; }
+.side-top .icon { padding: 0 4px; }
 .side-top .brand {
-  flex: 1; min-width: 0; font-size: .95rem;
+  flex: 1; min-width: 0; font-size: .95rem; gap: 6px;
   /* **溢れさせない。**溢れると、右に並べた押しものの上へ字が乗る
      （⊞ を足したときに実際に重なった）。 */
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1371,7 +1373,7 @@ dialog.wide { width: min(46rem, 92vw); }
 .search-at { font-size: .78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .search-ask { flex: 0 0 auto; font-size: .78rem; padding: 0 4px; }
 .search-line { font-size: .78rem; color: var(--dim); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
-.side-top a.icon { color: var(--dim); text-decoration: none; padding: 0 5px; }
+.side-top a.icon { color: var(--dim); text-decoration: none; padding: 0 4px; }
 .side-top a.icon:hover { color: var(--text); }
 
 /* 設定 → スマホ */
