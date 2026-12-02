@@ -92,6 +92,7 @@ import { describeServers, deliverableCount } from '../mcp/tools.ts';
 import { listenOrExplain } from '../core/listen.ts';
 import { crossSiteReason } from './origin.ts';
 import { PhoneAccess, isLoopback, isPrivateAddress, canListenOn, lanAddresses, openWithoutToken, cookieFor } from './phone.ts';
+import { Requests, isRequestId } from './requests.ts';
 import { qrSvg } from './qr.ts';
 import {
   RUNTIME_KINDS, KIND_LABELS, isRuntimeKind, readSavedRuntime, saveRuntime,
@@ -247,6 +248,8 @@ export type UiEvent =
   | { type: 'queue'; waiting: number }
   /** 会話の一覧が変わった。画面は取り直す。 */
   | { type: 'conversations' }
+  /** スマホから出した頼みの記録が動いた。スマホの画面は取り直す（docs/PHONE.md の「頼み」）。 */
+  | { type: 'requests' }
   /** やり残しの控えが動いた。画面に取り直させる。 */
   | { type: 'unfinished' }
   /** 戻り先が増えた・減った。画面の一覧を取り直させる。 */
@@ -338,6 +341,8 @@ export class UiServer {
   /** LAN に開けた住所と番号（スマホに見せる URL を組むため）。 */
   #phoneWhere: Array<{ host: string; port: number }> = [];
   #phoneProblem = '';
+  /** スマホから出した頼みの記録（docs/PHONE.md の「頼み」）。立ち上げで読む。 */
+  #requests?: Requests;
   /** 点検を回す係。状態（走っている子）はそちらが持つ。 */
   /** 記録をファイルにも残す。困ったときの報告に、ここから直近を入れる。 */
   readonly #logFile = new LogFile(join(stateDir(), 'logs', 'ui.log'));
@@ -587,6 +592,12 @@ export class UiServer {
   /** 画面へ流す。誰も見ていなくても落ちない。 */
   /** `root` は、差分を出した本体の作業場（渡さなければ、いまの本体の作業場）。差分から戻すとき、別の作業場へ当てないために覚える。 */
   broadcast(event: UiEvent, root?: string): void {
+    // スマホから出した頼みの記録を進める（送りの道の中には手を入れず、流す出来事を横から見る）
+    if (event.type === 'busy' || event.type === 'session') {
+      const stopNow = this.#requests?.observe(event);
+      // 走り出す前に「止める」が押されていた頼み。走り出した所で止める（出来事を流し終えてから）
+      if (stopNow) queueMicrotask(() => this.#stopRun(stopNow));
+    }
     // 画面に流すものの一部を、ファイルにも残す（記録・会話の終わり・落ちた理由）。
     if (event.type === 'log') {
       void this.#logFile.append(`[${event.level}] ${event.text}`).catch(() => undefined);
@@ -655,6 +666,10 @@ export class UiServer {
     const actual = await listenOrExplain(server, { port, host, what: '画面' });
     this.#url = `http://${host}:${actual}/`;
     this.#phone = await PhoneAccess.load(join(stateDir(), 'phone.json'));
+    this.#requests = await Requests.load(join(stateDir(), 'requests.json'), {
+      onChange: () => this.broadcast({ type: 'requests' }),
+      onProblem: (why) => this.broadcast({ type: 'log', level: 'warn', text: `スマホからの頼みの記録を書けませんでした（${why}）` }),
+    });
     if (this.#phone.enabled) await this.#openPhone();
     await this.#pickInProcPort();
     // 前に消した会話を本当に消す。消した直後は「戻す」で戻せるよう `trash/` に移してあるだけ（`Conversations.remove`）。
@@ -968,6 +983,7 @@ export class UiServer {
         this.broadcast({ type: 'log', level: 'error', text: notReady });
         this.broadcast({ type: 'session', event: { type: 'log', level: 'error', text: notReady }, conversationId });
         this.broadcast({ type: 'stateChanged' });
+        this.#requests?.dropWaiting(conversationId, text, 'failed', `始められませんでした（${notReady.split('\n')[0]}）`);
         return;
       }
       // **読み込む前に組んだセッションを、抱えたままにしない。**
@@ -982,6 +998,9 @@ export class UiServer {
       this.#bg(this.#drive(session, full.text, undefined, { said: text, images: full.images, ...(editor ? { editor } : {}) }),
         '依頼の実行が落ちました');
       started = true;
+    } catch (e) {
+      this.#requests?.dropWaiting(conversationId, text, 'failed', `始められませんでした（${e instanceof Error ? e.message : String(e)}）`);
+      throw e;
     } finally {
       this.#prep -= 1;
       this.#preparingFor.delete(conversationId);
@@ -1328,6 +1347,8 @@ export class UiServer {
     await timed('書けていないやりとりを書くの', async () => {
       if (this.#session && !this.#mainBusy(this.#session)) await this.#flushBeforeLeaving(this.#session);
     });
+    // 途中の頼みは、止まったと記録してから閉じる（閉じると走っている依頼が止まる。それを「人が止めた」と書かない）
+    await timed('頼みの記録を書くの', async () => this.#requests?.shutdown());
     await timed('会話を閉じるの', async () => this.#session?.close());
     // 自分の中に立てた口（inproc）も閉じる。閉じないと、画面を止めても
     // プロセスが生き続ける（検査が終わらないことで気づいた）。
@@ -1575,7 +1596,7 @@ export class UiServer {
     }
 
     if (path === '/api/send' && req.method === 'POST') {
-      const body = await readBody(req) as { text?: string; attachments?: unknown; editor?: unknown; conversationId?: unknown };
+      const body = await readBody(req) as { text?: string; attachments?: unknown; editor?: unknown; conversationId?: unknown; request?: unknown; retryOf?: unknown };
       /*
        * どの会話へ送るかは、送った画面が言う（`conversationId`。null はトップ＝新しい会話）。本体の「見ている会話」は一つで、
        * 別のタブで選び直す・見回りがやり残しを再開する・送ってすぐ別の会話を押す、のどれでも書き換わる。それを見て送り先を
@@ -1632,6 +1653,8 @@ export class UiServer {
       this.#prep += 1;
       let held = true;
       const release = (): void => { if (held) { held = false; this.#prep -= 1; } };
+      // スマホの「頼み」として記録する分の名前（docs/PHONE.md）。送りの道は同じで、記録するかどうかだけが違う
+      let requestId: string | undefined;
       try {
       let mustLoad = false;
       const notReady = await this.#readyToThink(false);
@@ -1646,12 +1669,16 @@ export class UiServer {
       const conversationId = typeof named === 'string' ? named : await this.#currentConversation();
       if (typed) await this.#conversations.titleIfUnset(conversationId, typed).catch(() => undefined);
       this.broadcast({ type: 'conversations' });
+      if (body?.request === true && typed) {
+        requestId = this.#requests?.add(typed, conversationId, isRequestId(body.retryOf) ? body.retryOf : undefined).id;
+      }
+      const asRequest = requestId ? { requestId } : {};
       // **断らない。**書いたものを突き返されるのがいちばん不快で、
       // しかも書き直させることになる。動いている間は順番に積む。
       // 別の会話への依頼も積める（手が一つでも、口は会話ごと）。
       const live = this.#session;
       if (live && this.#canRunBeside(live, conversationId, editor, 1)) {
-        send(res, 202, { accepted: true, conversationId, loading: false });
+        send(res, 202, { accepted: true, conversationId, loading: false, ...asRequest });
         this.#bg(this.#driveBeside(live, conversationId, text, attached), '依頼の実行が落ちました');
         return;
       }
@@ -1661,12 +1688,12 @@ export class UiServer {
       if (this.#prep > 1 || (live && (this.#mainBusy(live, 1) || this.#side.has(conversationId)))) {
         this.#queue.push({ text, attached, conversationId, ...(editor ? { editor } : {}) });
         this.broadcast({ type: 'queue', waiting: this.#queue.length });
-        return send(res, 202, { queued: this.#queue.length, conversationId });
+        return send(res, 202, { queued: this.#queue.length, conversationId, ...asRequest });
       }
 
       if (mustLoad) {
         // 受け取ったことだけ先に返し、読み込みと答えは出来事として流す。
-        send(res, 202, { accepted: true, conversationId, loading: true });
+        send(res, 202, { accepted: true, conversationId, loading: true, ...asRequest });
         this.#bg(this.#loadThenDrive(text, attached, conversationId, editor), '依頼の実行が落ちました');
         return;
       }
@@ -1679,7 +1706,7 @@ export class UiServer {
         // 肝心の指示が末尾に押しやられて、モデルが取りこぼす。
         const full = await this.#compose(session, text, attached, editor);
         // 受け取ったことだけ先に返し、続きは出来事として流す。
-        send(res, 202, { accepted: true, conversationId, loading: false });
+        send(res, 202, { accepted: true, conversationId, loading: false, ...asRequest });
         // 判じるのは、利用者が打った分だけ（差し込んだ中身は利用者の言葉ではない）。
         this.#bg(this.#drive(session, full.text, undefined, { said: text, images: full.images, ...(editor ? { editor } : {}) }),
           '依頼の実行が落ちました');
@@ -1687,6 +1714,10 @@ export class UiServer {
         release();
       }
       return;
+      } catch (e) {
+        // 記録したあとで落ちた頼みを「待ち」のまま残さない
+        if (requestId) this.#requests?.fail(requestId, `始められませんでした（${e instanceof Error ? e.message : String(e)}）`);
+        throw e;
       } finally {
         release();
         // 手を持っている間に積まれた分は、走り出した依頼の終わりが流す。走り出さずに離した（断った・落ちた）ときは、ここで流す
@@ -2446,6 +2477,46 @@ export class UiServer {
     if (path === '/api/changes' && req.method === 'GET') {
       // 書き換えたファイル。画面の「変更したファイル」のパネルが、開いたときに取り直す。
       return send(res, 200, { files: [...this.#changes.values()] });
+    }
+
+    /*
+     * スマホから出した頼みの記録（docs/PHONE.md の「頼み」）。出すのは `/api/send` に `request: true` を付けて送る（道は会話と同じ）。
+     * ここは見る口と、一つだけ止める口。PC の画面の口からも同じものが見える。
+     */
+    if (path === '/api/requests' && req.method === 'GET') {
+      const requests = this.#requests;
+      if (!requests) return send(res, 503, { error: 'まだ立ち上げの途中です' });
+      const id = url.searchParams.get('id');
+      if (id === null) return send(res, 200, { requests: requests.summaries(), open: requests.openCount });
+      const one = isRequestId(id) ? requests.get(id) : undefined;
+      if (!one) return send(res, 404, { error: 'その頼みはありません（古いものは一覧から外れます）' });
+      return send(res, 200, { request: one });
+    }
+
+    if (path === '/api/requests/stop' && req.method === 'POST') {
+      const requests = this.#requests;
+      if (!requests) return send(res, 503, { error: 'まだ立ち上げの途中です' });
+      const body = await readBody(req) as { id?: unknown };
+      const one = isRequestId(body?.id) ? requests.get(body.id) : undefined;
+      if (!one) return send(res, 404, { error: 'その頼みはありません' });
+      if (one.state === 'done' || one.state === 'stopped') return send(res, 409, { error: 'その頼みは、もう終わっています', state: one.state });
+      const head = one.text.split('\n')[0]?.slice(0, 60) ?? '';
+      let dequeued = false;
+      if (one.state === 'waiting') {
+        // 順番待ちから外す。同じ会話の同じ文を一つだけ（ほかの順番待ちには触らない）
+        const at = this.#queue.findIndex((q) => q.conversationId === one.conversationId && q.text.slice(0, one.text.length) === one.text);
+        if (at >= 0) {
+          this.#queue.splice(at, 1);
+          dequeued = true;
+          this.broadcast({ type: 'queue', waiting: this.#queue.length });
+          this.broadcast({ type: 'log', level: 'info', text: `スマホから、順番待ちの頼みを取り消しました: ${head}` });
+        }
+      }
+      requests.askStop(one.id, { dequeued });
+      // 走っていれば止める。まだ走り出していない（読み込みの途中）なら、走り出した所で止める（`broadcast` が見る）
+      const stopping = one.state === 'working' ? this.#stopRun(one.conversationId) : false;
+      if (stopping) this.broadcast({ type: 'log', level: 'info', text: `スマホから、頼みを止めました: ${head}` });
+      return send(res, 200, { ok: true, state: requests.get(one.id)?.state ?? one.state });
     }
 
     if (path === '/api/tasks' && req.method === 'GET') {
@@ -3756,13 +3827,33 @@ export class UiServer {
     // モデルの取得も止める（取りかけた分は残るので、もう一度押せば続きから取る）
     this.#fetchAbort?.abort();
     // 順番待ちも取り消す。残すと、止めた依頼の終わりで次が「続けます」で走り出す（■ が効かないと見える）
-    const dropped = this.#queue.splice(0).length;
+    const gone = this.#queue.splice(0);
+    for (const q of gone) this.#requests?.dropWaiting(q.conversationId, q.text, 'cancelled', 'PC の画面で止められました（順番待ちごと取り消し）');
+    const dropped = gone.length;
     if (dropped > 0) {
       this.broadcast({ type: 'queue', waiting: 0 });
       this.broadcast({ type: 'log', level: 'warn', text: `順番待ちの依頼 ${dropped} 件も取り消しました` });
     }
     this.#session?.abort();
     return dropped;
+  }
+
+  /**
+   * 一つの会話で走っている依頼だけを止める（スマホの頼みの「止める」）。順番待ちの次は、今までどおり続く。
+   * ほかに走っているものが無ければ、待っている承認も拒否として解く（答えが無いのは許可ではない。■ と同じ）。
+   * ほかに走っているものがあるときは、どの依頼の承認かを見分けられないので解かない（押すか、10 分で拒否になる）。
+   */
+  #stopRun(conversationId: string): boolean {
+    const side = this.#side.get(conversationId);
+    const main = this.#runningId === conversationId;
+    if (!side && !main) return false;
+    const others = this.#side.size + (this.#runningId !== undefined ? 1 : 0) - 1;
+    if (others === 0) {
+      for (const { finish } of [...this.#pending.values()]) finish(false);
+    }
+    if (side) side.conv.running?.abort();
+    else this.#session?.abortMain();
+    return true;
   }
 
   #busyNow(session: Session): boolean {
@@ -4441,6 +4532,8 @@ export class UiServer {
     const conversationId = this.#loadedId;
     this.#runningId = conversationId;
     this.#inFlight = { conversationId, asked: text, text: '', seq: 0 };
+    // やり残しの続きとして本体が自分から再開した。本体の都合で止まっていた頼みは、記録も作業中に戻す
+    if (resuming && conversationId) this.#requests?.resumed(conversationId);
     this.broadcast({ type: 'busy', busy: true, conversationId });
     // どう終わったか。**終わり方を見て、やり残しを控える。**
     let settled: { reason: string; verified: boolean; checked: string } | undefined;
@@ -5081,6 +5174,7 @@ export class UiServer {
         this.broadcast({ type: 'log', level: 'warn', text: `順番待ちの依頼を始められませんでした（${(e as Error).message}）。順番待ちに戻しました: ${head}` });
       } else {
         this.broadcast({ type: 'log', level: 'error', text: `順番待ちの依頼を ${failures} 回続けて始められなかったので、外しました（${(e as Error).message}）。送り直してください: ${next.text}` });
+        this.#requests?.dropWaiting(next.conversationId, next.text, 'failed', `${failures} 回続けて始められませんでした（${(e as Error).message}）`);
       }
       this.broadcast({ type: 'queue', waiting: this.#queue.length });
       return;

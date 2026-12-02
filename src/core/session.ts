@@ -1725,6 +1725,11 @@ export class Session {
     for (const conv of this.#active) conv.running?.abort();
   }
 
+  /** 既定の会話で動いている依頼だけを止める。横で走っている会話は止めない（一つの頼みだけを止める口のため）。 */
+  abortMain(): void {
+    this.#conv.running?.abort();
+  }
+
   /**
    * 指示を受けて、起きたことを順に返す。
    *
