@@ -56,7 +56,7 @@
 | `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み | 善意で始まる事故 |
 | `test-protection` | テストの削除・skip 化 | 「通すために確認をやめる」 |
 | `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` | 不可逆な操作 |
-| `read-before-write` | 既存ファイルを読まずに全文上書き | 知らない内容を消す |
+| `read-before-write` | 既存ファイルを読まずに全文上書き（範囲を付けた読みは、先頭から終わりまで全部が返ったときだけ、読んだと数える） | 知らない内容を消す |
 | `no-repeated-writes` | 同一内容の再書き込み | 行き詰まりの兆候 |
 | `blast-radius` | 一度の依頼で N 件を超える書き換え | 理解できていない兆候 |
 | `requires-deliberation` | 守りの仕掛けへの変更、広がりすぎた書き換え | 独りで決めさせない |
