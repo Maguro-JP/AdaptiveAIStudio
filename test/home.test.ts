@@ -338,6 +338,74 @@ describe('CI の使い方', () => {
     assert.match(installer, /needs: prepare\n/, 'installer が prepare を待たない（止めても setup.exe を組む）');
   });
 
+  /*
+   * 1 日の回が落ちて、取り戻しに release/v* のブランチを押して今月の版を出した場合
+   * （別のコミットから手で出した場合も同じ）。その Release は毎月の分の回のコミットを指さないので、
+   * 回と Release の突き合わせだけでは止まらず、2 日・3 日の回が版をもう一つ上げていた。
+   * 今月公開した版の Release があれば止める。
+   */
+  test('今月の版を release/v* やタグで出した後も、毎月の分は組まない（版を二つ上げない）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    // 版の名前の形。タグの v1.2.3 と release/v1.2.3 のブランチを版に数え、portable などは数えない
+    const ver = /VER='([^']+)'/.exec(check)?.[1];
+    assert.ok(ver, '版の名前の形（VER）が無い');
+    const isVersion = new RegExp(ver);
+    for (const name of ['v0.12.11', 'release/v0.12.11', 'v1.0.0']) {
+      assert.ok(isVersion.test(name), `${name} を版に数えない`);
+    }
+    for (const name of ['portable', 'main', 'v0.12', 'v0.12.11-rc1', 'release/portable', 'xv0.12.11', 'release/v0.12.11/x']) {
+      assert.ok(!isVersion.test(name), `${name} を版に数えている`);
+    }
+    // 今月公開した Release のうち、版の名前のもの（下書きは published_at が無いので入らない）
+    const monthTags = /MONTH_TAGS=\$\(gh api [^\n]*\\\n[^\n]*\n/.exec(check)?.[0];
+    assert.ok(monthTags, '今月公開した版を見ていない（MONTH_TAGS が無い）');
+    assert.ok(monthTags.includes('"repos/${GITHUB_REPOSITORY}/releases"'), 'Release を見ていない');
+    assert.ok(monthTags.includes('select((.published_at // \\"\\") >= \\"${SINCE}\\")'), '今月公開したものに絞っていない');
+    assert.ok(monthTags.includes('select(.tag_name | test(\\"${VER}\\"))'), '版の名前で絞っていない（portable なども数える）');
+    // 今月の版が在れば、どこから出したものでも止める
+    assert.match(check, /if \[ -n "\$\{MONTH_TAGS\}" \]; then GO=false; fi/, '今月の版が在っても止めない');
+    // 今月の schedule の回は、この回を除いて見る（下の待ち合わせにも同じ絞りがあるので、回の読み方そのものを見る）
+    const runs = /RUNS=\$\(gh api [^\n]*\\\n[^\n]*\\\n[^\n]*\n/.exec(check)?.[0];
+    assert.ok(runs, '今月の schedule の回を読んでいない（RUNS が無い）');
+    assert.ok(runs.includes('select(.id != ${GITHUB_RUN_ID})'), 'この回自身を今月の回に数えている（いつも止まる）');
+  });
+
+  /*
+   * release/v* のブランチやタグの回が版を組んでいる最中に毎月の分が起きると、まだ Release が無いので
+   * 組み始め、その回の版と合わせて同じ月に版が二つ上がる。終わるのを待ってから今月の版を見る。
+   * 待たずに止めると、その回が落ちたときに今月の分が出ない（止めた回は成功に数えられる）。
+   */
+  test('版を組んでいる最中の release/v* やタグの回があれば、終わるのを待ってから今月の版を見る', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    const wait = /for _ in \$\(seq 1 (\d+)\); do\n([\s\S]*?)\n\s+done\n/.exec(check);
+    assert.ok(wait, '版を組んでいる回を待たない');
+    const loop = wait[2];
+    assert.ok(loop, '待つ所の中身が無い');
+    // 待つのは、この回を除く、終わっていない、版の名前の回（release/v* のブランチ・タグ）だけ
+    assert.match(loop, /actions\/workflows\/release\.yml\/runs"/, '回を読んでいない');
+    assert.match(loop, /select\(\.id != \$\{GITHUB_RUN_ID\}\)/, 'この回自身を待っている（終わらない）');
+    assert.match(loop, /select\(\.status != \\"completed\\"\)/, '終わった回まで待っている');
+    assert.match(loop, /select\(\(\.head_branch \/\/ \\"\\"\) \| test\(\\"\$\{VER\}\\"\)\)/,
+      'main の回（手動・schedule）まで待っている');
+    assert.match(loop, /if \[ -z "\$\{BUILDING\}" \]; then break; fi/, '組んでいる回が無くても待ち続ける');
+    assert.match(loop, /\n\s+sleep 60$/, '1 分ずつ待っていない');
+    // 待ちきれなければ落とす。成功で終えると、次の日の回が「成功した回がある」で止まる
+    assert.match(check, /if \[ -n "\$\{BUILDING\}" \]; then\n(?:\s+echo [^\n]*\n)*\s+exit 1\n/, '待ちきれなくても組む・成功で終える');
+    // 段の時間切れは、待つ長さ（回数 × 1 分）より長い
+    const timeout = Number(/\n\s+timeout-minutes: (\d+)\n/.exec(check)?.[1]);
+    assert.ok(timeout > Number(wait[1]), `段の時間切れ（${timeout} 分）が待つ長さ（${wait[1]} 分）より短い`);
+    // 待つのは schedule の回だけ。待ち終えてから今月の回と Release を読む（先に読むと、組み終えた版を見落とす）
+    const at = (s: string): number => check.indexOf(s);
+    assert.ok(at('!= "schedule" ]') >= 0 && at('!= "schedule" ]') < at('for _ in'), 'タグや release/v* の回まで待つ');
+    for (const read of ['RUNS=', 'RELEASED=', 'MONTH_TAGS=']) {
+      assert.ok(at(read) > at('for _ in'), `待つ前に ${read} を読んでいる`);
+    }
+  });
+
   test('続けて押したら、前のものは打ち切る', sourceOnly, async () => {
     for (const f of ['ci.yml', 'release.yml']) {
       const raw = await readFile(join(installRoot(), '.github', 'workflows', f), 'utf8');
