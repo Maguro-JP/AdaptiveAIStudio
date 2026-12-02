@@ -7,7 +7,8 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tempDir } from './tmp.ts';
@@ -133,6 +134,59 @@ describe('起動したら裏で読んでおく', () => {
       assert.equal(r.body.loading, true);
       await until(() => answered(base, r.body.conversationId!), '頼まれてから読んで答える');
       assert.equal(counter.loads, 1);
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
+describe('llama.cpp の道も、起動の裏で読んでおく', () => {
+  const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-llama-server.mjs');
+
+  async function buildLlama(warm?: { enabled: boolean }) {
+    const models = await tempDir('aas-preload-models-');
+    await writeFile(join(models, 'a-7b.gguf'), 'GGUF');
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: models, basePort: port, ...(warm ? { warm } : {}),
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    return { s, port };
+  }
+
+  async function llamaAnswers(port: number): Promise<boolean> {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(1500) });
+      return r.ok;
+    } catch { return false; }
+  }
+
+  test('送っていなくても llama-server が読み終えている', async () => {
+    const { s, port } = await buildLlama();
+    try {
+      assert.equal(await llamaAnswers(port), false, '読む前から答えている');
+      await s.preload();
+      assert.equal(await llamaAnswers(port), true, '起動時に読んでいない（最初の送信で読む形のまま）');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('warm.enabled: false なら llama.cpp も読まない（対）', async () => {
+    const { s, port } = await buildLlama({ enabled: false });
+    try {
+      await s.preload();
+      assert.equal(await llamaAnswers(port), false, '切っているのに読んでいる');
     } finally {
       await s.stop();
     }

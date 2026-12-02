@@ -490,14 +490,16 @@ export class UiServer {
   /**
    * 裏でモデルを読んでおく（常時ロード）。
    *
-   * `runtime.warm.enabled: false` なら読まない。この中で読む道（inproc）だけ。
+   * `runtime.warm.enabled: false` なら読まない。この中で読む道（inproc）と、
+   * llama.cpp の道（llamacpp）が対象。Ollama は自前でモデルを保持するので触らない。
    * 読めなかった理由は流れに出し、送ったときにもう一度、会話に出る。
    */
   async preload(): Promise<void> {
     if (this.#opts.config.runtime?.warm?.enabled === false) return;
-    if ((this.#opts.config.runtime?.kind ?? 'inproc') !== 'inproc') return;
+    const kind = this.#opts.config.runtime?.kind ?? 'inproc';
+    if (kind !== 'inproc' && kind !== 'llamacpp') return;
     if (this.#preloading) return this.#preloading;
-    const run = this.#readyToThink(true)
+    const run = (kind === 'llamacpp' ? this.#warmLlamacpp() : this.#readyToThink(true))
       .then((notReady) => {
         if (notReady && notReady !== NOT_LOADED_YET) {
           this.broadcast({ type: 'log', level: 'warn', text: `先に読んでおけませんでした: ${notReady.split('\n')[0]}` });
@@ -510,6 +512,31 @@ export class UiServer {
       .finally(() => { this.#preloading = undefined; });
     this.#preloading = run;
     return run;
+  }
+
+  /**
+   * llama.cpp の道も、起動の裏で読んでおく。
+   *
+   * ここが inproc だけだったので、llama-server の読み込み（実測 40〜161 秒、
+   * 機械の混み具合で変わる）は起動時ではなく、最初の送信の待ちの中に入っていた。読む相手は、送ったときに
+   * 読むものと同じ選び方（`#modelToRead`）にし、読むこと自体は `ensureLoaded` に
+   * 任せる。読み終えた llama-server はランタイムが保持するので、送りが来ても
+   * 二重には読まず、読み込みの待ちは消える。
+   */
+  async #warmLlamacpp(): Promise<void> {
+    const runtime = await this.#localRuntime();
+    if (runtime.loaded().length > 0) return;
+    const models = await runtime.list();
+    const ref = await this.#modelToRead(models);
+    if (!ref) return;
+    this.#loading = { ref, began: Date.now() };
+    this.#jobsChanged();
+    try {
+      await runtime.ensureLoaded(ref);
+    } finally {
+      this.#loading = undefined;
+      this.#jobsChanged();
+    }
   }
   /** モデルの土台。要るときに一度だけ組み立てる。 */
   #runtime?: LocalRuntime;
