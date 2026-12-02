@@ -284,12 +284,58 @@ describe('CI の使い方', () => {
     assert.match(raw, /tags:/, 'タグでしか回らない形になっていない');
   });
 
-  test('bundle は毎月 1 日 09:00 JST に組み、setup.exe も同じ版で組む', sourceOnly, async () => {
+  test('bundle は毎月 1 日 09:23 JST に組み、setup.exe も同じ版で組む', sourceOnly, async () => {
     const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
-    // UTC の 1 日 00:00 が JST の 1 日 09:00。ほかの予定（毎週など）を足さない
-    assert.deepEqual([...raw.matchAll(/cron:\s*'([^']+)'/g)].map((m) => m[1]), ['0 0 1 * *']);
+    // UTC の 1 日 00:23 が JST の 1 日 09:23。2 日・3 日は 1 日の分が落ちたときの取り戻し（下の試験）。
+    // ほかの予定（毎週など）を足さない
+    assert.deepEqual([...raw.matchAll(/cron:\s*'([^']+)'/g)].map((m) => m[1]), ['23 0 1-3 * *']);
     assert.match(raw, /installer:\n\s+if:[^\n]*github\.event_name == 'schedule'/, '毎月の分で setup.exe を組まない');
     assert.match(raw, /needs\.prepare\.outputs\.tag/, 'setup.exe の版を prepare と別に決めている');
+  });
+
+  /*
+   * 毎時 0 分の schedule は混むと遅れ、落ちることもある（docs.github.com の schedule の説明）。
+   * 0 分にしていた間、11 月の回は 5 時間半、12 月の回は 15 時間半遅れた。
+   * 分をずらし、1 日に落ちても 2 日・3 日に取り戻す。取り戻しの回が、出した後にもう一度組むと
+   * 版が二つ上がるので、今月の分が出ていれば何もしない段（monthly-check）を前に置く。
+   */
+  test('毎月の分は 0 分を避け、1 日に落ちても 2 日・3 日に取り戻す', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const cron = /cron:\s*'([^']+)'/.exec(raw)?.[1];
+    assert.ok(cron, 'cron が無い');
+    const [minute, hourUtc, dom, month, dow] = cron!.split(' ');
+    assert.notEqual(minute, '0', '毎時 0 分は混む（遅れる・落ちる）');
+    assert.equal(hourUtc, '0', 'JST の 09 時（UTC の 00 時）でない');
+    assert.equal(dom, '1-3', '1 日に落ちたときに取り戻す日が無い');
+    assert.equal(month, '*');
+    assert.equal(dow, '*');
+  });
+
+  test('毎月の分は、今月もう出していれば何もしない（版を二つ上げない）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const jobs = ciJobs(raw);
+    const check = jobs.find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    // 今月の回を数えるには actions を読む権限が要る（workflow の既定は contents: write だけ）
+    assert.match(check, /permissions:\n\s+actions: read\n/, 'actions を読めない（今月の回を数えられない）');
+    // schedule 以外（タグ、release/v*、手動）は止めない
+    assert.match(check, /if \[ "\$\{GITHUB_EVENT_NAME\}" != "schedule" \]; then\n\s+echo "go=true"/,
+      'タグや release/v* の push まで止める形になっている');
+    // 今月の schedule の回を、この回を除いて見る
+    assert.match(check, /-f event=schedule -f "created=>=\$\{SINCE\}"/, '今月の schedule の回を見ていない');
+    assert.match(check, /select\(\.id != \$\{GITHUB_RUN_ID\}\)/, 'この回自身を数えている（いつも止まる）');
+    // 成功した回があれば止める。公開まで済んで落ちた回（Release がその回のコミットを指す）でも止める
+    assert.match(check, /grep -q '\^success '[^\n]*then GO=false/, '成功した回があっても止めない');
+    assert.match(check, /target_commitish/, '公開まで済んだかを Release で見ていない');
+    assert.match(check, /grep -qxF "\$\{SHA\}"; then GO=false/, '公開まで済んで落ちた回で止めない');
+    // 止めたら、版を決める prepare も setup.exe の installer も回らない
+    const prepare = jobs.find((j) => j.startsWith('prepare:'));
+    assert.ok(prepare, 'prepare が無い');
+    assert.match(prepare, /needs: monthly-check\n/, 'prepare が monthly-check を待たない');
+    assert.match(prepare, /if: needs\.monthly-check\.outputs\.go == 'true'\n/, 'prepare が monthly-check の答えを見ない');
+    const installer = jobs.find((j) => j.startsWith('installer:'));
+    assert.ok(installer, 'installer が無い');
+    assert.match(installer, /needs: prepare\n/, 'installer が prepare を待たない（止めても setup.exe を組む）');
   });
 
   test('続けて押したら、前のものは打ち切る', sourceOnly, async () => {
