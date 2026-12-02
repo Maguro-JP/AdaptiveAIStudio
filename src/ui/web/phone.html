@@ -33,8 +33,18 @@
       <span id="state" class="state" role="status">つながっています</span>
       <button id="newChat" type="button" class="ghost" title="新しい会話を始める">＋ 新しい会話</button>
     </header>
-    <section id="log" class="log" aria-live="polite">
+    <!-- 会話（その場で答えを見る）と、頼み（PC に任せて、あとで結果を見る）を切り替える -->
+    <nav class="tabs" role="tablist" aria-label="会話と頼みの切り替え">
+      <button id="tabChat" type="button" role="tab" aria-selected="true" aria-controls="log">会話</button>
+      <button id="tabAsks" type="button" role="tab" aria-selected="false" aria-controls="asks">頼み<span id="asksOpen" class="count" hidden></span></button>
+    </nav>
+    <section id="log" class="log" role="tabpanel" aria-labelledby="tabChat" aria-live="polite">
       <p class="empty" id="empty">作ってほしいもの・聞きたいことを下に書いて「送る」を押してください。答えは PC の本体が返します。</p>
+    </section>
+    <section id="asks" class="log asks" role="tabpanel" aria-labelledby="tabAsks" hidden>
+      <p class="empty" id="asksEmpty">PC にやらせる作業（作る・直す・調べる）を下に書いて「頼む」を押してください。スマホを閉じても PC が続けます。開き直すと、進み具合と結果がここに出ます。</p>
+      <p id="asksNote" class="note" role="status" aria-live="polite"></p>
+      <div id="asksList" class="asksList"></div>
     </section>
     <div id="approvals" class="approvals"></div>
     <form id="sendForm" class="composer">
