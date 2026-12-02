@@ -801,6 +801,22 @@ export class UiServer {
       escalate: (inner) => this.#escalateTarget(inner),
       // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
       abilities: () => this.#opts.config.abilities,
+      /*
+       * **実際に開いた窓を、訊かれるたびに答える。**
+       *
+       * 窓はモデルを開いたときに決まる（プランナが機械に合わせて縮める）。
+       * 土台を組むときに写す方式（`#configForSession` の inproc の写し込み）は、
+       * 読む前に組まれた土台には届かない。llama.cpp の道では写す先すら無く、
+       * 土台は希望値（desiredContext）で見積り続けていた。ここは全ての道で
+       * 同じ形にする: 読んでいるモデルの `windowOf` を、その場で引く。
+       * まだ何も読んでいなければ undefined（土台は設定の見積りで動く）。
+       */
+      actualWindow: () => {
+        const rt = this.#runtime;
+        if (!rt?.windowOf) return undefined;
+        const ref = rt.loaded()[0];
+        return ref === undefined ? undefined : rt.windowOf(ref);
+      },
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
       // 画面が無い入口（端末）では置かない（`show_file` はそこでは使えない）。
       onShow: ({ path, line }) => this.broadcast({ type: 'show', path, ...(line === undefined ? {} : { line }) }),
