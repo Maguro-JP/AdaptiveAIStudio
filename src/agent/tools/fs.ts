@@ -311,6 +311,38 @@ export async function searchText(
   return out;
 }
 
+/** 作業場の全部のファイルと、見なかった所。 */
+export interface WorkspaceFiles {
+  /** 作業場からの相対パス（`/` 区切り） */
+  files: string[];
+  /** 見て回り切らなかった理由（ファイル数・深さの上限、中を見られないフォルダ）。全部見たなら undefined */
+  incomplete?: string;
+}
+
+/**
+ * 作業場のファイルを一覧する（list_files・search_text と同じ見て回り方。.gitignore と node_modules などは飛ばす）。
+ *
+ * 機械が作業場全体を見る所（清掃員の守り・安全担当の見回り）が使う。見て回り方を別に書くと、.gitignore を見る／見ない、
+ * 打ち切りを言う／言わない、で片方だけずれる。**見なかった所は incomplete で言う**（全部見た結果として「無い」と言わない）。
+ */
+export async function workspaceFiles(root: string): Promise<WorkspaceFiles> {
+  const abs = await realSafeResolve(root, '.');
+  if (!abs) return { files: [], incomplete: '作業場を開けません' };
+  const files: string[] = [];
+  const walked: Walked = { capped: false };
+  try {
+    await walk(abs, root, files, 0, await ignoresFor(root, '.'), walked);
+  } catch (e) {
+    return { files, incomplete: `作業場を一覧できません（${describe(e)}）` };
+  }
+  const why = [
+    walked.capped ? `ファイルが多いので ${WALK_FILES} 個までしか見ていません` : '',
+    walked.deep ? `${WALK_DEPTH} 階より深い所は見ていません` : '',
+    walked.unreadableDirs ? `中を見られないフォルダが ${walked.unreadableDirs} 個あります` : '',
+  ].filter((s) => s !== '');
+  return why.length > 0 ? { files, incomplete: why.join('。') } : { files };
+}
+
 /**
  * 見せる 200 字を、当たった所を含むように切る。頭から切っていたので、長い行（縮めた JS など）では当たりが外に落ち、
  * 何に当たったのか見えなかった。切った側には … を付ける。

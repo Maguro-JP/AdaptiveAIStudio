@@ -93,9 +93,9 @@ describe('情報担当', () => {
 });
 
 describe('権限', () => {
-  test('書き込みを持つのは作業担当と整理担当だけ', () => {
+  test('書き込みを持つのは作業担当と整理担当と清掃員だけ', () => {
     const writers = BUILTIN_ROLES.filter((r) => r.access.includes('write')).map((r) => r.id);
-    assert.deepEqual(writers.sort(), ['librarian', 'worker']);
+    assert.deepEqual(writers.sort(), ['janitor', 'librarian', 'worker']);
   });
 
   test('安全担当は読むだけ', () => {

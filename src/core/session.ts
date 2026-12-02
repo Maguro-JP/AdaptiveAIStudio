@@ -35,7 +35,8 @@ import { readFileTool, listFilesTool, searchTextTool, writeFileTool, editFileToo
 import { createShowFileTool, type ShowHook } from '../agent/tools/show.ts';
 import { createReplaceSelectionTool, type SelectionSource, type PatchHook } from '../agent/tools/patch.ts';
 import { createRunCommandTool } from '../agent/tools/shell.ts';
-import { createFetchUrlTool } from '../agent/tools/network.ts';
+import { createFetchUrlTool, DEFAULT_ALLOWED_HOSTS } from '../agent/tools/network.ts';
+import { watchSecurity, describeSecurityWatch, OSV_HOST, type OsvOptions } from '../agent/security-watch.ts';
 import { createDeliberateTool } from '../agent/tools/deliberate.ts';
 import { buildInspector } from './inspector-setup.ts';
 import { startMcpServers, connectInto } from './mcp-setup.ts';
@@ -1210,6 +1211,21 @@ export class Session {
   }
 
   /**
+   * 脆弱性の見回りで、既知の脆弱性を照会してよいか。考えごとの外を読む決まり（`approve` の network）と揃える:
+   * 外への道を閉じている・行き先の許可リストに無い・尋ねる設定・考えごとに外を読ませない、のどれかなら照会しない（理由を返す）。
+   */
+  #osvAccess(signal: AbortSignal): OsvOptions | { skipped: string } {
+    const net = this.config.network ?? {};
+    if (net.enabled === false) return { skipped: '設定で外への道を閉じています（network.enabled）' };
+    if (!(net.allowedHosts ?? DEFAULT_ALLOWED_HOSTS).includes(OSV_HOST)) {
+      return { skipped: `行き先の許可リストに ${OSV_HOST} がありません（network.allowedHosts）` };
+    }
+    if (this.config.agent?.approval === 'ask') return { skipped: '外へ出るたびに尋ねる設定です。見回りは尋ねられないので照会していません（agent.approval）' };
+    if (this.#opts.approveThinking === false) return { skipped: '暇なときの考えごとに外を読ませない設定です' };
+    return { signal, ...(net.timeoutMs !== undefined ? { timeoutMs: net.timeoutMs } : {}) };
+  }
+
+  /**
    * 暇なときの思考。
    *
    * 何を考えるかはハーネス側のスケジューラが決める。
@@ -1292,6 +1308,18 @@ export class Session {
     if (mode.id === 'briefing') {
       const deps = await inspectDependencies(this.root);
       context = `${context}\n\n${describeDependencies(deps)}`;
+    }
+
+    // WATCH（脆弱性の見回り）も、数えられる事実は機械が先に数える。既知の脆弱性の照会は本体がここで一度だけ行い、
+    // 検問を通した番号だけを渡す（安全担当に外へ出る道を持たせない。照会をやめる設定なら照会しない）
+    if (mode.id === 'watch') {
+      try {
+        const report = await watchSecurity(this.root, { osv: this.#osvAccess(ac.signal) });
+        context = `${context}\n\n${describeSecurityWatch(report)}`;
+      } catch (e) {
+        // 数えられなかったことを「何も無かった」と渡さない
+        context = `${context}\n\n機械が事実を数えられませんでした（${e instanceof Error ? e.message : String(e)}）。依存・鍵の形・危ない呼び出しは、どれも確かめていません。`;
+      }
     }
 
     // UPKEEP は道具の側の話。BRIEFING（利用者の仕事の話）とは持ち場が違う。
@@ -1500,7 +1528,8 @@ export class Session {
      * **外を読んだ回の提案は、残す前にもう一度検める。**頁は fetch_url で一度検めるが、そこを通った後にモデルが書いた題・理由・手順は
      * どこでも検めず、頁に書いた提案（「notes.txt に … と書いてください」）がそのまま提案と記憶に入り、「やる」の一押しで依頼として走った
      */
-    if (mode.id === 'briefing' && !inspectInbound(`${parsed.title}\n${parsed.rationale}\n${parsed.action}`).passed) {
+    // 脆弱性の見回り（WATCH）も外の照会の結果を読んでいるので、同じく検める
+    if ((mode.id === 'briefing' || mode.id === 'watch') && !inspectInbound(`${parsed.title}\n${parsed.rationale}\n${parsed.action}`).passed) {
       await this.saveProposals();
       yield { type: 'noFinding', codename: mode.codename };
       return true;
@@ -1516,7 +1545,7 @@ export class Session {
     }
 
     const added = this.proposals.add({
-      kind: mode.id === 'patrol' ? 'bug' : mode.id === 'briefing' ? 'risk' : 'question',
+      kind: mode.id === 'patrol' ? 'bug' : mode.id === 'briefing' || mode.id === 'watch' ? 'risk' : 'question',
       title: parsed.title,
       rationale: `[${role.codename}] ${parsed.rationale}`,
       evidence: files,

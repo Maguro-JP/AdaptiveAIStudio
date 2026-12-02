@@ -70,6 +70,24 @@ export const weeklyReview: Duty = {
   catchUp: true,
 };
 
+/**
+ * 週に一度、脆弱性を見張る。安全担当（SENTINEL）の日課。
+ *
+ * **毎日は見ない。**照会と読む手間が毎日かかるわりに、手を打つ速さはほとんど変わらない。
+ * 逃した週の分は一度だけ埋める（一週間見なかったことは、後から見ても意味がある）。
+ * 曜日と時刻は、月曜の振り返りと重ならない所に置いた。
+ */
+export const weeklyVulnWatch: Duty = {
+  id: 'weekly-vuln-watch',
+  codename: 'VULN WATCH',
+  name: '週次の脆弱性の見回り',
+  purpose: '依存の既知の脆弱性と、秘密の混入・危ない呼び出し・作業場の外への書き出しを、週に一度まとめて見る。',
+  cadence: { kind: 'weekly', weekday: 3, atHour: 10 },
+  modeId: 'watch',
+  importance: 7,
+  catchUp: true,
+};
+
 export const BUILTIN_DUTIES: Duty[] = [
-  dailySweep, carryOver, planAhead, morningBrief, weeklyReview,
+  dailySweep, carryOver, planAhead, morningBrief, weeklyReview, weeklyVulnWatch,
 ];

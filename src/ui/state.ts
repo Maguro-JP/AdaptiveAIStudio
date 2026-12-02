@@ -16,7 +16,8 @@ import type { AasConfig } from '../config.ts';
 
 export interface UiState {
   roles: Array<{
-    id: string; codename: string; name: string; disposition: string;
+    /** responsibility は「何をする人か」。画面の一覧で、名前の次に読む文 */
+    id: string; codename: string; name: string; responsibility: string; disposition: string;
     access: string[]; retired?: boolean; succeededBy?: string[]; formerly?: string[];
   }>;
   memory: MemoryEntry[];
@@ -109,7 +110,7 @@ export async function collectState(config: AasConfig): Promise<UiState> {
 
   return {
     roles: roles.roster().map((r) => ({
-      id: r.id, codename: r.codename, name: r.name, disposition: r.disposition,
+      id: r.id, codename: r.codename, name: r.name, responsibility: r.responsibility, disposition: r.disposition,
       access: r.access as string[], retired: r.retired,
       succeededBy: r.succeededBy, formerly: r.formerly,
     })),
