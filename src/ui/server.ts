@@ -434,7 +434,8 @@ export class UiServer {
    * 手が一つしか無いように見える。別の会話への送りは、その会話専用の `Conversation` で並べて走らせる
    * （DECISIONS 09-26 の 2d）。作業場へ書くところは作業場の錠で一つずつになる。
    */
-  readonly #side = new Map<string, { conv: Conversation; saved: number; inFlight: { asked: string; text: string; seq: number } }>();
+  /** `stopAsked` は、走り出す前（会話の記録を読み、送る文を組んでいる間）に止められたこと。走り出す所で見て、送らずに止める。 */
+  readonly #side = new Map<string, { conv: Conversation; saved: number; inFlight: { asked: string; text: string; seq: number }; stopAsked?: boolean }>();
 
   /**
    * 続きから読むときに、後ろから読む量。
@@ -914,7 +915,8 @@ export class UiServer {
   /** 横で並べて走らせる。本体の履歴には載せず、その会話専用の `Conversation` で送る。 */
   async #driveBeside(session: Session, conversationId: string, text: string, attached: string[]): Promise<void> {
     const conv = new Conversation();
-    const run = { conv, saved: 0, inFlight: { asked: text, text: '', seq: 0 } };
+    const run: { conv: Conversation; saved: number; inFlight: { asked: string; text: string; seq: number }; stopAsked?: boolean } =
+      { conv, saved: 0, inFlight: { asked: text, text: '', seq: 0 } };
     // 先に席を取る（読み込みの間に同じ会話への二つ目が来ても、横で二つ走らせない）。
     this.#side.set(conversationId, run);
     this.broadcast({ type: 'busy', busy: true, conversationId });
@@ -928,7 +930,15 @@ export class UiServer {
       conv.restore(past);
       run.saved = past.length;
       const full = await this.#compose(session, text, attached, undefined);
-      for await (const event of session.send(full.text, { said: text, conversation: conv, images: full.images })) {
+      /*
+       * 読み込みと組み立ての間（`conv.running` がまだ無い）に止められていたら、送らずに止める。止める口（`#stopRun`）は
+       * この間は止められたことを覚えるだけにする。見ずに送っていたので、作業中の頼みを止めても 200 を返したまま、頼みは終わりまで走っていた。
+       * ここから `session.send` が `conv.running` を立てるまでの間に待ちは無い（立てた後は、止める口がそのまま止める）
+       */
+      if (run.stopAsked) {
+        settled = { reason: 'aborted', verified: false, checked: 'notRun' };
+        this.broadcast({ type: 'session', event: { type: 'settled', reason: 'aborted', verified: false, checked: 'notRun', seconds: 0, detail: '始める前に止めました' }, conversationId });
+      } else for await (const event of session.send(full.text, { said: text, conversation: conv, images: full.images })) {
         if (event.type === 'settled') {
           settled = { reason: event.reason, verified: event.verified, checked: event.checked };
           if (event.model) this.#lastAnswered = event.model;
@@ -1620,6 +1630,11 @@ export class UiServer {
       // いま開いている所（画面のエディタ）。無ければ付かない。
       const editor = editorHere(body?.editor);
       if (!typed && attached.length === 0) return send(res, 400, { error: '指示が空です' });
+      // 頼みの「やり直す」。元の頼みが進んでいる間（本体がやり残しとして続けている間も）は、2 本で同じ作業をさせない
+      const retried = body?.request === true && isRequestId(body.retryOf) ? this.#requests?.get(body.retryOf) : undefined;
+      if (retried && (retried.state === 'waiting' || retried.state === 'working')) {
+        return send(res, 409, { error: '元の頼みは、いま PC が進めています。止めてから、やり直してください', state: retried.state });
+      }
 
       // 打ち込みのコマンド（/fix …）と作業場の skill。指示に置き換えてから送る。
       // 知らない名前は送らない。打ち間違いを、そのままモデルに渡さない。
@@ -1671,6 +1686,8 @@ export class UiServer {
       this.broadcast({ type: 'conversations' });
       if (body?.request === true && typed) {
         requestId = this.#requests?.add(typed, conversationId, isRequestId(body.retryOf) ? body.retryOf : undefined).id;
+        // やり直すなら、元の頼みの続き（本体が手が空いたら始めるもの）はやめる。新しい会話で初めからやるので、同じ作業を 2 本で走らせない
+        if (requestId && retried) await this.#dropResumes(retried.conversationId);
       }
       const asRequest = requestId ? { requestId } : {};
       // **断らない。**書いたものを突き返されるのがいちばん不快で、
@@ -2435,6 +2452,9 @@ export class UiServer {
       // （作業中に 409 で断ると、承認待ちのまま終われなかった。記録の書き出しは stop() が行う）
       const busy = (session && this.#busyNow(session)) || this.#prep > 0 || this.#queue.length > 0;
       if (busy) {
+        // スマホの頼みは、止める前に「本体が止まった」と書く（終了は、その頼みを人が止めたのではない。起こし直したあと本体が続ける。
+        // 書かずに止めると、■ と同じ「人が止めた」になり、やり残しにも書かず、起こし直しても続けなかった。docs/PHONE.md の「続き」）
+        await this.#requests?.shutdown();
         this.#cancelAll();
         this.broadcast({ type: 'log', level: 'warn', text: '作業中の依頼を止めて終了します' });
       } else this.broadcast({ type: 'log', level: 'info', text: '終了します' });
@@ -2487,10 +2507,15 @@ export class UiServer {
       const requests = this.#requests;
       if (!requests) return send(res, 503, { error: 'まだ立ち上げの途中です' });
       const id = url.searchParams.get('id');
-      if (id === null) return send(res, 200, { requests: requests.summaries(), open: requests.openCount });
+      // 本体がやり残しとして続ける頼みには `resumes` が付く（スマホは「待ち」と見せ、「止める」で続きをやめられる）
+      const resuming = await this.#resumingConversations();
+      if (id === null) {
+        const list = requests.summaries(resuming);
+        return send(res, 200, { requests: list, open: list.filter((e) => e.state === 'waiting' || e.state === 'working' || e.resumes).length });
+      }
       const one = isRequestId(id) ? requests.get(id) : undefined;
       if (!one) return send(res, 404, { error: 'その頼みはありません（古いものは一覧から外れます）' });
-      return send(res, 200, { request: one });
+      return send(res, 200, { request: { ...one, ...(requests.resumes(one.id, resuming) ? { resumes: true } : {}) } });
     }
 
     if (path === '/api/requests/stop' && req.method === 'POST') {
@@ -2499,8 +2524,19 @@ export class UiServer {
       const body = await readBody(req) as { id?: unknown };
       const one = isRequestId(body?.id) ? requests.get(body.id) : undefined;
       if (!one) return send(res, 404, { error: 'その頼みはありません' });
-      if (one.state === 'done' || one.state === 'stopped') return send(res, 409, { error: 'その頼みは、もう終わっています', state: one.state });
       const head = one.text.split('\n')[0]?.slice(0, 60) ?? '';
+      if (one.state === 'done' || one.state === 'stopped') {
+        // 本体が手が空いたら続ける頼み（起こし直した・落ちた・確かめが通らなかった）は、続きをやめる。それ以外は、もう終わっている
+        if (!requests.resumes(one.id, await this.#resumingConversations())) return send(res, 409, { error: 'その頼みは、もう終わっています', state: one.state });
+        await this.#dropResumes(one.conversationId);
+        const now = requests.get(one.id);
+        if (now?.state !== 'waiting' && now?.state !== 'working') {
+          requests.stopResuming(one.id);
+          this.broadcast({ type: 'log', level: 'info', text: `スマホから、頼みの続きをやめました: ${head}` });
+          return send(res, 200, { ok: true, state: requests.get(one.id)?.state ?? one.state });
+        }
+        // やめる間に、続きが走り出していた。走っている頼みとして止める（下へ）
+      }
       let dequeued = false;
       if (one.state === 'waiting') {
         // 順番待ちから外す。同じ会話の同じ文を一つだけ（ほかの順番待ちには触らない）
@@ -3851,9 +3887,50 @@ export class UiServer {
     if (others === 0) {
       for (const { finish } of [...this.#pending.values()]) finish(false);
     }
-    if (side) side.conv.running?.abort();
-    else this.#session?.abortMain();
+    if (side) {
+      // 走り出す前（会話の記録を読み、送る文を組んでいる間）なら、止める先がまだ無い。止められたことを覚え、走り出す所で止める（`#driveBeside`）
+      if (side.conv.running) side.conv.running.abort();
+      else side.stopAsked = true;
+    } else this.#session?.abortMain();
     return true;
+  }
+
+  /**
+   * 本体が手が空いたら続きを始める会話（やり残しに在り、今の作業場の分。見回りが拾うのと同じ範囲 `UnfinishedWork.due`）。
+   * 読めなければ空（続けると言わない。言って続かないより、言わずに続く方が、スマホでは「作業中」に変わって見える）。
+   */
+  async #resumingConversations(): Promise<Set<string>> {
+    try {
+      const root = resolvePath(this.#session?.root ?? this.#workRoot());
+      const ids = (await this.#unfinished.list())
+        .filter((u) => u.root === undefined || u.root === root)
+        .map((u) => u.conversationId)
+        .filter((id): id is string => typeof id === 'string');
+      return new Set(ids);
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * この会話のやり残し（本体が手が空いたら続けるもの）をやめる。頼みの「止める」「やり直す」から呼ぶ（やめずにやり直すと、
+   * 元の会話の自動の続きと、新しい会話のやり直しの 2 本で同じ作業が走る）。利用者がやめた扱いにする（PC の画面の「戻す」で戻せる）。
+   * 続きの支度（会話を読む・段に割る）の途中なら、支度の側が「やめた」を見て走らせない（`#resumeHeld` の `#stillUnfinished`）。
+   */
+  async #dropResumes(conversationId: string): Promise<number> {
+    let mine: Unfinished[];
+    try {
+      mine = (await this.#unfinished.list({ strict: true })).filter((u) => u.conversationId === conversationId);
+    } catch (e) {
+      this.broadcast({ type: 'log', level: 'warn', text: `やり残しの記録を読めないので、頼みの続きをやめられませんでした（${(e as Error).message}）` });
+      return 0;
+    }
+    for (const u of mine) await this.#unfinished.cancel(u.id, { byUser: true });
+    if (mine.length > 0) {
+      await this.#settleGoals();
+      this.broadcast({ type: 'unfinished' });
+    }
+    return mine.length;
   }
 
   #busyNow(session: Session): boolean {
@@ -4559,7 +4636,7 @@ export class UiServer {
     } finally {
       this.#inFlight = undefined;
       this.#editorNow = undefined;
-      await this.#recordUnfinished(text, settled, resuming, didSomething, opts.said ? { said: opts.said } : {});
+      await this.#recordUnfinished(text, settled, resuming, didSomething, { ...(opts.said ? { said: opts.said } : {}), ...(conversationId ? { ranIn: conversationId } : {}) });
       // 戻り先が増えたことを画面へ。**触ったのに出ていないと、
       // 戻せることに気づけない。**
       this.broadcast({ type: 'undo' });
@@ -4935,8 +5012,11 @@ export class UiServer {
   async #recordUnfinished(
     text: string, settled: { reason: string; verified: boolean; checked: string } | undefined,
     resuming?: string, didSomething = true,
-    /** 横で走らせた会話の分。段取り（本体の一段）には触らず、この会話のやり残しとして記録する。 */
-    opts: { beside?: string; said?: string } = {},
+    /**
+     * `beside` は横で走らせた会話の分。段取り（本体の一段）には触らず、この会話のやり残しとして記録する。
+     * `ranIn` は本体で走らせた会話（走り出した時点で載っていた会話）。
+     */
+    opts: { beside?: string; said?: string; ranIn?: string } = {},
   ): Promise<void> {
     // **済んだかどうかは「確かめて落ちていないこと」で見る。**
     // 「確かめて通った」を条件にすると、試験の無い作業場で
@@ -4957,6 +5037,24 @@ export class UiServer {
       if (resuming && !opts.beside && !(await this.#stillUnfinished(resuming))) {
         this.#resuming = undefined;
         this.broadcast({ type: 'unfinished' });
+        return;
+      }
+      /*
+       * 人が止めた頼み（スマホの「止める」・PC の ■。docs/PHONE.md の「頼み」）は、やり残しにしない。やり残しに書いていたので、止めた頼みを
+       * 見回りが 1 分ほどで勝手に続け、スマホは「止まった」と見せたまま、PC だけが作業を続けていた。続きとして走らせていた回なら、
+       * そのやり残しもやめる（数えて後へ回すと、また勝手に始まる）。PC の画面の「戻す」から戻せる。
+       * 頼みは終わりの合図（busy: false）まで作業中なので、ここで見分けられる。本体を閉じて止まった回は、閉じる側が先に
+       * 頼みを「止まった」にしているので、ここを通らずにやり残しに書く（起こし直したあと、本体が続ける）
+       */
+      const ranIn = opts.beside ?? opts.ranIn;
+      if (stopped && ranIn && this.#requests?.runningIn(ranIn)) {
+        if (resuming) {
+          await this.#unfinished.cancel(resuming, { byUser: true });
+          this.#resuming = undefined;
+          await this.#settleGoals();
+          this.broadcast({ type: 'log', level: 'info', text: '止めた頼みなので、やり残しの続きはやめました（PC の画面の「戻す」で戻せます）' });
+          this.broadcast({ type: 'unfinished' });
+        }
         return;
       }
       // 一段ぶんを進めていたなら、その結果を先に書き戻す。

@@ -8,6 +8,9 @@
  * - 進み具合は、画面へ流す出来事（`UiServer.broadcast`）を横から見て書く。送りの道の中には手を入れない
  * - 記録は `state/requests.json` に置く。本体を起こし直したとき、途中だった頼みは「止まった」にする
  *   （走っていないものを「作業中」と見せない）
+ * - 本体の都合で止まった頼み（落ちた・起こし直した・確かめが通らなかった）は、本体がやり残しとして手が空いたら続ける。
+ *   続けると決まっている間は一覧に `resumes` を付け（呼び手がやり残しを見て渡す）、続きが始まったら作業中に戻す（`resumed`）。
+ *   人が止めた頼み（スマホの「止める」・PC の ■）は、やり残しにしない（呼び手が `runningIn` で見分ける）
  *
  * 状態の名前（waiting・working・done・stopped）は機械が読む合図。画面が日本語に直す。
  */
@@ -61,6 +64,9 @@ export const isRequestId = (v: unknown): v is string => typeof v === 'string' &&
 
 const STATES: readonly RequestState[] = ['waiting', 'working', 'done', 'stopped'];
 const open = (e: RequestEntry): boolean => e.state === 'waiting' || e.state === 'working';
+/** 人が止めた頼み。本体が自分から続けても、作業中に戻さない（止めたものを勝手に動いていると見せない）。 */
+const stoppedByPerson = (e: RequestEntry): boolean => e.state === 'stopped' && (e.cause === 'user' || e.cause === 'cancelled');
+const STOPPED_RESUME = 'スマホで「止める」を押しました（PC は続きを始めません）';
 
 /** 終わり方（`settled.reason`）を、止まったわけの文に直す。 */
 function whyOf(reason: string | undefined, detail: string | undefined): string {
@@ -128,12 +134,35 @@ export class Requests {
    * 一覧に出す形で、新しい方から。「止める」を押してまだ止まっていないものには `stopping` を付ける
    * （画面は押した札を「止めています」のまま見せる。付けないと、止まるまでの間に「止める」が押せる形へ戻り、押せていないように見える）。
    */
-  summaries(): Array<RequestSummary & { stopping?: true }> {
-    return this.list().map((e) => ({ ...summaryOf(e), ...(open(e) && this.stopAsked(e.id) ? { stopping: true as const } : {}) }));
+  summaries(resuming: ReadonlySet<string> = new Set()): Array<RequestSummary & { stopping?: true; resumes?: true }> {
+    return this.list().map((e) => ({
+      ...summaryOf(e),
+      ...(open(e) && this.stopAsked(e.id) ? { stopping: true as const } : {}),
+      ...(this.resumes(e.id, resuming) ? { resumes: true as const } : {}),
+    }));
   }
+
+  /**
+   * 本体がやり残しとして、この頼みの続きを手が空いたら始めるか。`resuming` は、やり残しに在る（続ける予定の）会話。
+   * 続きを始めると作業中に戻す頼み（`resumed` が戻すもの）だけ。会話の中では最後の頼みが、その会話の作業を受け持つ。
+   */
+  resumes(id: string, resuming: ReadonlySet<string>): boolean {
+    const e = this.get(id);
+    if (!e || open(e) || stoppedByPerson(e) || !resuming.has(e.conversationId)) return false;
+    return this.#lastIn(e.conversationId) === e;
+  }
+
   get(id: string): RequestEntry | undefined { return this.#list.find((e) => e.id === id); }
   /** 待ち・作業中の数。 */
   get openCount(): number { return this.#list.filter(open).length; }
+  /** この会話で、いま作業中の頼みがあるか（人が止めた頼みを、やり残しにしないために呼び手が見る）。 */
+  runningIn(conversationId: string): boolean {
+    return this.#list.some((e) => e.conversationId === conversationId && e.state === 'working');
+  }
+
+  #lastIn(conversationId: string): RequestEntry | undefined {
+    return [...this.#list].reverse().find((e) => e.conversationId === conversationId);
+  }
 
   /** 頼みを記録する。「待ち」から始まる。 */
   add(text: string, conversationId: string, retryOf?: string): RequestEntry {
@@ -290,17 +319,31 @@ export class Requests {
   }
 
   /**
-   * 本体が、やり残しの続きとして同じ会話を自分から再開した。本体の都合で止まっていた頼み（落ちた・起こし直した）は
-   * 作業中に戻す。人が止めたものは戻さない。
+   * 本体が、やり残しの続きとして同じ会話を自分から再開した。本体の都合で止まっていた頼み（落ちた・起こし直した）と、
+   * 確かめが通らずに終わった頼み（本体は終わっていないと見て続ける）は、作業中に戻す。人が止めたものは戻さない。
    */
   resumed(conversationId: string): void {
-    const entry = [...this.#list].reverse().find((e) => e.conversationId === conversationId);
-    if (!entry || entry.state !== 'stopped' || (entry.cause !== 'failed' && entry.cause !== 'restart')) return;
+    const entry = this.#lastIn(conversationId);
+    if (!entry || open(entry) || stoppedByPerson(entry)) return;
     entry.state = 'waiting';
     delete entry.why;
     delete entry.cause;
     delete entry.endedAt;
+    delete entry.verified;
     this.#changed();
+  }
+
+  /**
+   * 本体が続ける予定だった頼み（`resumes`）の「止める」。呼び手がやり残しを取り消したあとに呼ぶ。止まっていた頼みは、
+   * 人が止めたにする（もう続けない）。確かめが通らずに終わっていた頼みは、終わったのまま（続けないだけ）。
+   */
+  stopResuming(id: string): RequestEntry | undefined {
+    const entry = this.get(id);
+    if (!entry || entry.state !== 'stopped' || stoppedByPerson(entry)) return entry;
+    entry.cause = 'user';
+    entry.why = STOPPED_RESUME;
+    this.#changed();
+    return entry;
   }
 
   /** 本体を止める。途中の頼みは止まったにして、書き終えてから返る。 */

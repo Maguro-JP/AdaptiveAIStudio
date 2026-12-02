@@ -246,6 +246,92 @@ describe('頼みの記録', () => {
     assert.equal('answer' in byId().get(a.id)!, false, '一覧の形（答えの頭だけ）のまま');
   });
 
+  test('本体が続ける頼み（やり残しに在る会話の最後の頼み）には resumes が付く。人が止めた・進んでいる・会話の最後でない頼みには付かない', () => {
+    const r = new Requests();
+    const ended = (c: string, reason: string, more: Record<string, unknown> = {}) => {
+      r.observe(busy(c, true));
+      r.observe(settled(c, reason, more));
+      r.observe(busy(c, false));
+    };
+    const failed = r.add('落ちた頼み', 'c1');
+    ended('c1', 'maxTurns');
+    const mine = r.add('スマホで止めた頼み', 'c2');
+    r.askStop(mine.id, { dequeued: true });
+    const pc = r.add('PC の ■ で止めた頼み', 'c3');
+    ended('c3', 'aborted');
+    const unchecked = r.add('確かめが通らなかった頼み', 'c4');
+    ended('c4', 'completed', { verified: false, checked: 'failed' });
+    const going = r.add('進んでいる頼み', 'c5');
+    r.observe(busy('c5', true));
+    const older = r.add('同じ会話の前の頼み', 'c6');
+    ended('c6', 'failed');
+    const newer = r.add('同じ会話の後の頼み', 'c6');
+    ended('c6', 'failed');
+    const all = new Set(['c1', 'c2', 'c3', 'c4', 'c5', 'c6']);
+    const by = new Map(r.summaries(all).map((s) => [s.id, s.resumes === true]));
+    assert.deepEqual(
+      [failed, mine, pc, unchecked, going, older, newer].map((e) => by.get(e.id)),
+      [true, false, false, true, false, false, true],
+    );
+    assert.equal(r.resumes(failed.id, all), true);
+    // やり残しに無い会話には付かない（呼び手が、続ける予定の会話だけを渡す）
+    assert.equal(r.summaries(new Set()).some((s) => 'resumes' in s), false);
+    assert.equal(r.summaries().some((s) => 'resumes' in s), false);
+  });
+
+  test('作業中の頼みがある会話を見分ける（人が止めた頼みを、呼び手がやり残しにしないため）', () => {
+    const r = new Requests();
+    r.add('頼み', 'c1');
+    assert.equal(r.runningIn('c1'), false, '待ちの間は作業中ではない');
+    r.observe(busy('c1', true));
+    assert.equal(r.runningIn('c1'), true);
+    assert.equal(r.runningIn('c2'), false);
+    r.observe(settled('c1', 'aborted'));
+    assert.equal(r.runningIn('c1'), true, '終わりの合図（busy: false）までは作業中');
+    r.observe(busy('c1', false));
+    assert.equal(r.runningIn('c1'), false);
+  });
+
+  test('確かめが通らずに終わった頼みも、本体が続きを始めたら作業中に戻り、終わり方は新しい回で決まる', () => {
+    const r = new Requests();
+    const a = r.add('確かめが通らなかった頼み', 'c1');
+    r.observe(busy('c1', true));
+    r.observe(ev('c1', { type: 'text', delta: '一回目の答え' }));
+    r.observe(settled('c1', 'completed', { verified: false, checked: 'failed' }));
+    r.observe(busy('c1', false));
+    assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.verified], ['done', false]);
+    r.resumed('c1');
+    assert.equal(r.get(a.id)?.state, 'waiting');
+    assert.equal('verified' in r.get(a.id)!, false, '前の回の確かめの結果を残さない');
+    assert.equal('endedAt' in r.get(a.id)!, false);
+    r.observe(busy('c1', true));
+    r.observe(ev('c1', { type: 'text', delta: '直しました' }));
+    r.observe(settled('c1', 'completed', { verified: true, checked: 'passed' }));
+    r.observe(busy('c1', false));
+    assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.verified, r.get(a.id)?.answer], ['done', true, '直しました']);
+  });
+
+  test('続ける予定の頼みの「止める」: 止まっていた頼みは人が止めたになり、もう続きで作業中に戻らない。終わっていた頼みは終わったのまま', () => {
+    const r = new Requests();
+    const a = r.add('落ちた頼み', 'c1');
+    r.observe(busy('c1', true));
+    r.observe(settled('c1', 'noProgress'));
+    r.observe(busy('c1', false));
+    r.stopResuming(a.id);
+    assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.cause], ['stopped', 'user']);
+    assert.match(r.get(a.id)?.why ?? '', /止める.*続きを始めません/);
+    assert.equal(r.resumes(a.id, new Set(['c1'])), false);
+    r.resumed('c1');
+    assert.equal(r.get(a.id)?.state, 'stopped', '人が止めたものは戻さない');
+
+    const b = r.add('確かめが通らなかった頼み', 'c2');
+    r.observe(busy('c2', true));
+    r.observe(settled('c2', 'completed', { verified: false, checked: 'failed' }));
+    r.observe(busy('c2', false));
+    r.stopResuming(b.id);
+    assert.deepEqual([r.get(b.id)?.state, r.get(b.id)?.verified], ['done', false]);
+  });
+
   test('一覧に出す形は答えの頭だけ。やり直しの元は、在る頼みの名前だけを受ける', () => {
     const r = new Requests();
     const a = r.add('長い答えの頼み', 'c1');

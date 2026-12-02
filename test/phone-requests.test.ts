@@ -19,8 +19,21 @@ process.env.AAS_HOME = dir;
 process.env.AAS_STATE_DIR = join(dir, 'state');
 const { UiServer } = await import('../src/ui/server.ts');
 const { DEFAULT_CONFIG } = await import('../src/config.ts');
+const { UnfinishedWork } = await import('../src/core/unfinished.ts');
 
-interface Listed { id: string; text: string; state: string; cause?: string; why?: string; conversationId: string; answerHead: string; files: { path: string; created: boolean }[]; retryOf?: string }
+interface Listed { id: string; text: string; state: string; cause?: string; why?: string; conversationId: string; answerHead: string; files: { path: string; created: boolean }[]; retryOf?: string; resumes?: boolean }
+interface UnfinishedRow { id: string; request: string; why: string }
+
+/**
+ * やり残しを全部、手を付けてよい時刻にする（回数は数えない）。見回りが 1 分ほど待ってから拾うのを、待たずに見るため。
+ * やり残しのファイルは、本体を作った時点の `AAS_STATE_DIR` の下（`UiServer` が作るときに決める）。
+ */
+async function makeAllDue(stateDir: string, base: string): Promise<UnfinishedRow[]> {
+  const rows = (await json(await fetch(`${base}/api/unfinished`))).list as UnfinishedRow[];
+  const store = new UnfinishedWork(join(stateDir, 'unfinished.jsonl'));
+  for (const u of rows) await store.postpone(u.id, Date.now() - 10 * 60_000);
+  return rows;
+}
 // 返事の形は口ごとに違う。形を一つに決めず、読む所で値を確かめる（ほかの本体の試験と同じ書き方）
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const json = async (r: Response): Promise<any> => r.json();
@@ -174,6 +187,88 @@ describe('スマホから頼みを出す', () => {
     assert.deepEqual([(await one(a.requestId)).cause, (await one(b.requestId)).cause], ['cancelled', 'cancelled']);
     assert.match((await one(b.requestId)).why ?? '', /順番待ちごと取り消し/);
     fake.setBehavior({ kind: 'echo' });
+  });
+
+  test('止めた頼みはやり残しに載らず、見回りが続けない（スマホの「止める」も PC の ■ も）', async () => {
+    fake.setBehavior({ kind: 'echo', delayFor: (asked) => (asked.includes('止めて残らない') ? 20_000 : 0) });
+    const a = await json(await phonePost('/api/send', { text: 'スマホで止めて残らない頼み', conversationId: null, request: true }));
+    await until(async () => (await one(a.requestId)).state === 'working', '一つ目が走り出す', { timeoutMs: 15_000, everyMs: 30 });
+    assert.equal((await phonePost('/api/requests/stop', { id: a.requestId })).status, 200);
+    await until(async () => (await one(a.requestId)).state === 'stopped', '一つ目が止まる', { timeoutMs: 15_000, everyMs: 50 });
+    const b = await json(await phonePost('/api/send', { text: 'PC で止めて残らない頼み', conversationId: null, request: true }));
+    await until(async () => (await one(b.requestId)).state === 'working', '二つ目が走り出す', { timeoutMs: 15_000, everyMs: 30 });
+    assert.equal((await post(base, '/api/abort')).status, 200);
+    await until(async () => (await one(b.requestId)).state === 'stopped', '二つ目が止まる', { timeoutMs: 15_000, everyMs: 50 });
+    assert.deepEqual([(await one(a.requestId)).cause, (await one(b.requestId)).cause], ['user', 'cancelled']);
+    fake.setBehavior({ kind: 'echo' });
+    // やり残しに載せない（載せていたので、見回りが 1 分ほどで勝手に続け、スマホは「止まった」のまま PC だけが作業していた）
+    const rows = await makeAllDue(join(dir, 'state'), base);
+    assert.equal(rows.some((u) => u.request.includes('止めて残らない')), false, JSON.stringify(rows));
+    // 見回りが回っても、止めた頼みを始めない。モデルに止めた頼みの文が届かず、会話も増えない
+    const asked = fake.bodies.length;
+    const before = (await json(await fetch(`${base}/api/conversations/messages?id=${a.conversationId}`))).messages.length as number;
+    assert.notEqual(await server.idleTick(await server.session()), 'RESUMED');
+    await new Promise((r) => setTimeout(r, 300));
+    const lastAsked = (b: unknown) => [...((b as { messages?: { role?: string; content?: unknown }[] }).messages ?? [])].reverse().find((m) => m.role === 'user')?.content;
+    assert.equal(fake.bodies.slice(asked).some((x) => String(lastAsked(x) ?? '').includes('止めて残らない')), false);
+    assert.equal((await json(await fetch(`${base}/api/conversations/messages?id=${a.conversationId}`))).messages.length, before);
+    assert.deepEqual([(await one(a.requestId)).state, (await one(b.requestId)).state], ['stopped', 'stopped']);
+  });
+
+  test('進んでいる頼みの「やり直す」は断る（同じ作業を 2 本で走らせない）', async () => {
+    fake.setBehavior({ kind: 'echo', delayFor: (asked) => (asked.includes('やり直せない') ? 20_000 : 0) });
+    const a = await json(await phonePost('/api/send', { text: 'まだやり直せない頼み', conversationId: null, request: true }));
+    await until(async () => (await one(a.requestId)).state === 'working', '走り出す', { timeoutMs: 15_000, everyMs: 30 });
+    const count = (await listed()).length;
+    const again = await phonePost('/api/send', { text: 'まだやり直せない頼み', conversationId: null, request: true, retryOf: a.requestId });
+    assert.equal(again.status, 409);
+    assert.match((await json(again)).error, /止めてから/);
+    assert.equal((await listed()).length, count, '頼みを増やさない');
+    assert.equal((await phonePost('/api/requests/stop', { id: a.requestId })).status, 200);
+    await until(async () => (await one(a.requestId)).state === 'stopped', '止まる', { timeoutMs: 15_000, everyMs: 50 });
+    fake.setBehavior({ kind: 'echo' });
+  });
+});
+
+describe('横で走る頼み', () => {
+  test('本体が別の会話で塞がっていて横で走る頼みを、受け取った直後に止めても止まる（走り出す前の「止める」を落とさない）', async () => {
+    const root = await tempDir('aas-phone-requests-beside-');
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'x', version: '1.0.0', scripts: { test: 'node -e "process.exit(0)"' } }));
+    // 状態のフォルダ（`AAS_STATE_DIR`）はこの試験だけのもの（ほかの試験の頼みとやり残しを読まない）
+    const keep = process.env.AAS_STATE_DIR;
+    process.env.AAS_STATE_DIR = await tempDir('aas-phone-requests-beside-state-');
+    // PC の依頼は 30 秒、頼みは 20 秒かかる。止まらなければ、頼みは 20 秒後に「終わった」になる
+    const fake = await startFakeServer({ kind: 'echo', delayFor: (asked) => (asked.includes('本体を塞ぐ') ? 30_000 : asked.includes('横の頼み') ? 20_000 : 0) });
+    const server = new UiServer({ port: 0, config: configFor(fake, root) });
+    const base = (await server.start()).replace(/\/$/, '');
+    const post = (p: string, body?: unknown) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+    const one = async (id: string) => ((await json(await fetch(`${base}/api/requests`))).requests as Listed[]).find((e) => e.id === id)!;
+    try {
+      // PC の画面の長い依頼（頼みではない）で、本体を塞ぐ
+      const pc = await json(await post('/api/send', { text: '本体を塞ぐ依頼', conversationId: null }));
+      await until(async () => ((await json(await fetch(`${base}/api/conversations`))).runningAll as string[]).includes(pc.conversationId),
+        '本体が塞がる', { timeoutMs: 15_000, everyMs: 30 });
+      for (let i = 0; i < 3; i += 1) {
+        const sent = await json(await post('/api/send', { text: `横の頼み ${i}`, conversationId: null, request: true }));
+        assert.deepEqual([sent.accepted, sent.loading, sent.queued], [true, false, undefined], `横で走らない（この試験の前提が崩れた）: ${JSON.stringify(sent)}`);
+        // 受け取った直後に止める（会話の記録を読み、送る文を組んでいる間に届く）
+        const stop = await post('/api/requests/stop', { id: sent.requestId });
+        assert.equal(stop.status, 200);
+        await until(async () => (await one(sent.requestId)).state === 'stopped', `${i + 1} 回目の頼みが止まる（止まらなければ 20 秒後に終わる）`, { timeoutMs: 10_000, everyMs: 50 });
+        const got = await one(sent.requestId);
+        assert.deepEqual([got.cause, got.why], ['user', 'スマホで「止める」を押しました']);
+      }
+      // 止めた頼みは、やり残しにも載らない
+      const rows = (await json(await fetch(`${base}/api/unfinished`))).list as UnfinishedRow[];
+      assert.equal(rows.some((u) => u.request.includes('横の頼み')), false, JSON.stringify(rows));
+      // 本体を塞いでいる PC の依頼は止めていない
+      assert.ok(((await json(await fetch(`${base}/api/conversations`))).runningAll as string[]).includes(pc.conversationId), '止めたのは頼みだけ');
+    } finally {
+      await post('/api/abort');
+      await server.stop();
+      await fake.close();
+      if (keep === undefined) delete process.env.AAS_STATE_DIR; else process.env.AAS_STATE_DIR = keep;
+    }
   });
 });
 
@@ -387,6 +482,157 @@ describe('本体を起こし直す', () => {
     } finally {
       if (keep === undefined) delete process.env.AAS_STATE_DIR; else process.env.AAS_STATE_DIR = keep;
       await fake.close();
+    }
+  });
+
+  /**
+   * 途中の頼みを残したまま本体を止め、起こし直す。起こし直した本体と、途中の頼み・そのやり残しを返す。
+   * `how` は止め方。stop はアプリのウィンドウを閉じる・起こし直す（`UiServer.stop`）、quit は PC の画面の「終了」（作業中なら止めてから終わる）。
+   * 状態のフォルダ（`AAS_STATE_DIR`）はこの試験だけのものにし、`done` で元に戻す。
+   */
+  async function restartedWithHalf(name: string, how: 'stop' | 'quit' = 'stop'): Promise<{
+    fake: FakeServer; server: InstanceType<typeof UiServer>; base: string; state: string; half: Listed; row: UnfinishedRow;
+    post: (p: string, body?: unknown) => Promise<Response>; one: (id: string) => Promise<Listed>; done: () => Promise<void>;
+  }> {
+    const state = await tempDir(`aas-phone-requests-${name}-`);
+    const root = await tempDir(`aas-phone-requests-${name}-work-`);
+    const keep = process.env.AAS_STATE_DIR;
+    process.env.AAS_STATE_DIR = state;
+    const fake = await startFakeServer({ kind: 'echo', delayFor: (asked) => (asked.includes('途中') ? 20_000 : 0) });
+    let quitAsked: () => void = () => undefined;
+    const quitting = new Promise<void>((r) => { quitAsked = r; });
+    const first = new UiServer({ port: 0, config: configFor(fake, root), onQuit: () => quitAsked() });
+    const firstBase = (await first.start()).replace(/\/$/, '');
+    const half = await json(await fetch(`${firstBase}/api/send`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: '途中の頼み', conversationId: null, request: true }),
+    }));
+    await until(async () => ((await json(await fetch(`${firstBase}/api/requests`))).requests as Listed[]).find((e) => e.id === half.requestId)?.state === 'working',
+      '頼みが走り出す', { timeoutMs: 15_000, everyMs: 30 });
+    if (how === 'quit') {
+      assert.equal((await fetch(`${firstBase}/api/quit`, { method: 'POST' })).status, 200);
+      await quitting;
+    }
+    await first.stop();
+    fake.setBehavior({ kind: 'echo' });
+    const server = new UiServer({ port: 0, config: configFor(fake, root) });
+    const base = (await server.start()).replace(/\/$/, '');
+    const post = (p: string, body?: unknown) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+    const one = async (id: string) => ((await json(await fetch(`${base}/api/requests`))).requests as Listed[]).find((e) => e.id === id)!;
+    const done = async (): Promise<void> => {
+      await server.stop();
+      await fake.close();
+      if (keep === undefined) delete process.env.AAS_STATE_DIR; else process.env.AAS_STATE_DIR = keep;
+    };
+    try {
+      const rows = (await json(await fetch(`${base}/api/unfinished`))).list as UnfinishedRow[];
+      const row = rows.find((u) => u.request.includes('途中の頼み'));
+      assert.ok(row, `止めた本体の途中の頼みが、やり残しに載っていない（この試験の前提が崩れた）: ${JSON.stringify(rows)}`);
+      return { fake, server, base, state, half: await one(half.requestId), row, post, one, done };
+    } catch (e) {
+      // 前提が崩れたら、起こした本体と偽のモデルを畳んでから落ちる（畳まないと、試験が終わらずに待ち続ける）
+      await done();
+      throw e;
+    }
+  }
+
+  test('途中だった頼みは、起こし直したあと本体が続ける。それまでは一覧で「続ける」と分かり、続きが始まると作業中、終われば終わった', async () => {
+    const t = await restartedWithHalf('resume');
+    try {
+      assert.deepEqual([t.half.state, t.half.cause, t.half.resumes], ['stopped', 'restart', true]);
+      assert.ok((await json(await fetch(`${t.base}/api/requests`))).open >= 1, '続ける頼みも、進めている数に入る');
+      assert.equal((await json(await fetch(`${t.base}/api/requests?id=${t.half.id}`))).request.resumes, true);
+      await makeAllDue(t.state, t.base);
+      assert.equal(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      await until(async () => (await t.one(t.half.id)).state === 'done', '続きが終わる', { timeoutMs: 30_000, everyMs: 50 });
+      const got = await t.one(t.half.id);
+      assert.equal('resumes' in got, false, '終わったら、もう続けない');
+      assert.match(got.answerHead, /答え:/);
+      // 続きは元の会話で走った（新しい会話を作っていない）
+      const m = await json(await fetch(`${t.base}/api/conversations/messages?id=${t.half.conversationId}`));
+      assert.ok((m.messages as { role: string }[]).some((x) => x.role === 'assistant'), '元の会話に続きの答えが残る');
+    } finally {
+      await t.done();
+    }
+  });
+
+  test('PC の画面の「終了」で止めた途中の頼みも、人が止めたとは数えず、起こし直したあと本体が続ける', async () => {
+    const t = await restartedWithHalf('quit', 'quit');
+    try {
+      assert.deepEqual([t.half.state, t.half.cause, t.half.resumes], ['stopped', 'restart', true]);
+      assert.match(t.half.why ?? '', /PC の本体が止まった/);
+      await makeAllDue(t.state, t.base);
+      assert.equal(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      await until(async () => (await t.one(t.half.id)).state === 'done', '続きが終わる', { timeoutMs: 30_000, everyMs: 50 });
+    } finally {
+      await t.done();
+    }
+  });
+
+  test('起こし直したあと続ける頼みを「止める」と、続きをやめて「止まった」になり、見回りが始めない', async () => {
+    const t = await restartedWithHalf('stop');
+    try {
+      assert.equal(t.half.resumes, true);
+      const r = await t.post('/api/requests/stop', { id: t.half.id });
+      assert.equal(r.status, 200);
+      assert.equal((await json(r)).state, 'stopped');
+      const got = await t.one(t.half.id);
+      assert.deepEqual([got.state, got.cause, 'resumes' in got], ['stopped', 'user', false]);
+      assert.match(got.why ?? '', /続きを始めません/);
+      // やり残しから外れ、PC の画面の「戻す」に並ぶ
+      const info = await json(await fetch(`${t.base}/api/unfinished`));
+      assert.equal((info.list as UnfinishedRow[]).some((u) => u.id === t.row.id), false);
+      assert.equal((info.canceled as { id: string }[]).some((c) => c.id === t.row.id), true, 'PC の画面から戻せる');
+      await makeAllDue(t.state, t.base);
+      assert.notEqual(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      assert.equal((await t.one(t.half.id)).state, 'stopped');
+      // もう一度押しても、終わっている
+      assert.equal((await t.post('/api/requests/stop', { id: t.half.id })).status, 409);
+    } finally {
+      await t.done();
+    }
+  });
+
+  test('本体が始めた続きを、走っている間に「止める」と、止まり、そのやり残しもやめる（後へ回して、また勝手に始めない）', async () => {
+    const t = await restartedWithHalf('resume-stop');
+    try {
+      t.fake.setBehavior({ kind: 'echo', delayFor: (asked) => (asked.includes('途中') ? 20_000 : 0) });
+      await makeAllDue(t.state, t.base);
+      assert.equal(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      await until(async () => (await t.one(t.half.id)).state === 'working', '続きが走り出す', { timeoutMs: 15_000, everyMs: 30 });
+      assert.equal((await t.post('/api/requests/stop', { id: t.half.id })).status, 200);
+      await until(async () => (await t.one(t.half.id)).state === 'stopped', '続きが止まる', { timeoutMs: 15_000, everyMs: 50 });
+      const got = await t.one(t.half.id);
+      assert.deepEqual([got.cause, 'resumes' in got], ['user', false]);
+      const info = await json(await fetch(`${t.base}/api/unfinished`));
+      assert.equal((info.list as UnfinishedRow[]).some((u) => u.id === t.row.id), false, 'やり残しから外れる');
+      assert.equal((info.canceled as { id: string }[]).some((c) => c.id === t.row.id), true, 'PC の画面から戻せる');
+      t.fake.setBehavior({ kind: 'echo' });
+      await makeAllDue(t.state, t.base);
+      assert.notEqual(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      assert.equal((await t.one(t.half.id)).state, 'stopped');
+    } finally {
+      await t.done();
+    }
+  });
+
+  test('起こし直したあと「やり直す」を押すと、元の会話の続きはやめ、新しい頼みだけが走る（同じ作業を 2 本で走らせない）', async () => {
+    const t = await restartedWithHalf('retry');
+    try {
+      const oldMessages = async () => ((await json(await fetch(`${t.base}/api/conversations/messages?id=${t.half.conversationId}`))).messages as unknown[]).length;
+      const before = await oldMessages();
+      const sent = await json(await t.post('/api/send', { text: t.half.text, conversationId: null, request: true, retryOf: t.half.id }));
+      assert.notEqual(sent.conversationId, t.half.conversationId);
+      await until(async () => (await t.one(sent.requestId)).state === 'done', 'やり直しが終わる', { timeoutMs: 30_000, everyMs: 50 });
+      // 元の頼みの続き（やり残し）はやめてある。見回りの時が来ても、元の会話で続きを始めない
+      assert.equal(((await json(await fetch(`${t.base}/api/unfinished`))).list as UnfinishedRow[]).some((u) => u.id === t.row.id), false);
+      await makeAllDue(t.state, t.base);
+      assert.notEqual(await t.server.idleTick(await t.server.session()), 'RESUMED');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(await oldMessages(), before, '元の会話は増えない');
+      const old = await t.one(t.half.id);
+      assert.deepEqual([old.state, old.cause, 'resumes' in old], ['stopped', 'restart', false]);
+    } finally {
+      await t.done();
     }
   });
 });

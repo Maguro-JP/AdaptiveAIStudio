@@ -90,7 +90,8 @@ function listen(since) {
     const e = JSON.parse(m.data);
     if (e.type === 'approval') return approval(e.id, e.request);
     if (e.type === 'approvalDone') return document.querySelector(`[data-approval="${CSS.escape(e.id)}"]`)?.remove();
-    if (e.type === 'requests') return scheduleAsks();
+    // やり残しが動いた（PC が続きを始めた・PC の画面でやめた）ときも取り直す。続ける頼みは「待ち」と見せているため
+    if (e.type === 'requests' || e.type === 'unfinished') return scheduleAsks();
     if (!conversationId || e.conversationId !== conversationId) return;
     if (e.type === 'busy') {
       setState(e.busy ? '作業中' : '待機中');
@@ -168,9 +169,30 @@ function firstLine(text) {
   return String(text ?? '').split('\n').find((l) => l.trim()) ?? '';
 }
 
+/**
+ * 見せる状態。PC が手が空いたら続きを始める頼み（`resumes`。PC の本体が止まった・うまくいかなかった・確かめが通らなかった）は
+ * 「待ち」と見せる。止まったと見せると、待っていれば PC が続けるのに「やり直す」を押させ、同じ作業を 2 本で走らせる。
+ */
+function stateOf(r) {
+  return r.resumes ? 'waiting' : r.state;
+}
+
+/** 止める・やり直すのどちらを押せるか。進んでいる（続きを待つ頼みも含む）なら止める。 */
+function liveOf(r) {
+  const s = stateOf(r);
+  return s === 'waiting' || s === 'working';
+}
+
+/** 続きを待つ頼みの、もとの止まり方。 */
+function becauseOf(r) {
+  if (r.state === 'stopped') return r.why ?? '途中で止まりました';
+  return r.verified === false ? '確かめ（試験）が通りませんでした' : '確かめ（試験）が済んでいません';
+}
+
 /** 一覧の一行に出す、いまの様子。 */
 function subOf(r) {
-  if ((r.state === 'waiting' || r.state === 'working') && r.stopping) return '止めています（止まると「止まった」に変わります）';
+  if (liveOf(r) && r.stopping) return '止めています（止まると「止まった」に変わります）';
+  if (r.resumes) return `手が空いたら PC が続きを始めます（${becauseOf(r)}）`;
   if (r.state === 'waiting') return '順番を待っています';
   if (r.state === 'working') return r.lastStep ? `▸ ${r.lastStep}` : (firstLine(r.answerHead) || 'PC が進めています');
   if (r.state === 'stopped') return r.why ?? '止まりました';
@@ -250,7 +272,7 @@ async function loadAsks() {
   badge.setAttribute('aria-label', body.open > 0 ? `進めている頼みが ${body.open} 件` : '');
   if (noteFromList) asksNote('');
   // 「受け取りました」の頼みが終わったら、知らせを消す（終わったかどうかは札が言う）
-  if (noteFor && !list.some((x) => x.id === noteFor && (x.state === 'waiting' || x.state === 'working'))) asksNote('');
+  if (noteFor && !list.some((x) => x.id === noteFor && liveOf(x))) asksNote('');
   $('asksEmpty').hidden = list.length > 0;
   // 開いている頼みは、中身（答えの全部・使ったツール）も取る
   let full = null;
@@ -311,15 +333,16 @@ function patch(was, made) {
 }
 
 function card(r, full, detailsOpen) {
-  const box = el('article', `ask ${r.state}`);
+  const state = stateOf(r);
+  const box = el('article', `ask ${state}`);
   box.dataset.ask = r.id;
-  box.dataset.state = r.state;
+  box.dataset.state = state;
   const opened = r.id === openAsk;
   const head = el('button', 'head');
   head.type = 'button';
   head.setAttribute('aria-expanded', String(opened));
   head.append(
-    el('span', 'badge', STATE_LABEL[r.state] ?? r.state), el('span', 'when', when(r.askedAt)),
+    el('span', 'badge', STATE_LABEL[state] ?? state), el('span', 'when', when(r.askedAt)),
     el('span', 'turn', opened ? '閉じる ▴' : '開く ▾'),
     el('span', 'what', firstLine(r.text)), el('span', 'sub', subOf(r)),
   );
@@ -333,7 +356,7 @@ function card(r, full, detailsOpen) {
   box.append(head);
   if (opened) box.append(bodyOf(r, full, detailsOpen));
   const acts = el('div', 'acts');
-  const live = r.state === 'waiting' || r.state === 'working';
+  const live = liveOf(r);
   const held = pressed.get(r.id) ?? (live && r.stopping ? '止めています…' : undefined);
   const act = el('button', '', held ?? (live ? '止める' : 'やり直す'));
   act.type = 'button';
@@ -348,16 +371,20 @@ function card(r, full, detailsOpen) {
 function bodyOf(r, full, detailsOpen) {
   const body = el('div', 'body');
   if (r.text !== firstLine(r.text)) { body.append(el('h3', '', '頼んだこと'), el('p', 'full', r.text)); }
-  if (r.state === 'stopped' && r.why) { body.append(el('h3', '', '止まったわけ'), el('p', 'full', r.why)); }
+  if (r.resumes) {
+    body.append(el('h3', '', '続き'), el('p', 'full', `${becauseOf(r)}。PC は手が空いたら、この頼みの続きを同じ会話で始めます。続けさせないときは「止める」を押してください。`));
+  } else if (r.state === 'stopped' && r.why) { body.append(el('h3', '', '止まったわけ'), el('p', 'full', r.why)); }
   const answer = full?.answer ?? r.answerHead ?? '';
   body.append(el('h3', '', '答え'));
-  const shown = answer || (r.state === 'working' ? '' : r.state === 'waiting' ? '（まだ始まっていません）' : '（答えはありませんでした）');
+  const shown = answer || (r.state === 'working' ? ''
+    : r.resumes ? '（まだありません。続きが終わると出ます）'
+    : r.state === 'waiting' ? '（まだ始まっていません）' : '（答えはありませんでした）');
   body.append(el('p', r.state === 'working' ? 'answer working' : 'answer', shown));
   if (r.verified === true) body.append(el('p', 'hint', '確かめ（試験）: 通りました'));
   if (r.verified === false) body.append(el('p', 'hint', '確かめ（試験）: 通りませんでした'));
   const files = r.files ?? [];
   body.append(el('h3', '', `変えたファイル（${files.length}）`));
-  if (files.length === 0) body.append(el('p', 'hint', r.state === 'done' || r.state === 'stopped' ? 'ファイルは変えていません' : 'まだありません'));
+  if (files.length === 0) body.append(el('p', 'hint', liveOf(r) ? 'まだありません' : 'ファイルは変えていません'));
   else {
     const ul = el('ul');
     for (const f of files) {
@@ -396,8 +423,9 @@ async function stopAsk(r) {
   else if (res.ok || res.status === 409) {
     // 受け取られた（409 は、押す前に終わっていた。札が「終わった」「止まった」に変わるので、知らせは足さない）。
     // 手元の一覧にも映してから描く。映さずに描くと、取り直すまでの間「止める」が押せる形に戻る
+    // 続きを待つ頼み（resumes）を止めたときも、終わった・止まったが返る。続きはもう始まらないので、待ちの形から外す
     const ended = said.state === 'done' || said.state === 'stopped';
-    shown.list = shown.list.map((x) => (x.id !== r.id ? x : { ...x, state: said.state ?? x.state, stopping: res.ok && !ended }));
+    shown.list = shown.list.map((x) => (x.id !== r.id ? x : { ...x, state: said.state ?? x.state, stopping: res.ok && !ended, resumes: ended ? undefined : x.resumes }));
   } else asksNote(said.error ?? `止められませんでした（${res.status}）`, true);
   paint();
   await loadAsks();
