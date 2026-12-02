@@ -523,12 +523,23 @@ export class UiServer {
    * 任せる。読み終えた llama-server はランタイムが保持するので、送りが来ても
    * 二重には読まず、読み込みの待ちは消える。
    */
-  async #warmLlamacpp(): Promise<void> {
+  async #warmLlamacpp(): Promise<string | undefined> {
     const runtime = await this.#localRuntime();
-    if (runtime.loaded().length > 0) return;
+    if (runtime.loaded().length > 0) return undefined;
     const models = await runtime.list();
+    /*
+     * **GGUF が1つも無いときは、黙って終わらない。**
+     *
+     * ここは `ref` が決まらなければそのまま戻っていた。inproc の道は
+     * `#readyToThink` が「GGUF がありません」の理由を返し、`preload` が
+     * 流れに出すので、起動した時点で分かる。llama.cpp の道だけ黙って
+     * 終わるので、**最初の送信の 503 で初めて分かる**非対称があった。
+     * 理由の組み立ては `#readyToThink` の末尾（保存した設定との食い違い
+     * まで見る）に寄せ、同じ文を返す。
+     */
+    if (models.length === 0) return this.#readyToThink(false);
     const ref = await this.#modelToRead(models);
-    if (!ref) return;
+    if (!ref) return undefined;
     this.#loading = { ref, began: Date.now() };
     this.#jobsChanged();
     try {
@@ -537,6 +548,7 @@ export class UiServer {
       this.#loading = undefined;
       this.#jobsChanged();
     }
+    return undefined;
   }
   /** モデルの土台。要るときに一度だけ組み立てる。 */
   #runtime?: LocalRuntime;
@@ -4271,6 +4283,35 @@ export class UiServer {
       const runtime = await this.#localRuntime();
       const models = await runtime.list();
       if (models.length > 0) {
+        /*
+         * **llama.cpp の道も、送る前に読む。**
+         *
+         * 起動は `preload`（`#warmLlamacpp`）が唯一の担い手だったので、
+         * warm を切った（または先読みが失敗した）機械では、送りの入口が
+         * 「準備完了」を返し、**llama-server が立っていない繋ぎ先へ**
+         * 会話がそのまま流れていた。inproc と同じ考え方で、読んで
+         * いなければ `NOT_LOADED_YET` を返し（送り口が読み込みから
+         * 始める）、読む段では送るときと同じ選び方で `ensureLoaded`
+         * まで通す。
+         */
+        if (runtime.id === 'llamacpp' && runtime.loaded().length === 0) {
+          if (!load) return NOT_LOADED_YET;
+          const ref = await this.#modelToRead(models);
+          if (!ref) return undefined;
+          this.#loading = { ref, began: Date.now() };
+          this.#jobsChanged();
+          try {
+            await runtime.ensureLoaded(ref);
+          } catch (e) {
+            const detail = e instanceof Error ? e.message : String(e);
+            return `${ref} を読み込めませんでした。\n${detail.slice(0, 300)}\n`
+              + `保存先: ${this.#opts.config.runtime?.modelsDir ?? modelsDir()}`;
+          } finally {
+            this.#loading = undefined;
+            this.#jobsChanged();
+          }
+          return undefined;
+        }
         // この中で読む道では、**読むまで口が立たない。**
         // 先に読ませておかないと、上の層は繋がらない先を叩くことになる。
         if (runtime.id === 'inproc' && runtime.loaded().length === 0) {

@@ -160,8 +160,8 @@ describe('llama.cpp の道も、起動の裏で読んでおく', () => {
         initiative: { enabled: false },
       } as typeof DEFAULT_CONFIG,
     });
-    await s.start();
-    return { s, port };
+    const base = (await s.start()).replace(/\/$/, '');
+    return { s, base, port };
   }
 
   async function llamaAnswers(port: number): Promise<boolean> {
@@ -187,6 +187,52 @@ describe('llama.cpp の道も、起動の裏で読んでおく', () => {
     try {
       await s.preload();
       assert.equal(await llamaAnswers(port), false, '切っているのに読んでいる');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('warm.enabled: false でも、最初の送信で llama-server が立つ', async () => {
+    const { s, base, port } = await buildLlama({ enabled: false });
+    try {
+      await s.preload();
+      assert.equal(await llamaAnswers(port), false, '前提: 切っているので、まだ立っていない');
+      const r = await sendHi(base);
+      assert.equal(r.status, 202);
+      assert.equal(r.body.loading, true, '読んでいないのに読み込み無しで進めている（繋ぎ先に何も居ないまま会話が始まる）');
+      await until(() => llamaAnswers(port), '送りが llama-server を起こす');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('GGUF が1つも無いとき、先読みが黙って終わらず理由を言う', async () => {
+    // 保存先は既定の場所（AAS_HOME/models）。保存した設定と食い違っている
+    // 場合は、そちらの理由が先に出る（ready-saved の試験が見る範囲）。
+    // ここは、食い違いの無い初回起動の形で「GGUF が無い」こと自体を見る。
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: join(dir, 'models'), basePort: port,
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    const log = join(dir, 'state', 'logs', 'ui.log');
+    const before = (await readFile(log, 'utf8').catch(() => '')).length;
+    try {
+      await s.preload();
+      await until(async () => {
+        const text = (await readFile(log, 'utf8').catch(() => '')).slice(before);
+        return /GGUF がありません/.test(text);
+      }, 'GGUF が無いことが流れに出る');
     } finally {
       await s.stop();
     }
