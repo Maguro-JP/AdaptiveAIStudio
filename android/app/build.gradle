@@ -1,0 +1,46 @@
+plugins {
+    id "com.android.application"
+}
+
+// 版は Release を組むときに決めた版（APP_VERSION）を使う。無ければリポジトリの根の VERSION
+def appVersion = (System.getenv("APP_VERSION") ?: rootProject.file("../VERSION").text.trim()).replaceFirst(/^v/, "")
+def parts = appVersion.tokenize(".-").take(3).collect { it.isInteger() ? it.toInteger() : 0 }
+def code = parts[0] * 1000000 + parts[1] * 1000 + parts[2]
+
+android {
+    namespace "jp.maguro.aas.remote"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "jp.maguro.aas.remote"
+        minSdk 24
+        targetSdk 34
+        versionCode code
+        versionName appVersion
+    }
+
+    signingConfigs {
+        // 署名の鍵はリポジトリに置かない。Actions の secrets（APK_KEYSTORE_FILE など）があればその鍵で、無ければ debug の鍵で署名する
+        release {
+            def ks = System.getenv("APK_KEYSTORE_FILE")
+            if (ks) {
+                storeFile file(ks)
+                storePassword System.getenv("APK_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("APK_KEY_ALIAS")
+                keyPassword System.getenv("APK_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig System.getenv("APK_KEYSTORE_FILE") ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

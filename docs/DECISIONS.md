@@ -162,6 +162,7 @@
 - 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
 - llamacpp も、実際に開いたコンテキストウィンドウを返す
 - 221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
+- スマホから頼むアプリ（APK）を Release に付ける
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14499,3 +14500,11 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 移していないもの: 語の重みを評価で育てる仕組み、直前のアイデアの語を引き継ぐ連想の連鎖、外から仕組みの一文を採る採取（mechanisms）。仕組みを使う文型は、語彙に仕組みが無い間は自動で選ばれない
 - 語彙の調整: IDEAMAN の語彙 169 語のうち 2 語は、この置き場で別の意味に使う語（repo map、パネル）を含むため除いた（`test/wording.test.ts` の上限は上げない決まりに従う）
 - 触る場所: `src/agent/ideas.ts`・`src/agent/idea-lexicon.ts`（新規）、`src/harness/idle-modes.ts`、`src/core/session.ts`、`test/agent-ideas.test.ts`（新規。main では `test/ideas.test.ts`。取り込みで、拡張機能の試験と名前が重なったので変えた）、`docs/INITIATIVE.md`
+
+## 2026-12-02  スマホから頼むアプリ（APK）を Release に付ける
+
+- 決めたこと: `android/` に、PC に出たスマホ用の URL を覚えて WebView で開くだけのアプリを置き、`release.yml` の apk の段で組んで setup.exe と同じ Release に付ける。版は Release を組むときに決めた版を使う。PR では `android.yml` が組めるかだけを見る
+- 理由: Android でホーム画面に置く形に加えて、アプリから開けるようにするため。頼む画面は PC が出すものをそのまま使うので、PC の側を直せばアプリを入れ直さずに済む。iPhone はアプリを Release に付けて配れない（開発者登録と署名が要る）ので、今のホーム画面に置く形のままにする
+- 署名: 鍵はリポジトリに置かない。secrets（APK_KEYSTORE_FILE ほか）が無いうちは debug の鍵で署名するので、その間は新しい版を入れる前に古いアプリを消す
+- 触る場所: `android/`、`.github/workflows/release.yml`（apk の段）、`.github/workflows/android.yml`、`docs/PHONE.md`
+

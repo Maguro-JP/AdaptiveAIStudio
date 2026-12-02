@@ -23,3 +23,9 @@ sweep-reopen-probe.txt
 # Python のフックが走るたびに書き直す。管理すると作業ツリーが毎回汚れ、pre-push が止まる
 __pycache__/
 *.pyc
+
+# スマホから頼むアプリ（android/）の組んだ物
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties

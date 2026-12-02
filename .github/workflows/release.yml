@@ -248,3 +248,41 @@ jobs:
           tag_name: ${{ steps.v.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: installer/AdaptiveAIStudio-Setup.exe
+
+  # ------------------------------------------------------------------
+  # スマホから頼むアプリ（APK）。setup.exe と同じ Release に付ける。
+  # 署名の鍵はリポジトリに置かない。secrets が無いうちは debug の鍵で署名する
+  # （その間は、新しい版を入れる前に古いアプリを消す）。
+  # ------------------------------------------------------------------
+  apk:
+    if: github.ref_type == 'tag' || startsWith(github.ref_name, 'release/v') || github.event_name == 'schedule'
+    needs: [prepare, installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      # Maven Central は混むと 429 を返して依存を取れない。間を空けて 3 回まで組み直す
+      - name: 組み立てる
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.id }}
+        run: |
+          for i in 1 2 3; do
+            gradle -p android assembleRelease --no-daemon && break
+            [ "$i" = 3 ] && exit 1
+            sleep $((i * 60))
+          done
+          cp android/app/build/outputs/apk/release/app-release.apk "AdaptiveAIStudio-Remote-${APP_VERSION}.apk"
+      - name: 公開する
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: AdaptiveAIStudio-Remote-*.apk
+
