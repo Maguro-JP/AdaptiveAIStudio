@@ -92,7 +92,7 @@ await writeFile(small, JSON.stringify({ maxTokens: 32 }, null, 2));
 
 // 画面で GitHub を繋ぐと、押した答えを返すために一度名乗りに行く。本物へ出ないよう、手元の偽の GitHub に向ける
 // （通すトークンは、sweep が欄に入れる偽の値）
-const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' });
+const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' }); // code-check: ignore 偽の値（手元の偽の GitHub にだけ通る）
 const ui = spawn(node, [join(app, 'scripts', 'run.mjs'), 'ui'], {
   cwd: app, stdio: ['ignore', 'pipe', 'inherit'],
   env: { ...process.env, AAS_UI_PORT: '0', AAS_CONFIG: small, AAS_GITHUB_MCP_URL: fakeGithub.url },

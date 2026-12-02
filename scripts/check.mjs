@@ -138,7 +138,7 @@ async function sweep() {
 
   // 画面で GitHub を繋ぐと、押した答えを返すために一度名乗りに行く。本物へ出ないよう、手元の偽の GitHub に向ける
   // （通すトークンは、sweep が欄に入れる偽の値）
-  const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' });
+  const fakeGithub = await startFakeGithub({ token: 'ghp_sweep_dummy' }); // code-check: ignore 偽の値（手元の偽の GitHub にだけ通る）
   const port = await freePort();
   const ui = spawn(process.execPath, [
     '--experimental-strip-types', '--no-warnings', join(root, 'src', 'cli', 'ui.ts'),
