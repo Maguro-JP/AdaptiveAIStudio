@@ -822,3 +822,41 @@ describe('頭の BOM と、行の途中の本物の出現', () => {
     assert.equal(got.text, 'X\n  * a\n  * b\n');
   });
 });
+
+/**
+ * read_file は行の頭に「番号とタブ」を付けて返す。小さいモデルはそれを find にそのまま写す
+ * （物差しの 4B: code-read-and-add で落ちた 3 回とも `11\t  get(id) {` の形で「見つかりません」を繰り返した。docs/CODING.md）。
+ */
+describe('read_file の行番号ごと写した find', () => {
+  const STORE = 'function createStore() {\n  const items = new Map();\n  return {\n    get(id) {\n      return items.get(id) ?? null;\n    },\n  };\n}\n';
+
+  test('**find の全部の行に行番号が付いていたら、外して当て、外したことを言う**（replace の行の番号も外す）', async () => {
+    const { root } = await fixture(STORE, 'store.js');
+    const r = await editFileTool.run({
+      path: 'store.js',
+      find: '4\t    get(id) {\n5\t      return items.get(id) ?? null;\n6\t    },',
+      replace: '4\t    get(id) {\n5\t      return items.get(id) ?? null;\n6\t    },\n    list() {\n      return [...items.values()];\n    },',
+    }, await ctxAt(root));
+    assert.notEqual(r.isError, true, r.content);
+    assert.match(r.content, /行番号.*外して当てました/);
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'),
+      'function createStore() {\n  const items = new Map();\n  return {\n    get(id) {\n      return items.get(id) ?? null;\n    },\n    list() {\n      return [...items.values()];\n    },\n  };\n}\n');
+  });
+
+  test('番号の付いていない行が混ざった find は外さない（対。見つからないと言う）', async () => {
+    const { root } = await fixture(STORE, 'store.js');
+    const r = await editFileTool.run({
+      path: 'store.js', find: '4\t    get(id) {\n      return items.get(id) ?? null;', replace: 'x',
+    }, await ctxAt(root));
+    assert.equal(r.isError, true, '番号の付いていない行が混ざった find を、外して当てた');
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'), STORE);
+  });
+
+  test('中身そのものが「番号とタブ」で始まる行（TSV）は、そのまま当てる（対）', () => {
+    const tsv = '1\tapple\n2\tbanana\n';
+    const got = applyEdit(tsv, '2\tbanana', '2\tcherry', false);
+    assert.equal(got.hits, 1);
+    assert.equal(got.text, '1\tapple\n2\tcherry\n');
+    assert.notEqual(got.how, 'numbered');
+  });
+});

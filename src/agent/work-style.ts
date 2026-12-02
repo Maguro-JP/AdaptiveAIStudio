@@ -51,6 +51,18 @@ export function claimsWritten(text: string): boolean {
   return WRITTEN_CLAIM.test(t);
 }
 
+/**
+ * 頼みが、ファイルを作る・書く・直す・足す・消すことを求めているか。
+ * 読む・見る・調べる・説明するだけの頼み（「CHANGELOG.md を読んで要約して」）は入れない。そういう頼みの答えは、要約の中に
+ * 「機能を追加しました」「バグを修正しました」と書くことが在り、書いていないのに書いたと言ったと取り違えて、書かせに行っていた。
+ */
+const ASKS_TO_CHANGE = /作っ|作成|作る|つくっ|書いて|書き足|書き換え|書き直|書き込|追記|足して|加えて|追加|直して|直す|なおして|修正|変えて|変更|置き換え|実装|更新|消して|削除|リファクタ|改名|保存して|\b(?:create|write|fix|add|implement|update|change|modify|refactor|edit|rename|remove|delete|replace)\b/i;
+
+/** 頼みが、ファイルを変えることを求めているか（`ASKS_TO_CHANGE`）。 */
+export function asksToChange(text: string): boolean {
+  return ASKS_TO_CHANGE.test(String(text ?? ''));
+}
+
 /** ファイルを書くツールが一度も成功していないのに、書いた・直したと答えたときの押し戻し。 */
 export const UNWRITTEN_CLAIM_NUDGE =
   'ファイルを作った・直したと答えていますが、この頼みで、ファイルを書くツールはまだ一度も成功していません（ファイルは変わっていません）。'

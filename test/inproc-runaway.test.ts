@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
+import { watchParams, PARAMS_RUNAWAY_RUN } from '../src/runtime/runaway.ts';
 
 /** 何文字まで吐こうとしたか。止まっていなければ、ここまで届く。 */
 const WOULD_EMIT = 4000;
@@ -226,4 +227,26 @@ describe('ツールの呼び出しの引数の中で同じ並びを組み続け�
       assert.ok(!logs.some((l) => /繰り返していたので止めました/.test(l)));
     });
   }
+});
+
+describe('引数の見張りは、呼び出しごとに数え直す', () => {
+  test('**前の呼び出しの末尾と次の呼び出しの頭が同じ並びでも、つないで暴走と数えない**（それぞれは上限より短い）', () => {
+    const notes: string[] = [];
+    const watch = watchParams((n) => notes.push(n));
+    const half = 'ab'.repeat(Math.ceil(PARAMS_RUNAWAY_RUN * 0.4));
+    // 切れ目で渡る分だけを見る（呼び出しごとの頭の `{"` を付けると、つないでも並びが切れて、数え直しを外しても見分けられない）
+    watch({ callIndex: 0, paramsChunk: half });
+    watch({ callIndex: 1, paramsChunk: half });
+    assert.deepEqual(notes, [], '別の呼び出しをつないで、暴走と数えた');
+  });
+
+  test('同じ呼び出しの中で同じだけ続けば、暴走と数える（対）', () => {
+    const notes: string[] = [];
+    const watch = watchParams((n) => notes.push(n));
+    const half = 'ab'.repeat(Math.ceil(PARAMS_RUNAWAY_RUN * 0.4));
+    watch({ callIndex: 0, paramsChunk: half });
+    watch({ callIndex: 0, paramsChunk: half });
+    assert.equal(notes.length, 1, '同じ呼び出しの中の繰り返しを見逃した');
+    assert.match(notes[0]!, /ツールの呼び出しの引数で、同じ並びを繰り返していたので止めました/);
+  });
 });

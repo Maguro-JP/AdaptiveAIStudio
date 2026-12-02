@@ -124,7 +124,8 @@ export const readFileTool: Tool = {
       }
       const last = from - 1 + taken.length;
       if (last < all.length) return ok(`${head}${numbered}${rest(last)}`);
-      return ok(`${head}${numbered}`);
+      // 先頭から終わりまで全部を返した（範囲を付けていても、全部を読んだのと同じ。ハーネスが数える）
+      return from === 1 ? { ...ok(`${head}${numbered}`), whole: true } : ok(`${head}${numbered}`);
     } catch (e) {
       return fail(`読めません: ${p} (${describe(e)})`);
     }
@@ -794,7 +795,10 @@ export const editFileTool: Tool = {
         ? '（最初と最後の行だけが一致したので、その間を丸ごと置き換えました。'
           + '**渡された find の真ん中は、ファイルの中身と違っていました。**'
           + '意図と違っていたら、read_file で読み直して確かめてください）'
-        : '（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）';
+        : how === 'numbered'
+          ? '（find の行の頭に read_file の行番号（「11<タブ>」の形）が付いていたので、外して当てました。'
+            + '次からは、行番号を付けずにファイルの中身だけを find と replace に渡してください）'
+          : '（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）';
       return { ...got, content: `${got.content}\n${note}` };
     }
     return got;

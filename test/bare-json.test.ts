@@ -46,6 +46,14 @@ describe('JSON だけを頼まれたかの見分け', () => {
     assert.equal(wantsBareJson('説明だけ書いてください。囲みは使わないで'), false);
   });
 
+  test('ファイルの名前の .json と「JSON だけでなく」は、JSON だけを頼んだことにしない（当たると答えを流さずに持つので、頼んでいない頼みでは当てない）', () => {
+    for (const t of ['config.json だけ直してください', 'package.json のみ変更して', 'src/data.json だけ見て', 'JSON だけでなく YAML も出して', 'settings.json を直して。コードブロックは使わないで']) {
+      assert.equal(wantsBareJson(t), false, t);
+    }
+    // 拡張子のほかに「JSON」と書いてあれば拾う（対）
+    assert.equal(wantsBareJson('settings.json の中身を、JSON のまま囲みなしで返して'), true);
+  });
+
   test('剥がすのは、答えの全部が 1 つの囲みで、中身が JSON のときだけ', () => {
     assert.equal(peelJsonFence(FENCED), '{"name": "Aoi", "age": 31, "tags": ["a", "b"]}');
     assert.equal(peelJsonFence('```\n[1, 2]\n```\n'), '[1, 2]');

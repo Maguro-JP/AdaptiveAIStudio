@@ -169,7 +169,7 @@ function lf(s: string): string {
  * 緩く当てたのに黙っていると、渡した文字列が正しかったのだと思い込んだまま、
  * 次も同じ形で渡してくる。どこまで譲ったかは、その場で言う。
  */
-export type EditHow = 'exact' | 'loose' | 'anchor';
+export type EditHow = 'exact' | 'loose' | 'anchor' | 'numbered';
 
 export function applyEdit(
   before: string, find: string, replace: string, all: boolean,
@@ -239,7 +239,34 @@ export function applyEdit(
   // ここまで来ているなら、行として読める形ではなかったということ
   // （`foo(a,\n  b)` のような、式の途中から渡された塊）。
   if (found.length > 0) return spliceAt(before, found, find.length, replace, all);
+  /*
+   * **read_file の行番号ごと写した find。**read_file は行の頭に「番号とタブ」（`11\t`）を付けて返す。小さいモデルはそれを
+   * find にそのまま写し、どの当て方でも当たらず「見つかりません」を繰り返した（物差しの 4B: code-read-and-add で落ちた 3 回とも
+   * `11\t  get(id) {` の形。code-pass-test・code-json-config でも）。find の全部の行に番号とタブが付いているときだけ外して当て直し、replace の行に付いた分も外す。
+   * 外して当てたことは黙らない（`numbered`）
+   */
+  const unnumbered = withoutLineNumbers(find);
+  if (unnumbered !== undefined) {
+    const again = applyEdit(before, unnumbered, stripLineNumbers(replace), all);
+    if (again.hits > 0) return { ...again, loose: true, how: 'numbered' };
+  }
   return { text: before, hits: 0 };
+}
+
+/** read_file が行の頭に付ける番号とタブ（`12\t`）。 */
+const LINE_NUMBER = /^\d+\t/;
+
+/** find の空でない全部の行に番号とタブが付いていれば、外したもの。1 行でも付いていなければ undefined（外さない）。 */
+function withoutLineNumbers(find: string): string | undefined {
+  const lines = find.split('\n');
+  const filled = lines.filter((l) => l.length > 0);
+  if (filled.length === 0 || !filled.every((l) => LINE_NUMBER.test(l))) return undefined;
+  return lines.map((l) => l.replace(LINE_NUMBER, '')).join('\n');
+}
+
+/** replace の行の頭の番号とタブを外す（付いている行だけ）。 */
+function stripLineNumbers(text: string): string {
+  return text.split('\n').map((l) => l.replace(LINE_NUMBER, '')).join('\n');
 }
 
 /** 当たった位置を全部。重なりは数えない。 */

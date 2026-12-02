@@ -13,8 +13,8 @@ import type { ChatOrchestrator, ChatEvent } from '../core/orchestrator.ts';
 import type { Tool, ToolContext, ApprovalRequest, ApprovalAnswer, RequestScope } from './tools/types.ts';
 import { ToolTextFilter } from './tool-text.ts';
 import { DoneMark, DONE_MARK } from './done.ts';
-import { ANNOUNCE_NUDGE, CODE_CUTOFF_NUDGE, EMPTY_CUTOFF_NUDGE, UNWRITTEN_CLAIM_NUDGE, announcesAction, claimsVerified, claimsWritten, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
-import { mayChangeFiles } from './tools/write-kind.ts';
+import { ANNOUNCE_NUDGE, CODE_CUTOFF_NUDGE, EMPTY_CUTOFF_NUDGE, UNWRITTEN_CLAIM_NUDGE, announcesAction, asksToChange, claimsVerified, claimsWritten, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
+import { isWriteTool, mayChangeFiles } from './tools/write-kind.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
 
 export type AgentEvent =
@@ -133,7 +133,6 @@ export class Agent {
     let wroteOk = false;
     // 書いていないのに「作成しました」と答えたのを押し戻したか（一度だけ。押し戻しても書かなければ、済んだとは言わない）
     let unwrittenNudged = false;
-    const canWrite = [...this.#tools.keys()].some((name) => mayChangeFiles(name));
     let giveUpNudged = false;
     // 「直します」と言っただけでツールを呼ばずに返したのを押し戻したか（一度だけ）
     let announceNudged = false;
@@ -146,6 +145,15 @@ export class Agent {
       ? expandShortUtterance(asked[asked.length - 1]!.content as string, asked[asked.length - 2]!.content as string)
       : undefined;
     const system = reading ? `${this.#opts.system}\n\n${reading}` : this.#opts.system;
+    /*
+     * 書いていないのに「作成しました」と答えた・コードを本文に書いたまま切れた、をファイルを書くツールへ押し戻すのは、
+     * 頼みがファイルを変えることを求めていて、書くツール（write_file・edit_file。押し戻しの文が名指しする）を渡してあるときだけ。
+     * 読む・調べるだけの頼み（「CHANGELOG.md を読んで要約して」）の答えの「機能を追加しました」を、書いたと言ったと取り違えて、
+     * ファイルを書かせに行かない。短い一言（「続けて」）は前の依頼で見る
+     */
+    const nowAsked = asked.length > 0 ? String(asked[asked.length - 1]!.content) : '';
+    const wantsChange = asksToChange(nowAsked) || (reading !== undefined && asksToChange(String(asked[asked.length - 2]!.content)));
+    const pushToWrite = Boolean(this.#opts.expectsWork) && wantsChange && [...this.#tools.keys()].some((name) => isWriteTool(name));
     /*
      * **狭いコンテキストウィンドウでは、ツールの説明を一文に削る。**説明だけで 1400 トークン
      * あり、4k のコンテキストウィンドウでは 34% を占める。決まりと学びを足すと、
@@ -363,7 +371,7 @@ export class Agent {
             role: 'user',
             nudge: true,
             // 作業の頼みでコードを本文に書いたまま切れたなら、続きを本文に書かせない（2B が同じ並びを 3 回書き直して終わった）
-            content: Boolean(this.#opts.expectsWork) && !wroteOk && canWrite && /```/.test(text)
+            content: pushToWrite && !wroteOk && /```/.test(text)
               ? CODE_CUTOFF_NUDGE
               : '返事が出力の上限で切れています。切れたところから続きを書いてください。'
                 + '書き直さず、続きだけを、短くまとめて書いてください。',
@@ -374,7 +382,7 @@ export class Agent {
          * 作業の頼みに「作成しました」「修正が完了しました」と答えたのに、この依頼でファイルを変えうるツールが一度も成功していない。
          * ツールの記録と照らす（読むだけのツールは数えない）。一度だけ押し戻し、それでも書かなければ、済んだとは言わない
          */
-        if (Boolean(this.#opts.expectsWork) && canWrite && !wroteOk && !unwrittenNudged && nudges < maxNudges && claimsWritten(text)) {
+        if (pushToWrite && !wroteOk && !unwrittenNudged && nudges < maxNudges && claimsWritten(text)) {
           unwrittenNudged = true;
           nudges += 1;
           yield { type: 'nudged', left: maxNudges - nudges };
@@ -453,7 +461,10 @@ export class Agent {
             // 合図をファイルの名前と読んで、TASK_DONE というファイルを書き続けたモデルがいた（Windows の check-work、Qwen3.5-4B）
             + `やり終えているなら、返事の本文に ${DONE_MARK} だけの行を書いてください（${DONE_MARK} は終わりの合図で、ファイルではありません。ツールで書かないでください）。\n`
             + '終わっていないなら、説明ではなく、次の一手を道具で実行してください。'
-            + (usedTools ? '' : '\nファイルを作る・直す頼みなら、コードを本文に書かず、ファイルを書くツールを呼んでください。'),
+            // 読んだあとにコードを本文に書いた（まだ何も書いていない）ときも添える（物差しの 2B が、stack.js を読んだあと pop() を本文に書いて止まった）
+            + (!usedTools || (pushToWrite && !wroteOk && /```/.test(text))
+              ? '\nファイルを作る・直す頼みなら、コードを本文に書かず、ファイルを書くツールを呼んでください。'
+              : ''),
         });
         continue;
       }

@@ -648,12 +648,17 @@ export class NetworkProvider implements ChatProvider {
  * 利用者が「JSON だけを返して」と頼んだか（囲みを書かないで・JSON だけ・JSON のみ）。
  * 小さいモデルは、そう頼まれても答えを ```json で包む（物差しの say-json で 0.6B・2B・4B が毎回落ちた。docs/CODING.md）。
  * 言葉で見るだけ（当たらなければ何もしない）。
+ * ファイルの名前の拡張子（`config.json だけ直して`・`package.json のみ`）と、「JSON だけでなく」は数えない。
+ * 当たると答えを最後まで持ってから出す（流さない）ので、JSON を頼んでいない頼みでは当てない。
  */
 export function wantsBareJson(text: string): boolean {
-  if (!/json/i.test(text)) return false;
+  // 拡張子でない「JSON」（前が字・点・区切りでない）
+  const json = /(?<![\w./\\-])json/i;
+  if (!json.test(text)) return false;
   const noFence = /(囲み|```|コードブロック|code ?block|フェンス|fence)[^。\n]{0,24}(書かない|使わない|付けない|つけない|なし|無し|不要|いらない|要らない|without|no\b)/i.test(text)
     || /(without|no)\s+(code ?blocks?|fences?|```|markdown)/i.test(text);
-  const only = /json[^。\n]{0,16}(だけ|のみ)/i.test(text) || /only\s+(the\s+)?json|json\s+only/i.test(text);
+  const only = /(?<![\w./\\-])json[^。\n]{0,16}(だけ|のみ)(?!でな|じゃな|ではな|なら)/i.test(text)
+    || /only\s+(the\s+)?json|(?<![\w./\\-])json\s+only/i.test(text);
   return noFence || only;
 }
 
