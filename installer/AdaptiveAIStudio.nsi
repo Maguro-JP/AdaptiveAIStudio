@@ -26,7 +26,17 @@ Unicode true
 
 Name "${APP}"
 OutFile "${APP}-Setup.exe"
-; 絵柄は scripts/make-icon.mjs が作る。setup.exe、ショートカット、アンインストールで同じものを使う
+; 絵柄は scripts/make-icon.mjs が作る。setup.exe、Uninstall.exe、ショートカット、
+; コントロールパネルの表示（DisplayIcon）で同じものを使う。
+;
+; MUI2 ではアイコンを MUI_ICON と MUI_UNICON で渡す。MUI2 は最初の MUI_PAGE を挿入するときに
+; Icon と UninstallIcon を MUI_ICON と MUI_UNICON で書き直し、定義が無ければ NSIS の既定のアイコン
+; （modern-install.ico と modern-uninstall.ico）を入れる（Contrib/Modern UI 2/Interface.nsh）。
+; 下の Icon だけを書いていた間は、setup.exe も Uninstall.exe も既定のアイコンのままだった。
+; だから、最初の MUI_PAGE より前で定義する（test/icon.test.ts が順番と、組んだ後のアイコンを見る）。
+!define MUI_ICON   "${APP}.ico"
+!define MUI_UNICON "${APP}.ico"
+; NSIS 本体の指定。MUI2 を使う間は上の 2 行で書き直されるので、同じファイルを指しておく。
 Icon "${APP}.ico"
 UninstallIcon "${APP}.ico"
 InstallDir "$PROGRAMFILES64\${APP}"
