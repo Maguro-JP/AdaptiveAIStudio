@@ -148,8 +148,9 @@ export class Agent {
     /*
      * 書いていないのに「作成しました」と答えた・コードを本文に書いたまま切れた、をファイルを書くツールへ押し戻すのは、
      * 頼みがファイルを変えることを求めていて、書くツール（write_file・edit_file。押し戻しの文が名指しする）を渡してあるときだけ。
-     * 読む・調べるだけの頼み（「CHANGELOG.md を読んで要約して」）の答えの「機能を追加しました」を、書いたと言ったと取り違えて、
-     * ファイルを書かせに行かない。短い一言（「続けて」）は前の依頼で見る
+     * 読む・調べるだけの頼み（「CHANGELOG.md を読んで要約して」）と、答えの文を書くだけの頼み（「要約を書いて」。物差しの say-summary）の
+     * 答えの「機能を追加しました」「要約を作成しました」を、書いたと言ったと取り違えて、ファイルを書かせに行かない（見分けは `asksToChange`）。
+     * 短い一言（「続けて」）は前の依頼で見る
      */
     const nowAsked = asked.length > 0 ? String(asked[asked.length - 1]!.content) : '';
     const wantsChange = asksToChange(nowAsked) || (reading !== undefined && asksToChange(String(asked[asked.length - 2]!.content)));

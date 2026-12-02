@@ -543,6 +543,75 @@ describe('読む・調べるだけの頼みでは、書かせに行かない', (
   });
 });
 
+/**
+ * 「書いて」「直す」の語だけで、ファイルを変える頼みと見ていた。答えの文そのものを書いてという頼み（「要約を書いて」、
+ * 物差しの say-summary の「要約だけを書いてください」）と、どう直すかを訊く頼みも変える頼みに数え、正しい要約の答えを
+ * 「書いていない」と押し戻し、同じ答えを繰り返すと「ファイルは変わっていません」で終えていた。
+ */
+describe('答えの文を書く頼み・どう直すかを訊く頼みは、ファイルを変える頼みに数えない', () => {
+  test('**「読んで要約を書いて」の答えの「追加しました」は、押し戻さずに済んだとする**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `2.0 で検索の機能を追加しました。\n${DONE_MARK}\n` },
+      { text: `2.0 で検索の機能を追加しました。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を読んで要約を書いて');
+    try {
+      assert.ok(!r.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '要約を書く頼みで、書かせに行っている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `正しい要約を失敗扱いにした: ${JSON.stringify(last)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('**物差しの say-summary の頼みで「要約を作成しました。…」と答えたら、済んだとする**', async () => {
+    const { readFileSync } = await import('node:fs');
+    const checks = JSON.parse(readFileSync(new URL('../checks/code.json', import.meta.url), 'utf8')).checks as Array<{ id: string; ask: string }>;
+    const ask = checks.find((c) => c.id === 'say-summary')!.ask;
+    const r = await run([
+      { text: `要約を作成しました。猫の小太郎は毎朝6時に起き、庭で鳩を追いかけ、疲れると縁側で昼まで眠る。\n${DONE_MARK}\n` },
+      { text: `要約を作成しました。猫の小太郎は毎朝6時に起き、庭で鳩を追いかけ、疲れると縁側で昼まで眠る。\n${DONE_MARK}\n` },
+    ], undefined, true, ask);
+    try {
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '要約だけを書く頼みの答えを押し戻している');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `正しい要約を失敗扱いにした: ${JSON.stringify(last)}`);
+    } finally { await r.close(); }
+  });
+
+  test('見分け: 答えの文を書く・どう変えるかを訊く・引いた文の中は数えず、ファイルに書く頼みは数える', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    for (const t of [
+      'CHANGELOG.md を読んで要約を書いて', 'a.js の説明を書いて', 'どう直すか教えて', 'どこを修正すればいいですか？', '何を追加すべきか教えて',
+      '修正方法を教えて', '要約を作成してください', '要約を日本語で 3 行で書いて', 'how to fix this?', 'write a short summary of README.md',
+      '次の文を要約して: v2 でログインを追加し、バグを修正した。', 'CHANGELOG.md を読んで要約して', 'a.txt の中身を見て説明して',
+      // 答えの文の名前（手紙・詩）、言い方を決める語（わかりやすく）、「について」の「に」、問いの「か、教えて」、受け身
+      '手紙を書いて', '詩を書いて', '説明をわかりやすく書いて', '簡単に説明を書いて', 'a.js について説明を書いて', 'このファイルの説明を書いて',
+      'どう直すか、教えて', 'どう直したらいいか教えて', 'README.md を読んで、追加された機能を要約して', '修正済みのバグを一覧にして',
+      'write a summary in Japanese', '「修正」と「変更」の違いを教えて',
+    ]) assert.equal(asksToChange(t), false, t);
+    for (const t of [
+      'a.txt を書き換えて', 'README.md に要約を書いて', '要約を summary.md に書いて', '要約をファイルに書いて', 'README に説明を書いて',
+      '関数に説明を書いて', 'バグを直して。どこを直したか教えて', '要約を作成して summary.md に保存して', 'テストを書いて',
+      'calc.js にコメントを書いて', '「保存」ボタンを追加して', 'ファイル名を「a.txt」に変えて', 'Fix the bug and explain how to avoid it',
+      'write a summary to summary.md',
+      // 書く先（「notes.md」に・冒頭に・コメントで）、間に別の目的語や作る物の名前がある形、名前の無い作る頼み、問いで終わらない直す頼み
+      '「notes.md」に要約を書いて', 'README.md の冒頭に説明を書いて', '説明をコメントで書いて', '答えを返す関数を作って', '答えを返す関数作って',
+      '説明を表示する画面を作って', 'ToDo アプリを作って', 'どこが悪いか調べて直してくれる？', 'どう直すか考えて、直して', '修正方法を考えて実装して',
+      '更新されない不具合を直して', '何を追加したか教えて。それから README.md を更新して', '答えを返す処理を作って',
+    ]) assert.equal(asksToChange(t), true, t);
+  });
+
+  test('物差しの頼み: ファイルを作る・直す課題は全部数え、答えるだけの課題は数えない', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    const { readFileSync } = await import('node:fs');
+    for (const name of ['code', 'work']) {
+      const checks = JSON.parse(readFileSync(new URL(`../checks/${name}.json`, import.meta.url), 'utf8')).checks as Array<{ id: string; ask: string }>;
+      assert.ok(checks.length > 0, name);
+      for (const c of checks) assert.equal(asksToChange(c.ask), /^(code|task)-/.test(c.id), `${c.id}: ${c.ask}`);
+    }
+  });
+});
+
 describe('読んだあとにコードを本文に書いて止まったら、ファイルを書くツールを呼ぶよう添える', () => {
   test('**読んだだけでコードを本文に書いた返事への押し戻しに、ツールで書くよう添える**（物差しの 2B の code-pass-test）', async () => {
     const r = await run([

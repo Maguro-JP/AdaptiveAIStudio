@@ -169,11 +169,25 @@ function lf(s: string): string {
  * 緩く当てたのに黙っていると、渡した文字列が正しかったのだと思い込んだまま、
  * 次も同じ形で渡してくる。どこまで譲ったかは、その場で言う。
  */
-export type EditHow = 'exact' | 'loose' | 'anchor' | 'numbered';
+export type EditHow = 'exact' | 'loose' | 'anchor';
 
-export function applyEdit(
-  before: string, find: string, replace: string, all: boolean,
-): { text: string; hits: number; loose?: boolean; how?: EditHow } {
+/**
+ * 当てた結果。`numbered` は、find に付いていた read_file の行番号を外して当てたこと。
+ * どう当てたか（`how`）とは別に持つ。外したうえで両端で当てたときに `how` を番号の側で上書きすると、
+ * 「渡された find の真ん中は、ファイルの中身と違っていました」が消える（find に無い行まで消えたことを言わない）
+ */
+export interface EditResult { text: string; hits: number; loose?: boolean; how?: EditHow; numbered?: boolean }
+
+export function applyEdit(before: string, find: string, replace: string, all: boolean): EditResult {
+  return applyEditIn(before, find, replace, all, true);
+}
+
+/**
+ * `numbers` が false なら、行番号を外して当て直す道を通らない（外したあとの当て直しで、もう一段外さない）。
+ * 今の当て直しは番号の指す行の中だけで探すので、もう一段外しても当たる所は無い（ここを true にしても試験は落ちない）。それでも、
+ * 探す範囲を変えたときに中身の番号（TSV）を行番号と読み直さないよう、外したあとは通さない
+ */
+function applyEditIn(before: string, find: string, replace: string, all: boolean, numbers: boolean): EditResult {
   if (find.length === 0) return { text: before, hits: 0 };
   /*
    * **頭の BOM は外して当て、戻して返す。**付いたまま当てると、一行目から始まる複数行の `find` は「行の頭から」と見なされず、
@@ -181,7 +195,7 @@ export function applyEdit(
    * 無いと cmd.exe が CP932 として読むので、それだけで壊れる（差分にも出ない）
    */
   if (before.startsWith('\uFEFF') && !find.startsWith('\uFEFF')) {
-    const inner = applyEdit(before.slice(1), find, replace, all);
+    const inner = applyEditIn(before.slice(1), find, replace, all, numbers);
     return inner.hits > 0 && inner.text !== before.slice(1) ? { ...inner, text: `\uFEFF${inner.text}` } : { ...inner, text: before };
   }
 
@@ -191,7 +205,7 @@ export function applyEdit(
    * 全部の行が CRLF のときだけ。混ざったファイルは、どちらへ戻すか決められないので触らない
    */
   if (before.includes('\r\n') && !find.includes('\r') && !/(^|[^\r])\n/.test(before)) {
-    const inner = applyEdit(lf(before), find, lf(replace), all);
+    const inner = applyEditIn(lf(before), find, lf(replace), all, numbers);
     return inner.hits > 0 && inner.text !== lf(before) ? { ...inner, text: inner.text.replace(/\n/g, '\r\n') } : { ...inner, text: before };
   }
 
@@ -243,30 +257,86 @@ export function applyEdit(
    * **read_file の行番号ごと写した find。**read_file は行の頭に「番号とタブ」（`11\t`）を付けて返す。小さいモデルはそれを
    * find にそのまま写し、どの当て方でも当たらず「見つかりません」を繰り返した（物差しの 4B: code-read-and-add で落ちた 3 回とも
    * `11\t  get(id) {` の形。code-pass-test・code-json-config でも）。find の全部の行に番号とタブが付いているときだけ外して当て直し、replace の行に付いた分も外す。
-   * 外して当てたことは黙らない（`numbered`）
+   * 外して当てたことは黙らない（`numbered`）。どう当てたか（両端で当てた、など）も消さずに返す
    */
-  const unnumbered = withoutLineNumbers(find);
-  if (unnumbered !== undefined) {
-    const again = applyEdit(before, unnumbered, stripLineNumbers(replace), all);
-    if (again.hits > 0) return { ...again, loose: true, how: 'numbered' };
+  if (numbers) {
+    const got = numberedEdit(before, find, replace, all);
+    if (got) return got;
   }
   return { text: before, hits: 0 };
 }
 
 /** read_file が行の頭に付ける番号とタブ（`12\t`）。 */
-const LINE_NUMBER = /^\d+\t/;
+const LINE_NUMBER = /^(\d+)\t/;
 
-/** find の空でない全部の行に番号とタブが付いていれば、外したもの。1 行でも付いていなければ undefined（外さない）。 */
-function withoutLineNumbers(find: string): string | undefined {
-  const lines = find.split('\n');
-  const filled = lines.filter((l) => l.length > 0);
-  if (filled.length === 0 || !filled.every((l) => LINE_NUMBER.test(l))) return undefined;
-  return lines.map((l) => l.replace(LINE_NUMBER, '')).join('\n');
+/**
+ * 行番号を外して、**番号の指す行で**当てる。
+ *
+ * 番号を外してファイルのどこにでも当てていたので、中身の行が「数字とタブ」で始まるファイル（TSV など）では、
+ * どの行にも当たらない find（`3\tbanana`）の番号を外した `banana` が 2 行目の途中に当たり、別の行を書き換えていた
+ * （直す前は「見つかりません」だった）。read_file の番号として筋が通るときだけ外す:
+ *
+ *   ・番号が read_file の形で並んでいる（find の i 行目が「最初の番号 + i」。番号の無い行は空行だけ）
+ *   ・find の最初の中身の行が、その番号のファイルの行と同じ（前後の空白を除いて）
+ *
+ * 当てるのは番号の指す所だけ。まず番号の指す行（find と同じ行数）の中で、完全に・字下げを合わせて当てる。当たらなければ、
+ * 番号の指す行を最初の行とする塊だけを両端で当てる（行数のずれは両端で当てる道と同じ ±2 行まで）。番号の指す所が合わないのに、
+ * 探す範囲の中の少し後ろの同じ形の行へ当てることはしない（番号が指していない所を書き換えることになる）。
+ * `all` でも、番号の指す所の外は替えない。
+ */
+function numberedEdit(before: string, find: string, replace: string, all: boolean): EditResult | undefined {
+  const parsed = readLineNumbers(find);
+  if (!parsed) return undefined;
+  const lines = before.split('\n');
+  const want = parsed.text.split('\n');
+  const first = want.findIndex((l) => l.trim().length > 0);
+  if (first < 0) return undefined;
+  const at = parsed.start + first;
+  if (at >= lines.length || lines[at]!.trim() !== want[first]!.trim()) return undefined;
+  // 中身が「数字とタブ」で始まるファイルでは、replace の 1 段目の番号は中身。read_file の番号（2 段目）が付いた行だけ外す
+  const contentNumbered = want.filter((l) => l.trim().length > 0).every((l) => LINE_NUMBER.test(l));
+  const put = stripLineNumbers(replace, contentNumbered);
+  const within = (end: number, got: EditResult): EditResult => ({
+    ...got,
+    text: [...lines.slice(0, parsed.start), got.text, ...lines.slice(end)].join('\n'),
+    loose: true,
+    numbered: true,
+  });
+  const tight = Math.min(lines.length, parsed.start + want.length);
+  const same = applyEditIn(lines.slice(parsed.start, tight).join('\n'), parsed.text, put, all, false);
+  if (same.hits > 0 && same.how !== 'anchor') return within(tight, same);
+  const slack = Math.min(lines.length, parsed.start + want.length + 2);
+  const ends = anchorEdit(lines.slice(parsed.start, slack).join('\n'), parsed.text, put, all, first);
+  return ends.hits > 0 ? within(slack, ends) : undefined;
 }
 
-/** replace の行の頭の番号とタブを外す（付いている行だけ）。 */
-function stripLineNumbers(text: string): string {
-  return text.split('\n').map((l) => l.replace(LINE_NUMBER, '')).join('\n');
+/**
+ * find の空でない全部の行に番号とタブが付いていて、番号が read_file の形（i 行目が「最初の番号 + i」）で並んでいれば、
+ * 外したものと、find の 1 行目が指すファイルの行（0 から数える）。そうでなければ undefined（外さない）。
+ */
+function readLineNumbers(find: string): { text: string; start: number } | undefined {
+  const lines = find.split('\n');
+  let start: number | undefined;
+  for (const [i, l] of lines.entries()) {
+    if (l.length === 0) continue;
+    const m = LINE_NUMBER.exec(l);
+    if (!m) return undefined;
+    const n = Number(m[1]) - 1 - i;
+    if (start === undefined) start = n;
+    else if (n !== start) return undefined;
+  }
+  if (start === undefined || start < 0) return undefined;
+  return { text: lines.map((l) => l.replace(LINE_NUMBER, '')).join('\n'), start };
+}
+
+/**
+ * replace の行の頭の番号とタブを外す（付いている行だけ）。`contentNumbered`（中身の行そのものが番号とタブで始まる）なら、
+ * 番号が 2 段付いた行（read_file の番号 + 中身）だけ 1 段外す。
+ */
+function stripLineNumbers(text: string, contentNumbered: boolean): string {
+  return text.split('\n')
+    .map((l) => (contentNumbered && !/^\d+\t\d+\t/.test(l) ? l : l.replace(LINE_NUMBER, '')))
+    .join('\n');
 }
 
 /** 当たった位置を全部。重なりは数えない。 */
@@ -323,7 +393,7 @@ function spliceAt(
  * だから、当てたら必ず「両端で当てた」と言う（戻せるようにもしてある）。
  */
 function anchorEdit(
-  before: string, find: string, replace: string, all: boolean,
+  before: string, find: string, replace: string, all: boolean, onlyAt?: number,
 ): { text: string; hits: number; loose?: boolean; how?: EditHow } {
   const cut = cutEnds(find.split('\n'));
   const want = cut.lines.filter((l) => l.trim().length > 0);
@@ -338,6 +408,8 @@ function anchorEdit(
 
   const found: Array<{ from: number; to: number }> = [];
   for (let i = 0; i < lines.length; i += 1) {
+    // `onlyAt` があれば、その行から始まる塊だけ（read_file の行番号が指す所。`numberedEdit`）
+    if (onlyAt !== undefined && i !== onlyAt) continue;
     if (lines[i]!.trim() !== head) continue;
     /*
      * **いちばん合う終わりを選ぶ。最初に見つかった終わりではなく。**
