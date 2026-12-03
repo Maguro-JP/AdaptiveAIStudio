@@ -3964,7 +3964,7 @@ export class UiServer {
     const models = await runtime.list();
     const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
     const backend = await this.#backendOf(runtime);
-    return headsUp(models, totalmem(), this.#opts.config.runtime?.model, {
+    return headsUp(models, totalmem(), this.#candidateModel(models) ?? this.#opts.config.runtime?.model, {
       hasGpu: backend ? backend.gpu !== false : machine.gpuName !== undefined,
       ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
       ...(machine.gpuName !== undefined ? { seenGpu: machine.gpuName } : {}),
@@ -4163,12 +4163,34 @@ export class UiServer {
     return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref, ...(ssd.has(picked.ref) ? { fromSsd: true } : {}) };
   }
 
+  /**
+   * 候補の先頭が指す、手元のモデル。
+   *
+   * 会話は候補の先頭のモデルで進む（`#configForSession` は、候補が書いてあれば
+   * そのまま使う）。ところが読む側は `runtime.model` しか見ていなかったので、
+   * 候補と `runtime.model` が食い違うと、**温めたモデルは使われず、使うモデルは
+   * 温まっていなかった**。llama.cpp の道では温めた方を llama-server が配るので、
+   * 選んだつもりと違うモデルが黙って答えていた。
+   * 大きい方へ回す先の決め方（`#escalateTarget`）と同じく、候補を先に見る。
+   * 候補が手元に無いもの（クラウドのモデル等）を指すときは、次に譲る。
+   */
+  #candidateModel(models: readonly { ref: string }[]): string | undefined {
+    const available = new Set(models.map((m) => m.ref));
+    const providerIds = new Set(this.#opts.config.providers.map((p) => p.id));
+    for (const c of innerCandidates(this.#opts.config.candidates ?? [])) {
+      const sep = c.indexOf(':');
+      const ref = sep > 0 && providerIds.has(c.slice(0, sep)) ? c.slice(sep + 1) : c;
+      if (available.has(ref)) return ref;
+    }
+    return undefined;
+  }
+
   /** 何も読んでいないときに、送ったら読むモデル（`#readyToThink` と同じ `chooseModel`）。モデルのプロセスは起こさない。 */
   async #modelToRead(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<string | undefined> {
     if (models.length === 0) return undefined;
     const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
     const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-    const picked = chooseModel(models, reportedRam(totalmem()), this.#opts.config.runtime?.model, {
+    const picked = chooseModel(models, reportedRam(totalmem()), this.#candidateModel(models) ?? this.#opts.config.runtime?.model, {
       hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
       fast: await this.#fastRefs(models, backend),
     });
@@ -4340,7 +4362,8 @@ export class UiServer {
            * 追い出しが起きて読み込みが終わらない。**小さいものが同じ
            * フォルダに在っても見なかった。**
            */
-          const wanted = this.#opts.config.runtime?.model;
+          // 会話が使うのは候補の先頭。読むものも、そちらを先に見る（`#candidateModel`）。
+          const wanted = this.#candidateModel(models) ?? this.#opts.config.runtime?.model;
           /*
            * **GPU が無いなら、小さい方を選ぶ。**
            *

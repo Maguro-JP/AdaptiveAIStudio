@@ -239,6 +239,112 @@ describe('llama.cpp の道も、起動の裏で読んでおく', () => {
   });
 });
 
+describe('温めるモデルは、候補で決めたものに合わせる', () => {
+  const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-llama-server.mjs');
+
+  async function twoModels() {
+    const models = await tempDir('aas-preload-models-');
+    await writeFile(join(models, 'a-7b.gguf'), 'GGUF');
+    await writeFile(join(models, 'b-32b.gguf'), 'GGUF');
+    return models;
+  }
+
+  async function buildLlamaTwo(opts: { candidates?: string[]; runtimeModel?: string }) {
+    const models = await twoModels();
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf', 'b-32b.gguf'] }],
+        ...(opts.candidates ? { candidates: opts.candidates } : {}),
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: models, basePort: port, ...(opts.runtimeModel ? { model: opts.runtimeModel } : {}),
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    return { s, port };
+  }
+
+  async function warmedModel(port: number): Promise<string | undefined> {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    const body = await r.json() as { received?: { model?: string } };
+    return body.received?.model;
+  }
+
+  test('候補で小さい方を決めてあると、runtime.model の大きい方ではなく、候補の方を温める', async () => {
+    const { s, port } = await buildLlamaTwo({ candidates: ['local:a-7b.gguf'], runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('a-7b.gguf'), `候補の a-7b.gguf を温めずに ${warmed} を温めている（会話は候補のモデルで進むので、温めた方は使われない）`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('候補と runtime.model が同じなら、そのまま温める（対）', async () => {
+    const { s, port } = await buildLlamaTwo({ candidates: ['local:b-32b.gguf'], runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('b-32b.gguf'), `b-32b.gguf を温めていない: ${warmed}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('候補が無ければ、runtime.model を温める（対）', async () => {
+    const { s, port } = await buildLlamaTwo({ runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('b-32b.gguf'), `runtime.model の b-32b.gguf を温めていない: ${warmed}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('inproc でも、候補で決めた方を読む（runtime.model と食い違うとき）', async () => {
+    const models = await twoModels();
+    const port = await freePort();
+    const paths: string[] = [];
+    const capturingLib = async () => ({
+      getLlama: async () => ({
+        loadModel: async (o: { modelPath: string }) => {
+          paths.push(o.modelPath);
+          return { createContext: async () => ({ getSequence: () => ({}), dispose: async () => {} }) };
+        },
+      }),
+      LlamaChatSession: class {
+        setChatHistory() {}
+        async prompt() { return 'ok'; }
+      },
+    });
+    const s = new UiServer({
+      port: 0, inprocLoad: capturingLib,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf', 'b-32b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: { kind: 'inproc', modelsDir: models, basePort: port, model: 'b-32b.gguf' },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    try {
+      await s.preload();
+      assert.deepEqual(paths.map((p) => p.split('/').pop()), ['a-7b.gguf'],
+        `候補の a-7b.gguf ではなく ${JSON.stringify(paths)} を読んでいる`);
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
 describe('読んでいる最中だと、状態の口が言う', () => {
   test('読んでいる間は loading が付き、読めたら消える', async () => {
     const counter = { loads: 0 };
