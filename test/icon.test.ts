@@ -3,12 +3,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error 型の無い .mjs
 import { build, SIZES } from '../scripts/make-icon.mjs';
+import { cleanup, tempDir } from './tmp.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const at = (rel: string) => join(root, rel);
@@ -149,14 +149,14 @@ test('ショートカットとコントロールパネルの表示は、入れ�
   assert.match(nsi, /CreateShortcut "\$SMPROGRAMS\\\$\{APP\}\\[^"]+\.lnk" "\$INSTDIR\\Uninstall\.exe"\s*$/m);
 });
 
-test('組んだ setup.exe と Uninstall.exe のアイコンは installer/AdaptiveAIStudio.ico と同じ（makensis がある所で組む）', (t) => {
+test('組んだ setup.exe と Uninstall.exe のアイコンは installer/AdaptiveAIStudio.ico と同じ（makensis がある所で組む）', async (t) => {
   // makensis の無い所では、順番の確かめで通る。ある所では release.yml と同じ形で組み、中のアイコンを比べる
   assertIconBeforePages(readNsi());
   if (!hasMakensis()) {
     t.diagnostic('makensis が無いので、組んだ後のアイコンは比べていない（.nsi の順番だけを見た）');
     return;
   }
-  const dir = mkdtempSync(join(tmpdir(), 'aas-icon-'));
+  const dir = await tempDir('aas-icon-');
   try {
     const inst = join(dir, 'installer');
     mkdirSync(join(inst, 'payload'), { recursive: true });
@@ -185,6 +185,6 @@ test('組んだ setup.exe と Uninstall.exe のアイコンは installer/Adaptiv
     assert.deepEqual(prints(exeIconImages(readFileSync(uninstall))), want, 'Uninstall.exe のアイコンが installer の ico と違う');
     t.diagnostic(`setup.exe と Uninstall.exe のアイコン ${want.length} 枚が installer の ico と同じ`);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await cleanup(dir);
   }
 });
