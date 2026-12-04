@@ -359,6 +359,17 @@ describe('清掃員は、並べた宣言と分割代入の名前も見る', () =
     await refused({ 'conf.py': cls, 'main.py': 'from conf import Conf\nprint(Conf.RETRIES)\n' }, 'conf.py', '    RETRIES = 3\n', '', /RETRIES: ほかのファイルでまだ使われています（main\.py:2/);
   });
 
+  test('**総称のアロー関数・正規表現の後ろに並べた名前と、Python の for・with・代入式の名前を消すのも、使っている所があれば断る**', async () => {
+    await refused({ 'src/a.ts': 'export const aa = <T,>(x: T) => x, bb = 2;\n', 'src/b.ts': "import { bb } from './a.ts';\nconsole.log(bb);\n" },
+      'src/a.ts', ', bb = 2', '', /bb: ほかのファイルでまだ使われています（src\/b\.ts:1/);
+    await refused({ 'src/a.ts': "export const aa = /'/, bb = 2;\n", 'src/b.ts': "import { bb } from './a.ts';\nconsole.log(bb);\n" },
+      'src/a.ts', ', bb = 2', '', /bb: ほかのファイルでまだ使われています（src\/b\.ts:1/);
+    for (const conf of ['for PORT in range(3):\n    pass\n', 'if (PORT := 8080):\n    pass\n', 'with open("x") as PORT:\n    pass\n']) {
+      await refused({ 'pkg/__init__.py': '', 'pkg/conf.py': conf, 'main.py': 'from pkg.conf import PORT\nprint(PORT)\n' },
+        'pkg/conf.py', conf, '', /PORT: ほかのファイルでまだ使われています（main\.py:1/);
+    }
+  });
+
   test('並べた名前のうち、使われていないものだけを外すのは通す', async () => {
     const root = await workspace({
       'src/a.ts': 'export const { aa, bb } = obj;\nexport const cc = 1, dd = 2;\n', 'src/b.ts': "import { aa, cc } from './a.ts';\nconsole.log(aa, cc);\n",
@@ -521,6 +532,8 @@ describe('清掃員の命令', () => {
       'pytest --snapshot-update', 'pytest --force-regen', 'pytest --inline-snapshot=fix', 'deno test -A -- --update',
       'INSTA_UPDATE=always cargo test', 'UPDATE_EXPECT=1 cargo test', 'NODE_OPTIONS=--test-update-snapshots npm test',
       'go test ./... -update', 'cargo insta accept', 'npm run test:unit',
+      // 名前の書き方を変えた -u（mri・yargs は `--u` と `-u=true` も u と読み、update に写す）
+      'npx vitest --u', 'npx vitest run -u=true', 'npx jest --u', 'npx jest --u=true', 'npm test -- --u',
     ]) {
       const r = await run.run({ command }, ctxAt(root));
       assert.equal(r.isError, true, `${command} を通した`);
@@ -651,6 +664,42 @@ describe('宣言の拾い方', () => {
     ].join('\n'), 'm.py');
     for (const n of ['HOST', 'PORT', 'a', 'b', 'x', 'y', 'z', 'n', 'w', 'f', 'u1', 'u2', 's', 'g']) assert.equal(d.get(n), 'wide', n);
     for (const n of ['obj', 'attr', 'q', 'k', 'local', 'v']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
+  });
+
+  test('値の中の総称のアロー関数（`<T,>`）と正規表現のリテラルの後ろに並べた名前も拾う。割り算と比較は取り違えない', () => {
+    const text = [
+      'export const aa = <T,>(x: T) => x, bb = 2;',
+      "export const cc = /'/, dd = 2;",
+      'export const ee = /[,)]/g, ff = 3;',
+      'export const gg = <A, B extends Map<string, number>>(a: A, b: B) => a, hh = 4;',
+      'export const ii = 10 / 2, jj = 5 / 1;',
+      'export const kk = 1 < 2, ll = 3 > 1;',
+    ].join('\n');
+    const names = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh', 'ii', 'jj', 'kk', 'll'];
+    const d = declarations(text, 'm.ts');
+    for (const n of names) assert.equal(d.get(n), 'wide', n);
+    const e = exportsOf(text, 'm.ts');
+    for (const n of names) assert.ok(e.has(n), `${n} を外へ出している名前に数えていない`);
+    for (const n of ['T', 'x', 'A', 'B', 'a', 'b', 'g']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
+  });
+
+  test('Python の `=` を使わない名前（`for X in`・`with … as X`・代入式 `X := …`）もモジュールの名前に数える', () => {
+    const d = declarations([
+      'for PORT in range(3):',
+      '    pass',
+      'for (KEY, VAL) in pairs: pass',
+      'if (LIMIT := 8080):',
+      '    pass',
+      'with open("x") as FH, open("y") as (G1, G2):',
+      '    pass',
+      'format = 1',
+      'def f():',
+      '    for inner in x: pass',
+      '    with a as inner2: pass',
+      '    if (inner3 := 1): pass',
+    ].join('\n'), 'm.py');
+    for (const n of ['PORT', 'KEY', 'VAL', 'LIMIT', 'FH', 'G1', 'G2', 'format']) assert.equal(d.get(n), 'wide', n);
+    for (const n of ['inner', 'inner2', 'inner3', 'range', 'open', 'pairs']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
   });
 
   test('Python の if・try の中の代入はモジュールの名前、class の中の代入は属性、def の中の代入は拾わない', () => {

@@ -75,6 +75,46 @@ const AFTER_BINDING = /^[ \t]*(?:[=:;,!\n]|$)/;
 const CONTINUES_AFTER = /[,=+\-*/%&|^!~?:<>.([{]$/;
 const CONTINUES_BEFORE = /^[,.?:=+\-*/%&|^<>]/;
 
+/** 総称のアロー関数の型引数（`<T,>`・`<T extends Map<K, V>>`）。すぐ後ろに `(` が来る形だけ */
+const GENERIC_ARROW_PARAMS = /^<[^<>;\n()]*(?:<[^<>;\n()]*>[^<>;\n()]*)*>(?=\s*\()/;
+/** この語の後ろは値が始まる（`return /x/`・`typeof <T>`） */
+const BEFORE_EXPRESSION_WORDS = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'void', 'yield', 'await', 'delete', 'new', 'throw', 'instanceof']);
+
+/**
+ * `i` の位置で値が始まるか（前の字が演算子・開き括弧・`,`・`=` などか、上の語）。`a / b` の割り算と `a < b` の比較を、
+ * 正規表現や型引数と取り違えないため
+ */
+function expressionStarts(text: string, i: number): boolean {
+  let j = i - 1;
+  while (j >= 0 && /[ \t\r\n]/.test(text[j]!)) j -= 1;
+  if (j < 0) return true;
+  const p = text[j]!;
+  if (/[\w$]/.test(p)) {
+    let k = j;
+    while (k >= 0 && /[\w$]/.test(text[k]!)) k -= 1;
+    return BEFORE_EXPRESSION_WORDS.has(text.slice(k + 1, j + 1));
+  }
+  // `)`・`]`・`}` の後ろは割り算・比較として読む（`(a) / 2`）。迷う形は今までどおり
+  return /[=(,:[!&|?{};+\-*%<>~^]/.test(p);
+}
+
+/** 正規表現のリテラルの終わり（閉じの `/` と、後ろのフラグの最後の字）。`[...]` の中の `/` と、`\` の後ろの字は閉じにしない */
+function regexEnd(text: string, i: number): number {
+  let inClass = false;
+  for (let e = i + 1; e < text.length; e += 1) {
+    const c = text[e]!;
+    if (c === '\n') return e - 1;
+    if (c === '\\') { e += 1; continue; }
+    if (c === '[') inClass = true;
+    else if (c === ']') inClass = false;
+    else if (c === '/' && !inClass) {
+      while (/[a-z]/i.test(text[e + 1] ?? '')) e += 1;
+      return e;
+    }
+  }
+  return text.length;
+}
+
 /**
  * 文字列・注釈・括弧を飛ばしながら、深さ 0 の字を一つずつ渡す。`at(i, depth)` が数を返せば、そこで止める。
  * `angle` が真の間は `<` `>` も括弧として数える（型の `Map<string, number>` の `,` で割らない）。
@@ -102,6 +142,14 @@ function scan(text: string, from: number, at: (i: number, depth: number, angle: 
     if (c === '`') { stack.push('`'); continue; }
     if (c === '/' && text[i + 1] === '/') { while (i + 1 < text.length && text[i + 1] !== '\n') i += 1; continue; }
     if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+    // 正規表現のリテラル（`/'/`・`/[,)]/g`）。中の引用符・括弧・`,` を読まない（値の後ろに並べた名前を落としていた）
+    // JSX の閉じ（`</div>`）は正規表現にしない
+    if (c === '/' && text[i - 1] !== '<' && expressionStarts(text, i)) { i = regexEnd(text, i); continue; }
+    // 総称のアロー関数（`<T,>(x: T) => x`・`<A, B>(a: A) =>`）の型引数。`,` を宣言の区切りに読まない
+    if (c === '<' && !angle.on && expressionStarts(text, i)) {
+      const m = text.slice(i, i + 300).match(GENERIC_ARROW_PARAMS);
+      if (m) { i += m[0].length - 1; continue; }
+    }
     if (c === '(' || c === '[' || c === '{') { stack.push(c); continue; }
     if (c === ')' || c === ']' || c === '}') {
       if (stack.length === 0) { const r = at(i, -1, angle); if (r !== undefined) return r; continue; }
@@ -313,6 +361,15 @@ export function pythonTargets(body: string): string[] {
     const header = line.text.match(/^(?:async[ \t]+)?(def|class)\b/);
     if (header) { blocks.push({ indent: line.indent, fn: header[1] === 'def' }); continue; }
     if (blocks.some((b) => b.fn)) continue;
+    // `=` を使わずに名前を作る形: `for PORT in …:`・`with open(…) as FH:`・代入式 `(PORT := 8080)`
+    const head = line.text.match(/^(?:async[ \t]+)?for\b(.+?)\bin\b/);
+    if (head) out.push(...pythonTargetNames(head[1]!));
+    if (/^(?:async[ \t]+)?with\b/.test(line.text)) {
+      const colons = pythonColons(line.text);
+      const header = colons.length > 0 ? line.text.slice(0, colons[0]) : line.text;
+      for (const m of header.matchAll(/\bas[ \t]+([A-Za-z_]\w*|\([^()]*\)|\[[^[\]]*\])/g)) out.push(...pythonTargetNames(m[1]!));
+    }
+    for (const m of line.text.matchAll(/([A-Za-z_]\w*)[ \t]*:=/g)) out.push(m[1]!);
     let start = 0;
     for (const at of line.eqs) {
       let target = line.text.slice(start, at).trim();

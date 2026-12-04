@@ -215,7 +215,9 @@ function snapshotFlag(args: string[], short = false): string | undefined {
       const value = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[i + 1] ?? '';
       if (value.split(',').some((v) => !INLINE_SNAPSHOT_READ.has(v.trim()))) return WHY.snapshot;
     }
-    if (short && /^-[A-Za-z]*u[A-Za-z]*$/.test(a)) return WHY.snapshot;
+    // `-u`・`-ou` に加えて、`-u=true`（`=` の前を名前として読む）と `--u`・`--u=true`（mri・yargs は一字の名前も `--` で受け、
+    // 別名の update に写す）。名前の書き方を変えるだけで素通りしていた
+    if (short && (/^-[A-Za-z]*u[A-Za-z]*(?:=|$)/.test(a) || /^--u(?:=|$)/i.test(a))) return WHY.snapshot;
   }
   return undefined;
 }
