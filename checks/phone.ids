@@ -4,3 +4,6 @@ phone-wrong-passphrase
 phone-pair-and-answer
 phone-manifest-installable
 phone-toggle-off-closes
+phone-request-ask-and-reopen
+phone-request-stop-and-retry
+phone-request-reopen-keeps-place

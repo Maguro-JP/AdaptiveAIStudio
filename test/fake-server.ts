@@ -13,6 +13,8 @@ export type Behavior =
     kind: 'echo'; delayMs?: number; /** 一文字ずつ、この間隔で流す（途中までを見る試験のため） */ trickleMs?: number;
     /** 依頼の文ごとに待ち時間を変える（並べて走る会話の終わる順を決める試験のため）。返さなければ delayMs。 */
     delayFor?: (asked: string) => number | undefined;
+    /** 依頼の文ごとに答えを変える（段に割る問いに、二つ以上の段を返す試験のため）。返さなければ「答え: 最後の行」。 */
+    answerFor?: (asked: string) => string | undefined;
   }
   /** 最初は道具を呼び、道具の結果が履歴に載って戻ってきたら then を答える。 */
   | { kind: 'toolcall'; name: string; args: Record<string, unknown>; then: string }
@@ -155,7 +157,7 @@ export async function startFakeServer(initial: Behavior, opts: { vision?: boolea
       const messages = (body as { messages?: { role?: string; content?: string }[] } | undefined)?.messages ?? [];
       const asked = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
       const judge = /指摘・不満・注意かどうか|CODE:/.test(asked);
-      const text = judge ? 'NONE' : `答え: ${asked.trim().split('\n').pop() ?? ''}`;
+      const text = judge ? 'NONE' : (behavior.answerFor?.(asked) ?? `答え: ${asked.trim().split('\n').pop() ?? ''}`);
       const wait = judge ? 0 : (behavior.delayFor?.(asked) ?? behavior.delayMs ?? 0);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const finish = () => {
