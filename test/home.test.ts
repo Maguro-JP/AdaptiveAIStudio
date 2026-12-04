@@ -284,12 +284,166 @@ describe('CI の使い方', () => {
     assert.match(raw, /tags:/, 'タグでしか回らない形になっていない');
   });
 
-  test('bundle は毎月 1 日 09:00 JST に組み、setup.exe も同じ版で組む', sourceOnly, async () => {
+  test('bundle は毎月 1 日 09:23 JST に組み、setup.exe も同じ版で組む', sourceOnly, async () => {
     const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
-    // UTC の 1 日 00:00 が JST の 1 日 09:00。ほかの予定（毎週など）を足さない
-    assert.deepEqual([...raw.matchAll(/cron:\s*'([^']+)'/g)].map((m) => m[1]), ['0 0 1 * *']);
+    // UTC の 1 日 00:23 が JST の 1 日 09:23。2 日・3 日は 1 日の分が落ちたときの取り戻し（下の試験）。
+    // ほかの予定（毎週など）を足さない
+    assert.deepEqual([...raw.matchAll(/cron:\s*'([^']+)'/g)].map((m) => m[1]), ['23 0 1-3 * *']);
     assert.match(raw, /installer:\n\s+if:[^\n]*github\.event_name == 'schedule'/, '毎月の分で setup.exe を組まない');
     assert.match(raw, /needs\.prepare\.outputs\.tag/, 'setup.exe の版を prepare と別に決めている');
+  });
+
+  /*
+   * 毎時 0 分の schedule は混むと遅れ、落ちることもある（docs.github.com の schedule の説明）。
+   * 0 分にしていた間、11 月の回は 5 時間半、12 月の回は 15 時間半遅れた。
+   * 分をずらし、1 日に落ちても 2 日・3 日に取り戻す。取り戻しの回が、出した後にもう一度組むと
+   * 版が二つ上がるので、今月の分が出ていれば何もしない段（monthly-check）を前に置く。
+   */
+  test('毎月の分は 0 分を避け、1 日に落ちても 2 日・3 日に取り戻す', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const cron = /cron:\s*'([^']+)'/.exec(raw)?.[1];
+    assert.ok(cron, 'cron が無い');
+    const [minute, hourUtc, dom, month, dow] = cron!.split(' ');
+    assert.notEqual(minute, '0', '毎時 0 分は混む（遅れる・落ちる）');
+    assert.equal(hourUtc, '0', 'JST の 09 時（UTC の 00 時）でない');
+    assert.equal(dom, '1-3', '1 日に落ちたときに取り戻す日が無い');
+    assert.equal(month, '*');
+    assert.equal(dow, '*');
+  });
+
+  test('毎月の分は、今月もう出していれば何もしない（版を二つ上げない）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const jobs = ciJobs(raw);
+    const check = jobs.find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    // 今月の回を数えるには actions を読む権限が要る（workflow の既定は contents: write だけ）
+    assert.match(check, /permissions:\n\s+actions: read\n/, 'actions を読めない（今月の回を数えられない）');
+    // schedule 以外（タグ、release/v*、手動）は止めない
+    assert.match(check, /if \[ "\$\{GITHUB_EVENT_NAME\}" != "schedule" \]; then\n\s+echo "go=true"/,
+      'タグや release/v* の push まで止める形になっている');
+    // 今月の schedule の回を、この回を除いて見る
+    assert.match(check, /-f event=schedule -f "created=>=\$\{SINCE\}"/, '今月の schedule の回を見ていない');
+    assert.match(check, /select\(\.id != \$\{GITHUB_RUN_ID\}\)/, 'この回自身を数えている（いつも止まる）');
+    // 成功した回があれば止める。公開まで済んで落ちた回（Release がその回のコミットを指す）でも止める
+    assert.match(check, /grep -q '\^success '[^\n]*then GO=false/, '成功した回があっても止めない');
+    assert.match(check, /target_commitish/, '公開まで済んだかを Release で見ていない');
+    assert.match(check, /grep -qxF "\$\{SHA\}"; then GO=false/, '公開まで済んで落ちた回で止めない');
+    // 止める行は、GO=true の後に置く。前に置くと GO=true が上書きして止まらない（並べ替え 1 行で外れる）
+    assertStopsAfterGo(check, ["grep -q '^success '", 'grep -qxF "${SHA}"; then GO=false']);
+    // 止めたら、版を決める prepare も setup.exe の installer も回らない
+    const prepare = jobs.find((j) => j.startsWith('prepare:'));
+    assert.ok(prepare, 'prepare が無い');
+    assert.match(prepare, /needs: monthly-check\n/, 'prepare が monthly-check を待たない');
+    assert.match(prepare, /if: needs\.monthly-check\.outputs\.go == 'true'\n/, 'prepare が monthly-check の答えを見ない');
+    const installer = jobs.find((j) => j.startsWith('installer:'));
+    assert.ok(installer, 'installer が無い');
+    assert.match(installer, /needs: prepare\n/, 'installer が prepare を待たない（止めても setup.exe を組む）');
+  });
+
+  /*
+   * 1 日の回が落ちて、取り戻しに release/v* のブランチを押して今月の版を出した場合
+   * （別のコミットから手で出した場合も同じ）。その Release は毎月の分の回のコミットを指さないので、
+   * 回と Release の突き合わせだけでは止まらず、2 日・3 日の回が版をもう一つ上げていた。
+   * 今月公開した版の Release があれば止める。
+   */
+  test('今月の版を release/v* やタグで出した後も、毎月の分は組まない（版を二つ上げない）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    // 版の名前の形。タグの v1.2.3 と release/v1.2.3 のブランチを版に数え、portable などは数えない
+    const ver = /VER='([^']+)'/.exec(check)?.[1];
+    assert.ok(ver, '版の名前の形（VER）が無い');
+    const isVersion = new RegExp(ver);
+    for (const name of ['v0.12.11', 'release/v0.12.11', 'v1.0.0']) {
+      assert.ok(isVersion.test(name), `${name} を版に数えない`);
+    }
+    for (const name of ['portable', 'main', 'v0.12', 'v0.12.11-rc1', 'release/portable', 'xv0.12.11', 'release/v0.12.11/x']) {
+      assert.ok(!isVersion.test(name), `${name} を版に数えている`);
+    }
+    // 今月公開した Release のうち、版の名前のもの（下書きは published_at が無いので入らない）
+    const monthTags = /MONTH_TAGS=\$\(gh api [^\n]*\\\n[^\n]*\n/.exec(check)?.[0];
+    assert.ok(monthTags, '今月公開した版を見ていない（MONTH_TAGS が無い）');
+    assert.ok(monthTags.includes('"repos/${GITHUB_REPOSITORY}/releases"'), 'Release を見ていない');
+    assert.ok(monthTags.includes('select((.published_at // \\"\\") >= \\"${SINCE}\\")'), '今月公開したものに絞っていない');
+    assert.ok(monthTags.includes('select(.tag_name | test(\\"${VER}\\"))'), '版の名前で絞っていない（portable なども数える）');
+    // 今月の版が在れば、どこから出したものでも止める
+    assert.match(check, /if \[ -n "\$\{MONTH_TAGS\}" \]; then GO=false; fi/, '今月の版が在っても止めない');
+    assertStopsAfterGo(check, ['if [ -n "${MONTH_TAGS}" ]; then GO=false; fi']);
+    // 今月の schedule の回は、この回を除いて見る（下の待ち合わせにも同じ絞りがあるので、回の読み方そのものを見る）
+    const runs = /RUNS=\$\(gh api [^\n]*\\\n[^\n]*\\\n[^\n]*\n/.exec(check)?.[0];
+    assert.ok(runs, '今月の schedule の回を読んでいない（RUNS が無い）');
+    assert.ok(runs.includes('select(.id != ${GITHUB_RUN_ID})'), 'この回自身を今月の回に数えている（いつも止まる）');
+  });
+
+  /*
+   * 「今月」は日本時間の月で数える。UTC の月初で数えていた間は、日本時間 1 日 00:00〜09:00 に
+   * release/v* などで出した版を前の月に数え、その日の 09:23 の回が版をもう一つ上げる形だった。
+   */
+  test('今月の版は日本時間の月で数える（日本時間 1 日 00:00〜09:00 に出した版も今月に入る）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    const lines = check.split('\n').map((l) => l.trim());
+    const since = lines.filter((l) => l.startsWith('SINCE='));
+    assert.equal(since.length, 1, `SINCE を決める行が ${since.length} 行ある`);
+    assert.equal(since[0], 'SINCE=$(date -u -d "${JST_MONTH}-01T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)',
+      '今月の始まりを日本時間の 1 日 00:00 にしていない');
+    assert.ok(lines.includes('NOW=$(date -u +%s)'), '今の時刻を読んでいない');
+    assert.ok(lines.includes('JST_MONTH=$(date -u -d "@$((NOW + 9 * 3600))" +%Y-%m)'), '日本時間の年月を出していない');
+    const at = (s: string): number => check.indexOf(s);
+    assert.ok(at('NOW=') < at('JST_MONTH=') && at('JST_MONTH=') < at('SINCE='), '使う前に決めていない');
+    // 書いてある 3 行を、時刻を決めて bash で動かす（Windows の bash は WSL のことがあるので、ほかの OS で）
+    if (process.platform === 'win32') return;
+    const run = (nowIso: string): Promise<string> => new Promise((ok, ng) => {
+      const script = [`NOW=$(date -u -d '${nowIso}' +%s)`,
+        lines.find((l) => l.startsWith('JST_MONTH='))!, since[0]!, 'printf %s "${SINCE}"'].join('\n');
+      execFile('bash', ['-ec', script], (e, out) => (e ? ng(e) : ok(String(out))));
+    });
+    // 日本時間 12 月 1 日 05:30 に出した版は 12 月に入る
+    assert.equal(await run('2026-11-30T20:30:00Z'), '2026-11-30T15:00:00Z');
+    assert.equal(await run('2026-12-01T00:23:00Z'), '2026-11-30T15:00:00Z');
+    assert.equal(await run('2026-12-03T00:23:00Z'), '2026-11-30T15:00:00Z');
+    // 日本時間 11 月 30 日 23:59 は 11 月
+    assert.equal(await run('2026-11-30T14:59:00Z'), '2026-10-31T15:00:00Z');
+    // 年をまたぐ
+    assert.equal(await run('2026-12-31T15:00:00Z'), '2026-12-31T15:00:00Z');
+    // Release の公開日時との比べ（文字列の大小）が効く形（Z 付きの同じ書き方）
+    assert.ok('2026-11-30T20:30:00Z' >= (await run('2026-12-01T00:23:00Z')), '日本時間 1 日 05:30 に出した版を今月に数えない');
+    assert.ok(!('2026-11-30T14:59:59Z' >= (await run('2026-12-01T00:23:00Z'))), '前の月に出した版を今月に数える');
+  });
+
+  /*
+   * release/v* のブランチやタグの回が版を組んでいる最中に毎月の分が起きると、まだ Release が無いので
+   * 組み始め、その回の版と合わせて同じ月に版が二つ上がる。終わるのを待ってから今月の版を見る。
+   * 待たずに止めると、その回が落ちたときに今月の分が出ない（止めた回は成功に数えられる）。
+   */
+  test('版を組んでいる最中の release/v* やタグの回があれば、終わるのを待ってから今月の版を見る', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    const wait = /for _ in \$\(seq 1 (\d+)\); do\n([\s\S]*?)\n\s+done\n/.exec(check);
+    assert.ok(wait, '版を組んでいる回を待たない');
+    const loop = wait[2];
+    assert.ok(loop, '待つ所の中身が無い');
+    // 待つのは、この回を除く、終わっていない、版の名前の回（release/v* のブランチ・タグ）だけ
+    assert.match(loop, /actions\/workflows\/release\.yml\/runs"/, '回を読んでいない');
+    assert.match(loop, /select\(\.id != \$\{GITHUB_RUN_ID\}\)/, 'この回自身を待っている（終わらない）');
+    assert.match(loop, /select\(\.status != \\"completed\\"\)/, '終わった回まで待っている');
+    assert.match(loop, /select\(\(\.head_branch \/\/ \\"\\"\) \| test\(\\"\$\{VER\}\\"\)\)/,
+      'main の回（手動・schedule）まで待っている');
+    assert.match(loop, /if \[ -z "\$\{BUILDING\}" \]; then break; fi/, '組んでいる回が無くても待ち続ける');
+    assert.match(loop, /\n\s+sleep 60$/, '1 分ずつ待っていない');
+    // 待ちきれなければ落とす。成功で終えると、次の日の回が「成功した回がある」で止まる
+    assert.match(check, /if \[ -n "\$\{BUILDING\}" \]; then\n(?:\s+echo [^\n]*\n)*\s+exit 1\n/, '待ちきれなくても組む・成功で終える');
+    // 段の時間切れは、待つ長さ（回数 × 1 分）より長い
+    const timeout = Number(/\n\s+timeout-minutes: (\d+)\n/.exec(check)?.[1]);
+    assert.ok(timeout > Number(wait[1]), `段の時間切れ（${timeout} 分）が待つ長さ（${wait[1]} 分）より短い`);
+    // 待つのは schedule の回だけ。待ち終えてから今月の回と Release を読む（先に読むと、組み終えた版を見落とす）
+    const at = (s: string): number => check.indexOf(s);
+    assert.ok(at('!= "schedule" ]') >= 0 && at('!= "schedule" ]') < at('for _ in'), 'タグや release/v* の回まで待つ');
+    for (const read of ['RUNS=', 'RELEASED=', 'MONTH_TAGS=']) {
+      assert.ok(at(read) > at('for _ in'), `待つ前に ${read} を読んでいる`);
+    }
   });
 
   test('続けて押したら、前のものは打ち切る', sourceOnly, async () => {
@@ -330,6 +484,33 @@ describe('CI の使い方', () => {
       '手元で組む installer.mjs が GPU 用を入れていない');
   });
 });
+
+/**
+ * monthly-check の GO の並びを見る。GO=true の代入は 1 回だけで、止める行（GO=false）は全部その後ろ、
+ * 答えを書く行（go=${GO}）は全部の後ろ。止める行を GO=true の前へ 1 行動かすと、上書きされて止まらない。
+ */
+function assertStopsAfterGo(check: string, stops: string[]): void {
+  const at = (s: string): number => check.indexOf(s);
+  assert.equal(check.split('GO=true').length - 1, 1, 'GO=true の代入が 1 回でない');
+  const go = at('GO=true');
+  const out = at('echo "go=${GO}"');
+  assert.ok(out > go, 'GO を決める前に答えを書いている');
+  // 書いてある GO=false の全部
+  let i = check.indexOf('GO=false');
+  let n = 0;
+  while (i >= 0) {
+    n += 1;
+    assert.ok(i > go, `GO=false の ${n} 個目が GO=true より前にある（上書きされて止まらない）`);
+    assert.ok(i < out, `GO=false の ${n} 個目が答えを書いた後にある（効かない）`);
+    i = check.indexOf('GO=false', i + 1);
+  }
+  assert.ok(n >= 3, `止める行が ${n} 個しか無い`);
+  for (const s of stops) {
+    const p = at(s);
+    assert.ok(p >= 0, `止める行が無い: ${s}`);
+    assert.ok(p > go && p < out, `止める行が GO=true と答えの間に無い: ${s}`);
+  }
+}
 
 /**
  * `ci.yml` を仕事ごとに切る。

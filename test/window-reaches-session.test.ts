@@ -1,14 +1,14 @@
 /**
- * 実際に開いた窓（windowOf）が Session の予算に届くこと。
+ * 実際に開いたコンテキストウィンドウ（windowOf）が Session の予算に届くこと。
  *
  * プランナは機械に合わせて文脈を縮める（例: 希望 32768 → 実際に開く 2048）。
  * その数字はランタイムの `windowOf` にしか無く、Session は設定の
  * `desiredContext` だけで見積もっていた。見積りが大きいままだと、
- * 刈り込みが全部甘くなり、開いた窓に入らない依頼が llama-server へ届いて、
+ * 刈り込みが全部甘くなり、開いたコンテキストウィンドウに入らない依頼が llama-server へ届いて、
  * **入らない分が黙って落とされる**（報告書 AdaptiveAIStudio #1）。
  *
- * 窓はモデルを開いたときに決まるので、土台を組むときに写すのでは
- * 先に組まれた土台に届かない。**要るたびに訊く**形で届ける。
+ * コンテキストウィンドウはモデルを開いたときに決まるので、セッションを組むときに写すのでは
+ * 先に組まれたセッションに届かない。**要るたびに訊く**形で届ける。
  * ここでは、その届き方（Session 側の受け取り）を確かめる。
  * 画面からの配線は window-reaches-ui.test.ts で確かめる。
  */
@@ -38,18 +38,18 @@ function config(runtime: AasConfig['runtime']): AasConfig {
   } as AasConfig;
 }
 
-describe('実際に開いた窓が Session の予算になる', () => {
-  test('プランナが縮めた窓（2048）が、希望値（32768）より優先される', async () => {
+describe('実際に開いたコンテキストウィンドウが Session の予算になる', () => {
+  test('プランナが縮めたコンテキストウィンドウ（2048）が、希望値（32768）より優先される', async () => {
     const session = await Session.create(
       config({ kind: 'llamacpp', desiredContext: 32768 }),
       { approve: () => Promise.resolve(true), actualWindow: () => 2048 },
     );
     try {
-      assert.equal(session.contextTokens, 2048, '開いた窓でなく希望値で見積もっている');
+      assert.equal(session.contextTokens, 2048, '開いたコンテキストウィンドウでなく希望値で見積もっている');
     } finally { await session.close(); }
   });
 
-  test('実際の窓が分からなければ、従来の見積り（desiredContext）のまま', async () => {
+  test('実際のコンテキストウィンドウが分からなければ、従来の見積り（desiredContext）のまま', async () => {
     const session = await Session.create(
       config({ kind: 'llamacpp', desiredContext: 32768 }),
       { approve: () => Promise.resolve(true), actualWindow: () => undefined },
@@ -69,7 +69,7 @@ describe('実際に開いた窓が Session の予算になる', () => {
     } finally { await session.close(); }
   });
 
-  test('見積りより広い実窓も、そのまま使う（ファイルに書かれた 16384 が既定 8192 を上書きする）', async () => {
+  test('見積りより広い実際のコンテキストウィンドウも、そのまま使う（ファイルに書かれた 16384 が既定 8192 を上書きする）', async () => {
     const session = await Session.create(
       config({ kind: 'llamacpp' }),
       { approve: () => Promise.resolve(true), actualWindow: () => 16384 },
@@ -79,7 +79,7 @@ describe('実際に開いた窓が Session の予算になる', () => {
     } finally { await session.close(); }
   });
 
-  test('後から開いた窓にも追随する（組むときの写しでなく、要るたびに訊く）', async () => {
+  test('後から開いたコンテキストウィンドウにも追随する（組むときの写しでなく、要るたびに訊く）', async () => {
     let opened: number | undefined;
     const session = await Session.create(
       config({ kind: 'llamacpp', desiredContext: 32768 }),
@@ -87,14 +87,14 @@ describe('実際に開いた窓が Session の予算になる', () => {
     );
     try {
       assert.equal(session.contextTokens, 32768, '開く前は見積りでよい');
-      opened = 2048; // 読み込みが終わり、プランナが縮めた窓で開いた
+      opened = 2048; // 読み込みが終わり、プランナが縮めたコンテキストウィンドウで開いた
       assert.equal(session.contextTokens, 2048, '開いた後の数字に追随していない');
-      opened = 4096; // 読み直して別の窓で開いた
+      opened = 4096; // 読み直して別のコンテキストウィンドウで開いた
       assert.equal(session.contextTokens, 4096, '開き直しに追随していない');
     } finally { await session.close(); }
   });
 
-  test('窓が見積りより狭いときは、黙らずに一度だけ言う', async () => {
+  test('コンテキストウィンドウが見積りより狭いときは、黙らずに一度だけ言う', async () => {
     const logs: Array<{ level: string; text: string }> = [];
     const session = await Session.create(
       config({ kind: 'llamacpp', desiredContext: 32768 }),
