@@ -160,6 +160,7 @@
 - edit_file の replace に混ざった引数の後ろに `}{` が残った形も書き込まない
 - ブロックの「天気を取る」も、取り直すたびに時間切れを延ばす
 - 本体も IPv4 を先に引き、ブロックの画面は向きを覚え終えてから動かす
+- llamacpp も、実際に開いたコンテキストウィンドウを返す
 - 221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
 - GitHub 連携を入れた形で確かめ、繋いだ答えに理由と手を出す
 - C: 直下を汚さない
@@ -14488,6 +14489,10 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 
 - 決めたこと: 本体の `WeatherSource` も、取りに行く前に `dns.setDefaultResultOrder('ipv4first')` と `net.setDefaultAutoSelectFamily(true)` を入れる（`preferIpv4`、`src/core/knowledge-source.ts`。確かめの側の `scripts/work-judge.mjs` と同じ設定）。ブロックの画面は、向きの PUT を `S.dirSaving` に持ち、動かすときに「動かしています…」を出してから待つ（`src/ui/web/blocks.js`）。理由: run 46239178171 の `blocks / Windows` で、確かめの側は予報を取れたのに本体だけが `fetch failed` になった。`blocks-direction-same-output` は、ltr を押した後に読んだ覚えた向きが wrap のまま（PUT の前に読んだ）だった。確かめていないこと: Windows の回線で IPv6 が詰まっていたのか、この直しで Windows の CI が通るか
 - 直したこと: プロセス全体の既定を変えると MCP・モデルの取得・スマホの LAN の口・ほかの知識の取得にも効くため、`preferIpv4` をやめ、天気の取得の接続にだけ `autoSelectFamily: true` と `order: 'ipv4first'` の lookup を渡す（`ipv4FirstFetch`、Node の `node:https`。Node 22 の組み込みの undici は `Agent` を公開していないため）。
+## 2026-12-02  llamacpp も、実際に開いたコンテキストウィンドウを返す
+
+- 決めたこと: `LlamaCppRuntime` に `windowOf(ref)` を足し、起動中の計画の `contextLength`（実際に開いた 1 会話ぶんの大きさ）を返す（`src/runtime/llamacpp.ts`）。読んでいない・解放したものは undefined。中で読む道（inproc とその付き添い）は前から返していたのに、llamacpp だけ持っていなかった。理由: 上の層は設定の `desiredContext`（既定 8192）で見積もるしかなく、プランナが機械に合わせて文脈を縮めたとき、見積りより狭い側へ見積りどおりの依頼を送り続ける。llama-server は入らない分を黙って落とすので、コーディングの途中で返事が来ない・切れる、としてしか見えない。確かめ: 実物の llama-server と Qwen3.5-4B の GGUF で、読み→直し→テスト実行→製品の確かめ（passed）まで通した実走では 8192 で一致していたため、このずれは実走では踏んでいない。縮めた計画（希望 32768 → 計画 2048）で返す値を試験にした。試験 `test/llamacpp.test.ts`「実際に開いたコンテキストウィンドウ」。確かめていないこと: 画面の土台の組み立て（`#sessionConfig`）は inproc のときだけ大きさを差し替えるので、llamacpp で読んだ大きさが会話の見積もりへ届くのは、設定に `contextSize` を書いたときだけ。そこまで配線するかは未決定
+
 ## 2026-11-27  221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
 
 - 決めたこと: IDEAMAN の生成エンジン（材料と語彙の衝突で種を作り、文型で文章にし、モデルで磨く）を、`src/agent/ideas.ts` と語彙 `src/agent/idea-lexicon.ts` に移し、待機中の思考に時間きっかけのモード IDEA（発想）として足した。出たアイデアは新しい置き場を作らず、既存の提案キューに `question` として積み、採否はほかの提案と同じ流れ（`/proposals`・`/do`・`/reject`）で扱う。磨きは IDEAMAN の自前ランナーではなく、この道具の送り口（ChatOrchestrator）に一番小さい依頼として出す

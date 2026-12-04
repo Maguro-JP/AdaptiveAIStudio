@@ -490,14 +490,16 @@ export class UiServer {
   /**
    * 裏でモデルを読んでおく（常時ロード）。
    *
-   * `runtime.warm.enabled: false` なら読まない。この中で読む道（inproc）だけ。
+   * `runtime.warm.enabled: false` なら読まない。この中で読む道（inproc）と、
+   * llama.cpp の道（llamacpp）が対象。Ollama は自前でモデルを保持するので触らない。
    * 読めなかった理由は流れに出し、送ったときにもう一度、会話に出る。
    */
   async preload(): Promise<void> {
     if (this.#opts.config.runtime?.warm?.enabled === false) return;
-    if ((this.#opts.config.runtime?.kind ?? 'inproc') !== 'inproc') return;
+    const kind = this.#opts.config.runtime?.kind ?? 'inproc';
+    if (kind !== 'inproc' && kind !== 'llamacpp') return;
     if (this.#preloading) return this.#preloading;
-    const run = this.#readyToThink(true)
+    const run = (kind === 'llamacpp' ? this.#warmLlamacpp() : this.#readyToThink(true))
       .then((notReady) => {
         if (notReady && notReady !== NOT_LOADED_YET) {
           this.broadcast({ type: 'log', level: 'warn', text: `先に読んでおけませんでした: ${notReady.split('\n')[0]}` });
@@ -510,6 +512,43 @@ export class UiServer {
       .finally(() => { this.#preloading = undefined; });
     this.#preloading = run;
     return run;
+  }
+
+  /**
+   * llama.cpp の道も、起動の裏で読んでおく。
+   *
+   * ここが inproc だけだったので、llama-server の読み込み（実測 40〜161 秒、
+   * 機械の混み具合で変わる）は起動時ではなく、最初の送信の待ちの中に入っていた。読む相手は、送ったときに
+   * 読むものと同じ選び方（`#modelToRead`）にし、読むこと自体は `ensureLoaded` に
+   * 任せる。読み終えた llama-server はランタイムが保持するので、送りが来ても
+   * 二重には読まず、読み込みの待ちは消える。
+   */
+  async #warmLlamacpp(): Promise<string | undefined> {
+    const runtime = await this.#localRuntime();
+    if (runtime.loaded().length > 0) return undefined;
+    const models = await runtime.list();
+    /*
+     * **GGUF が1つも無いときは、黙って終わらない。**
+     *
+     * ここは `ref` が決まらなければそのまま戻っていた。inproc の道は
+     * `#readyToThink` が「GGUF がありません」の理由を返し、`preload` が
+     * 流れに出すので、起動した時点で分かる。llama.cpp の道だけ黙って
+     * 終わるので、**最初の送信の 503 で初めて分かる**非対称があった。
+     * 理由の組み立ては `#readyToThink` の末尾（保存した設定との食い違い
+     * まで見る）に寄せ、同じ文を返す。
+     */
+    if (models.length === 0) return this.#readyToThink(false);
+    const ref = await this.#modelToRead(models);
+    if (!ref) return undefined;
+    this.#loading = { ref, began: Date.now() };
+    this.#jobsChanged();
+    try {
+      await runtime.ensureLoaded(ref);
+    } finally {
+      this.#loading = undefined;
+      this.#jobsChanged();
+    }
+    return undefined;
   }
   /** モデルの土台。要るときに一度だけ組み立てる。 */
   #runtime?: LocalRuntime;
@@ -762,6 +801,22 @@ export class UiServer {
       escalate: (inner) => this.#escalateTarget(inner),
       // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
       abilities: () => this.#opts.config.abilities,
+      /*
+       * **実際に開いた窓を、訊かれるたびに答える。**
+       *
+       * 窓はモデルを開いたときに決まる（プランナが機械に合わせて縮める）。
+       * 土台を組むときに写す方式（`#configForSession` の inproc の写し込み）は、
+       * 読む前に組まれた土台には届かない。llama.cpp の道では写す先すら無く、
+       * 土台は希望値（desiredContext）で見積り続けていた。ここは全ての道で
+       * 同じ形にする: 読んでいるモデルの `windowOf` を、その場で引く。
+       * まだ何も読んでいなければ undefined（土台は設定の見積りで動く）。
+       */
+      actualWindow: () => {
+        const rt = this.#runtime;
+        if (!rt?.windowOf) return undefined;
+        const ref = rt.loaded()[0];
+        return ref === undefined ? undefined : rt.windowOf(ref);
+      },
       // AI が「ここを見てください」と言ったら、画面のエディタで開く。
       // 画面が無い入口（端末）では置かない（`show_file` はそこでは使えない）。
       onShow: ({ path, line }) => this.broadcast({ type: 'show', path, ...(line === undefined ? {} : { line }) }),
@@ -3934,7 +3989,7 @@ export class UiServer {
     const models = await runtime.list();
     const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
     const backend = await this.#backendOf(runtime);
-    return headsUp(models, totalmem(), this.#opts.config.runtime?.model, {
+    return headsUp(models, totalmem(), this.#candidateModel(models) ?? this.#opts.config.runtime?.model, {
       hasGpu: backend ? backend.gpu !== false : machine.gpuName !== undefined,
       ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
       ...(machine.gpuName !== undefined ? { seenGpu: machine.gpuName } : {}),
@@ -4133,12 +4188,34 @@ export class UiServer {
     return { state: 'ready', candidate: `${provider}:${picked.ref}`, label: picked.ref, ...(ssd.has(picked.ref) ? { fromSsd: true } : {}) };
   }
 
+  /**
+   * 候補の先頭が指す、手元のモデル。
+   *
+   * 会話は候補の先頭のモデルで進む（`#configForSession` は、候補が書いてあれば
+   * そのまま使う）。ところが読む側は `runtime.model` しか見ていなかったので、
+   * 候補と `runtime.model` が食い違うと、**温めたモデルは使われず、使うモデルは
+   * 温まっていなかった**。llama.cpp の道では温めた方を llama-server が配るので、
+   * 選んだつもりと違うモデルが黙って答えていた。
+   * 大きい方へ回す先の決め方（`#escalateTarget`）と同じく、候補を先に見る。
+   * 候補が手元に無いもの（クラウドのモデル等）を指すときは、次に譲る。
+   */
+  #candidateModel(models: readonly { ref: string }[]): string | undefined {
+    const available = new Set(models.map((m) => m.ref));
+    const providerIds = new Set(this.#opts.config.providers.map((p) => p.id));
+    for (const c of innerCandidates(this.#opts.config.candidates ?? [])) {
+      const sep = c.indexOf(':');
+      const ref = sep > 0 && providerIds.has(c.slice(0, sep)) ? c.slice(sep + 1) : c;
+      if (available.has(ref)) return ref;
+    }
+    return undefined;
+  }
+
   /** 何も読んでいないときに、送ったら読むモデル（`#readyToThink` と同じ `chooseModel`）。モデルのプロセスは起こさない。 */
   async #modelToRead(models: Awaited<ReturnType<LocalRuntime['list']>>, backend?: Backend): Promise<string | undefined> {
     if (models.length === 0) return undefined;
     const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
     const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-    const picked = chooseModel(models, reportedRam(totalmem()), this.#opts.config.runtime?.model, {
+    const picked = chooseModel(models, reportedRam(totalmem()), this.#candidateModel(models) ?? this.#opts.config.runtime?.model, {
       hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
       fast: await this.#fastRefs(models, backend),
     });
@@ -4269,6 +4346,35 @@ export class UiServer {
       const runtime = await this.#localRuntime();
       const models = await runtime.list();
       if (models.length > 0) {
+        /*
+         * **llama.cpp の道も、送る前に読む。**
+         *
+         * 起動は `preload`（`#warmLlamacpp`）が唯一の担い手だったので、
+         * warm を切った（または先読みが失敗した）機械では、送りの入口が
+         * 「準備完了」を返し、**llama-server が立っていない繋ぎ先へ**
+         * 会話がそのまま流れていた。inproc と同じ考え方で、読んで
+         * いなければ `NOT_LOADED_YET` を返し（送り口が読み込みから
+         * 始める）、読む段では送るときと同じ選び方で `ensureLoaded`
+         * まで通す。
+         */
+        if (runtime.id === 'llamacpp' && runtime.loaded().length === 0) {
+          if (!load) return NOT_LOADED_YET;
+          const ref = await this.#modelToRead(models);
+          if (!ref) return undefined;
+          this.#loading = { ref, began: Date.now() };
+          this.#jobsChanged();
+          try {
+            await runtime.ensureLoaded(ref);
+          } catch (e) {
+            const detail = e instanceof Error ? e.message : String(e);
+            return `${ref} を読み込めませんでした。\n${detail.slice(0, 300)}\n`
+              + `保存先: ${this.#opts.config.runtime?.modelsDir ?? modelsDir()}`;
+          } finally {
+            this.#loading = undefined;
+            this.#jobsChanged();
+          }
+          return undefined;
+        }
         // この中で読む道では、**読むまで口が立たない。**
         // 先に読ませておかないと、上の層は繋がらない先を叩くことになる。
         if (runtime.id === 'inproc' && runtime.loaded().length === 0) {
@@ -4281,7 +4387,8 @@ export class UiServer {
            * 追い出しが起きて読み込みが終わらない。**小さいものが同じ
            * フォルダに在っても見なかった。**
            */
-          const wanted = this.#opts.config.runtime?.model;
+          // 会話が使うのは候補の先頭。読むものも、そちらを先に見る（`#candidateModel`）。
+          const wanted = this.#candidateModel(models) ?? this.#opts.config.runtime?.model;
           /*
            * **GPU が無いなら、小さい方を選ぶ。**
            *

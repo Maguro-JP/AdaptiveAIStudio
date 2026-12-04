@@ -7,7 +7,8 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tempDir } from './tmp.ts';
@@ -133,6 +134,211 @@ describe('起動したら裏で読んでおく', () => {
       assert.equal(r.body.loading, true);
       await until(() => answered(base, r.body.conversationId!), '頼まれてから読んで答える');
       assert.equal(counter.loads, 1);
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
+describe('llama.cpp の道も、起動の裏で読んでおく', () => {
+  const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-llama-server.mjs');
+
+  async function buildLlama(warm?: { enabled: boolean }) {
+    const models = await tempDir('aas-preload-models-');
+    await writeFile(join(models, 'a-7b.gguf'), 'GGUF');
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: models, basePort: port, ...(warm ? { warm } : {}),
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    const base = (await s.start()).replace(/\/$/, '');
+    return { s, base, port };
+  }
+
+  async function llamaAnswers(port: number): Promise<boolean> {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(1500) });
+      return r.ok;
+    } catch { return false; }
+  }
+
+  test('送っていなくても llama-server が読み終えている', async () => {
+    const { s, port } = await buildLlama();
+    try {
+      assert.equal(await llamaAnswers(port), false, '読む前から答えている');
+      await s.preload();
+      assert.equal(await llamaAnswers(port), true, '起動時に読んでいない（最初の送信で読む形のまま）');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('warm.enabled: false なら llama.cpp も読まない（対）', async () => {
+    const { s, port } = await buildLlama({ enabled: false });
+    try {
+      await s.preload();
+      assert.equal(await llamaAnswers(port), false, '切っているのに読んでいる');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('warm.enabled: false でも、最初の送信で llama-server が立つ', async () => {
+    const { s, base, port } = await buildLlama({ enabled: false });
+    try {
+      await s.preload();
+      assert.equal(await llamaAnswers(port), false, '前提: 切っているので、まだ立っていない');
+      const r = await sendHi(base);
+      assert.equal(r.status, 202);
+      assert.equal(r.body.loading, true, '読んでいないのに読み込み無しで進めている（繋ぎ先に何も居ないまま会話が始まる）');
+      await until(() => llamaAnswers(port), '送りが llama-server を起こす');
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('GGUF が1つも無いとき、先読みが黙って終わらず理由を言う', async () => {
+    // 保存先は既定の場所（AAS_HOME/models）。保存した設定と食い違っている
+    // 場合は、そちらの理由が先に出る（ready-saved の試験が見る範囲）。
+    // ここは、食い違いの無い初回起動の形で「GGUF が無い」こと自体を見る。
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: join(dir, 'models'), basePort: port,
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    const log = join(dir, 'state', 'logs', 'ui.log');
+    const before = (await readFile(log, 'utf8').catch(() => '')).length;
+    try {
+      await s.preload();
+      await until(async () => {
+        const text = (await readFile(log, 'utf8').catch(() => '')).slice(before);
+        return /GGUF がありません/.test(text);
+      }, 'GGUF が無いことが流れに出る');
+    } finally {
+      await s.stop();
+    }
+  });
+});
+
+describe('温めるモデルは、候補で決めたものに合わせる', () => {
+  const FAKE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-llama-server.mjs');
+
+  async function twoModels() {
+    const models = await tempDir('aas-preload-models-');
+    await writeFile(join(models, 'a-7b.gguf'), 'GGUF');
+    await writeFile(join(models, 'b-32b.gguf'), 'GGUF');
+    return models;
+  }
+
+  async function buildLlamaTwo(opts: { candidates?: string[]; runtimeModel?: string }) {
+    const models = await twoModels();
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf', 'b-32b.gguf'] }],
+        ...(opts.candidates ? { candidates: opts.candidates } : {}),
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: models, basePort: port, ...(opts.runtimeModel ? { model: opts.runtimeModel } : {}),
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    return { s, port };
+  }
+
+  async function warmedModel(port: number): Promise<string | undefined> {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    const body = await r.json() as { received?: { model?: string } };
+    return body.received?.model;
+  }
+
+  test('候補で小さい方を決めてあると、runtime.model の大きい方ではなく、候補の方を温める', async () => {
+    const { s, port } = await buildLlamaTwo({ candidates: ['local:a-7b.gguf'], runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('a-7b.gguf'), `候補の a-7b.gguf を温めずに ${warmed} を温めている（会話は候補のモデルで進むので、温めた方は使われない）`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('候補と runtime.model が同じなら、そのまま温める（対）', async () => {
+    const { s, port } = await buildLlamaTwo({ candidates: ['local:b-32b.gguf'], runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('b-32b.gguf'), `b-32b.gguf を温めていない: ${warmed}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('候補が無ければ、runtime.model を温める（対）', async () => {
+    const { s, port } = await buildLlamaTwo({ runtimeModel: 'b-32b.gguf' });
+    try {
+      await s.preload();
+      const warmed = await warmedModel(port);
+      assert.ok(warmed?.endsWith('b-32b.gguf'), `runtime.model の b-32b.gguf を温めていない: ${warmed}`);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test('inproc でも、候補で決めた方を読む（runtime.model と食い違うとき）', async () => {
+    const models = await twoModels();
+    const port = await freePort();
+    const paths: string[] = [];
+    const capturingLib = async () => ({
+      getLlama: async () => ({
+        loadModel: async (o: { modelPath: string }) => {
+          paths.push(o.modelPath);
+          return { createContext: async () => ({ getSequence: () => ({}), dispose: async () => {} }) };
+        },
+      }),
+      LlamaChatSession: class {
+        setChatHistory() {}
+        async prompt() { return 'ok'; }
+      },
+    });
+    const s = new UiServer({
+      port: 0, inprocLoad: capturingLib,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf', 'b-32b.gguf'] }],
+        candidates: ['local:a-7b.gguf'],
+        runtime: { kind: 'inproc', modelsDir: models, basePort: port, model: 'b-32b.gguf' },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    await s.start();
+    try {
+      await s.preload();
+      assert.deepEqual(paths.map((p) => p.split('/').pop()), ['a-7b.gguf'],
+        `候補の a-7b.gguf ではなく ${JSON.stringify(paths)} を読んでいる`);
     } finally {
       await s.stop();
     }

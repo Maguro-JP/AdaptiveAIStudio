@@ -103,7 +103,7 @@ class Gate(unittest.TestCase):
         # PR を作ったあとに、通知と Stop フックの差し戻しが挟まる。どちらも人の発言ではないので、作成は同じターンの中
         for between in ("<task-notification><task-type>queued-remote-notifications</task-type>", "Stop hook feedback:\n[command hook 9]: 疑いの行が無い"):
             code, out = self.stop([user("PR を作って"), assistant("", [tool]), tool_result(tid, '{"number": 12}'), assistant("★ PR #12"),
-                                   user(between), assistant("❕ 疑い: 無し")])
+                                   user(between), assistant("🟡 疑い: 無し")])
             self.assertEqual(code, 2, between)
             self.assertIn("購読", out)
 
@@ -112,10 +112,10 @@ class Gate(unittest.TestCase):
         tid = assistant("", [tool])["message"]["content"][0]["id"]
         # フックに止められた作成（エラー）。PR は無いので差し戻さない
         code, out = self.stop([user("PR を作って"), assistant("", [tool]), tool_result(tid, "PreToolUse:mcp__github__create_pull_request hook error: blocked", True),
-                               assistant("❕ 作成は止められた。")])
+                               assistant("🔵 作成は止められた。")])
         self.assertEqual(code, 0, out)
         # is_error が付かずに文だけが hook error の形でも同じ
-        code, out = self.stop([user("PR を作って"), assistant("", [tool]), tool_result(tid, "hook error: pr_gate blocked", False), assistant("❕ 止められた。")])
+        code, out = self.stop([user("PR を作って"), assistant("", [tool]), tool_result(tid, "hook error: pr_gate blocked", False), assistant("🔵 止められた。")])
         self.assertEqual(code, 0, out)
         # 成功した作成で購読が無ければ差し戻す
         code, out = self.stop([user("PR を作って"), assistant("", [tool]), tool_result(tid, '{"number": 12}'), assistant("★ PR #12")])
@@ -134,41 +134,62 @@ class Gate(unittest.TestCase):
         self.assertEqual(st["acts"], [])
         self.assertFalse(ci_state.latest(st, 12)["stale"])
 
+    def test_the_merge_call_being_judged_is_not_a_push_after_the_event(self):
+        # マージの前のフックが動くとき、記録には、判定している最中のマージの呼び出し（結果はまだ無い）が入っていることがある。
+        # それを「通知のあとの push」に数えると、通った PR のマージが 1 回止まり、同じ呼び出しの 2 回目で通る
+        merge = ("mcp__github__merge_pull_request", {"owner": "Owner", "repo": "Repo", "pullNumber": 12})
+        p = write([user("マージして"), user(event("check_suite.completed")), assistant("", [merge])])
+        st = ci_state.read(p)
+        self.assertEqual(len(st["acts"]), 1)  # 出来事としては残る（ほかの判定が使う）
+        self.assertFalse(ci_state.latest(st, 12)["stale"])
+        # 結果が出たマージ（成功）のあとは、これまでどおり古い
+        tid = assistant("", [merge])["message"]["content"][0]["id"]
+        p = write([user("マージして"), user(event("check_suite.completed")), assistant("", [merge]), tool_result(tid, '{"merged": true}')])
+        self.assertTrue(ci_state.latest(ci_state.read(p), 12)["stale"])
+        # 同じ発言の中で、結果の無い push とマージが並ぶときは、push があるので古い
+        push = ("mcp__github__push_files", {"owner": "Owner", "repo": "Repo", "pullNumber": 12})
+        p = write([user("マージして"), user(event("check_suite.completed")), assistant("", [push, merge])])
+        self.assertTrue(ci_state.latest(ci_state.read(p), 12)["stale"])
+        # ほかの PR の、結果の無いマージは、この PR の判定に関わらない（これまでどおり）
+        other = ("mcp__github__merge_pull_request", {"owner": "Owner", "repo": "Repo", "pullNumber": 13})
+        p = write([user("マージして"), user(event("check_suite.completed")), assistant("", [other])])
+        self.assertFalse(ci_state.latest(ci_state.read(p), 12)["stale"])
+
     def test_merge_question_before_actions(self):
-        code, out = self.stop([user("進めて"), assistant("❔ Repo: PR #12 をマージしてよいですか。")])
+        code, out = self.stop([user("進めて"), assistant("❓ Repo: PR #12 をマージしてよいですか。")])
         self.assertEqual(code, 2)
         self.assertIn("終わっていない", out)
-        code, out = self.stop([user("進めて"), assistant("❔ Repo: PR にして main にマージしてよいですか。")])
+        code, out = self.stop([user("進めて"), assistant("❓ Repo: PR にして main にマージしてよいですか。")])
         self.assertEqual(code, 2)
         self.assertIn("番号", out)
 
     def test_merge_question_after_actions_ok(self):
-        code, out = self.stop([user(event("check_suite.completed")), assistant("❕ Actions: PR #12 は通りました。\n❔ Repo: PR #12 をマージしてよいですか。")])
+        code, out = self.stop([user(event("check_suite.completed")), assistant("✅ Actions: PR #12 は通りました。\n❓ Repo: PR #12 をマージしてよいですか。")])
         self.assertEqual(code, 0, out)
 
     def test_merge_question_after_push_is_blocked(self):
         code, out = self.stop([user(event("check_suite.completed")), user("直して"), assistant("直しました", [("Bash", {"command": "git push origin fix"})]),
-                               assistant("❕ Actions: 通った\n❔ Repo: PR #12 をマージしてよいですか。")])
+                               assistant("✅ Actions: 通った\n❓ Repo: PR #12 をマージしてよいですか。")])
         self.assertEqual(code, 2)
         self.assertIn("push", out)
 
     def test_mentioning_merge_later_is_not_a_merge_question(self):
-        code, out = self.stop([user("進めて"), assistant("❔ Repo: ブランチを PR にしてよいですか。作ったら購読し、Actions の結果が来てからマージの ❔ を出します。")])
+        code, out = self.stop([user("進めて"), assistant("❓ Repo: ブランチを PR にしてよいですか。作ったら購読し、Actions の結果が来てからマージの ❓ を出します。")])
         self.assertEqual(code, 0, out)
 
     def test_no_actions_escape(self):
-        code, out = self.stop([user("進めて"), assistant("❔ Repo: PR #12 をマージしてよいですか（Actions は無い）。")])
+        code, out = self.stop([user("進めて"), assistant("❓ Repo: PR #12 をマージしてよいですか（Actions は無い）。")])
         self.assertEqual(code, 0, out)
 
     def test_result_not_written(self):
-        code, out = self.stop([user(event("check_suite.completed")), assistant("❕ 通知を読みました。")])
+        code, out = self.stop([user(event("check_suite.completed")), assistant("🔵 通知を読みました。")])
         self.assertEqual(code, 2)
         self.assertIn("結果", out)
-        code, out = self.stop([user(event("workflow_run.completed", "failure")), assistant("❕ Actions: PR #12 は落ちました。ci-triage で見ます。")])
+        code, out = self.stop([user(event("workflow_run.completed", "failure")), assistant("❌ Actions: PR #12 は落ちました。ci-triage で見ます。")])
         self.assertEqual(code, 0, out)
 
     def test_stop_hook_active_passes(self):
-        code, _ = run_hook("ci_gate.py", {"transcript_path": write([user("x"), assistant("❔ PR #12 をマージ")]), "stop_hook_active": True})
+        code, _ = run_hook("ci_gate.py", {"transcript_path": write([user("x"), assistant("❓ PR #12 をマージ")]), "stop_hook_active": True})
         self.assertEqual(code, 0)
 
 
@@ -185,8 +206,76 @@ class MergeGate(unittest.TestCase):
         self.assertEqual(code, 0, out)
         code, out = self.pre([user(event("check_suite.completed", "failure")), user("お願い")])
         self.assertEqual(code, 2)
-        code, out = self.pre([assistant("❔ Repo: PR #12 をマージしてよいですか（Actions は無い）"), user("お願い")])
+        code, out = self.pre([assistant("❓ Repo: PR #12 をマージしてよいですか（Actions は無い）"), user("お願い")])
         self.assertEqual(code, 0, out)
+
+    def test_passes_when_the_transcript_already_holds_the_call_being_judged(self):
+        merge = ("mcp__github__merge_pull_request", {"owner": "Owner", "repo": "Repo", "pullNumber": 12})
+        code, out = self.pre([user(event("check_suite.completed")), user("お願い"), assistant("", [merge])])
+        self.assertEqual(code, 0, out)
+        push = ("Bash", {"command": "git push origin x"})
+        code, out = self.pre([user(event("check_suite.completed")), user("お願い"), assistant("", [push]), assistant("", [merge])])
+        self.assertEqual(code, 2)  # 通知のあとの push は、これまでどおり止める
+        self.assertIn("通知のあとに push している", out)
+
+
+def bash(tid, cmd):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": cmd}}]}}
+
+
+MERGE = "gh api -X PUT repos/Owner/Repo/pulls/12/merge -f merge_method=squash"
+RUNS = "gh api repos/Owner/Repo/commits/{sha}/check-runs"
+NONE = '{"total_count":0,"check_runs":[]}'
+
+
+def runs(*pairs):
+    return json.dumps({"total_count": len(pairs), "check_runs": [{"name": f"c{i}", "status": s, "conclusion": c} for i, (s, c) in enumerate(pairs)]})
+
+
+class NoActions(unittest.TestCase):
+    def pre(self, lines, cmd=f"{MERGE} -f sha={SHA}"):
+        # 判定している最中のマージの呼び出し（結果の無い tool_use）も、記録の最後に入れておく
+        return run_hook("ci_merge_gate.py", {"tool_name": "Bash", "tool_input": {"command": cmd}, "transcript_path": write(lines + [bash("toolu_m", cmd)])})
+
+    def test_check_runs_read_in_the_same_turn_pass_without_a_written_line(self):
+        # B-017: 「Actions は無い」の文の行が記録に無くても、同じターンで読んだ head の check-runs が 0 件なら通す
+        code, out = self.pre([user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", NONE)])
+        self.assertEqual(code, 0, out)
+
+    def test_the_gates_own_message_is_not_a_no_actions_line(self):
+        # 差し戻しの文は「PR の番号」と「Actions は無い」を含んでいたので、それを書いた行と読むと、止めたマージが 2 回目に必ず通る
+        msg = "PR #12 の Actions が終わって通った通知が無い（通知がまだ無い）。Actions の無いリポジトリなら、PR の番号と「Actions は無い」を 🔵 の行に書く（actions-watch）"
+        blocked = tool_result("toolu_m1", f"PreToolUse:Bash hook error: [command hook 4]: {msg}", True)
+        blocked["toolUseResult"] = f"Error: PreToolUse:Bash hook error: [command hook 4]: {msg}"
+        code, out = self.pre([user("マージして"), bash("toolu_m1", MERGE), blocked], MERGE)
+        self.assertEqual(code, 2, out)
+
+    def test_check_runs_count_only_for_the_head_with_nothing_running_or_failed(self):
+        ok = [user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", runs(("completed", "success"), ("completed", "skipped")))]
+        self.assertEqual(self.pre(ok)[0], 0)
+        jq = [user("マージして"), bash("toolu_r", RUNS.format(sha=SHA) + " --jq '.total_count'"), tool_result("toolu_r", "0\n")]
+        self.assertEqual(self.pre(jq)[0], 0)
+        # Bash の結果の終わりにツールが足す 1 行は外して読む。ほかの出力が前に混ざった結果は読まない
+        reset = [user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", NONE + "\nShell cwd was reset to /home/user/x")]
+        self.assertEqual(self.pre(reset)[0], 0)
+        mixed = [user("マージして"), bash("toolu_r", "echo 0; " + RUNS.format(sha=SHA) + " --jq .total_count"), tool_result("toolu_r", "0\n3\n")]
+        self.assertEqual(self.pre(mixed)[0], 2)
+        for bad in (runs(("in_progress", None)), runs(("completed", "success"), ("completed", "failure")), "gh: Not Found (HTTP 404)"):
+            self.assertEqual(self.pre([user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", bad)])[0], 2, bad)
+        # 別の commit、別のリポジトリ、head の分からないマージは根拠にしない
+        self.assertEqual(self.pre([user("マージして"), bash("toolu_r", RUNS.format(sha="1" * 40)), tool_result("toolu_r", NONE)])[0], 2)
+        other = [user("マージして"), bash("toolu_r", f"gh api repos/Owner/Other/commits/{SHA}/check-runs"), tool_result("toolu_r", NONE)]
+        self.assertEqual(self.pre(other)[0], 2)
+        self.assertEqual(self.pre([user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", NONE)], MERGE)[0], 2)
+        # マージに sha が無くても、記録の中で読んだ PR の head と同じなら通す。読んだあとに push していれば通さない
+        head = [user("マージして"), bash("toolu_h", "gh api repos/Owner/Repo/pulls/12 --jq .head.sha"), tool_result("toolu_h", SHA + "\n"),
+                bash("toolu_r", RUNS.format(sha=SHA[:7])), tool_result("toolu_r", NONE)]
+        self.assertEqual(self.pre(head, MERGE)[0], 0)
+        pushed = head[:3] + [bash("toolu_p", "git push origin HEAD"), tool_result("toolu_p", "ok")] + head[3:]
+        self.assertEqual(self.pre(pushed, MERGE)[0], 2)
+        # 読んだあとに落ちた通知が来ていれば、読んだ結果は古い
+        late = [user("マージして"), bash("toolu_r", RUNS.format(sha=SHA)), tool_result("toolu_r", NONE), user(event("check_suite.completed", "failure"))]
+        self.assertEqual(self.pre(late)[0], 2)
 
 
 class Prompt(unittest.TestCase):
