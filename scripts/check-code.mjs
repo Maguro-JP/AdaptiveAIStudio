@@ -73,9 +73,9 @@ function stopAll() {
 
 async function approveShown(page) {
   for (const box of await page.locator('.ask').all()) {
-    if (!(await box.isVisible().catch(() => false))) continue;
+    if (!(await box.isVisible().catch(() => false))) continue; // no-fake: ignore（見えるかを聞くだけ。消えた箱は見えないとして次へ）
     const btn = box.getByRole('button', { name: '許可', exact: true }).first();
-    if (await btn.isVisible().catch(() => false)) await btn.click().catch(() => undefined);
+    if (await btn.isVisible().catch(() => false)) await btn.click().catch(() => undefined); // no-fake: ignore（押せなかった許可は、次の見回りでまた押す）
   }
 }
 
@@ -137,7 +137,7 @@ try {
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
   // モデルが無ければ、利用者と同じく帯のボタンで取る（入れた直後の Windows）
   const get = page.getByText(/小さいモデル（約.*GB）を取ってくる/).first();
-  if (await get.waitFor({ state: 'visible', timeout: 30_000 }).then(() => true).catch(() => false)) {
+  if (await get.waitFor({ state: 'visible', timeout: 30_000 }).then(() => true).catch(() => false)) { // no-fake: ignore（待ちの時間切れは「帯が無い」の答え）
     say(`帯のボタンを押します: ${await get.innerText()}`);
     await get.click();
   }
@@ -175,7 +175,7 @@ try {
       verdict = { ok: false, why: `確かめの途中で落ちました: ${e.message}`, answer: '' };
     }
     if (!verdict.ok) failed += 1;
-    if (shots) await page.screenshot({ path: join(shots, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}.png`) }).catch(() => undefined);
+    if (shots) await page.screenshot({ path: join(shots, `${c.id.replace(/[^\w-]/g, '_')}${runs > 1 ? `-${run}` : ''}.png`) }).catch(() => undefined); // no-fake: ignore（絵は添え物。撮れなくても判定は上で出ている）
     results.push({ id: c.id, group: c.group, run, ...(modelFile ? { model: basename(modelFile) } : {}), ask: c.ask, ok: verdict.ok, why: verdict.why, answer: verdict.answer, seconds: Math.round((Date.now() - t0) / 1000) });
     console.log(`== ${verdict.ok ? 'PASS' : 'FAIL'} ${c.id}${nth}: ${verdict.why}（${results.at(-1).seconds} 秒）／ 答え: ${String(verdict.answer).replace(/\s+/g, ' ').slice(0, 160)}`);
   }
@@ -183,8 +183,8 @@ try {
   console.log(`== FAIL 起動: ${e.message}`);
   failed += 1;
 } finally {
-  await browser?.close().catch(() => undefined);
-  await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined);
+  await browser?.close().catch(() => undefined); // no-fake: ignore（後片付け。閉じる前に落ちていても構わない）
+  await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined); // no-fake: ignore（後片付け。本体が先に終わっていれば届かない。下の stopAll で止める）
   stopAll();
 }
 if (runs > 1) for (const line of table(results, checks.map((c) => c.id), runs)) console.log(line);

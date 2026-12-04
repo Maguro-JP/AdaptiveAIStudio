@@ -2358,7 +2358,7 @@ export class UiServer {
      */
     if (path === '/api/coding' && (req.method === 'GET' || req.method === 'PUT')) {
       const runtime = await this.#localRuntime();
-      const models = await runtime.list().catch(() => []);
+      const models = await runtime.list().catch(() => []); // no-fake: ignore（守りだけ。inproc・llamacpp・ollama の list は読めない所を [] で返し、投げない）
       if (req.method === 'PUT') {
         const body = (await readBody(req) ?? {}) as { choice?: unknown };
         const choice = typeof body.choice === 'string' ? body.choice : '';
@@ -4098,7 +4098,10 @@ export class UiServer {
     this.broadcast({ type: 'log', level: 'info', text: 'スマホで続きをやめた頼みなので、やり残しの続きは始めません' });
     // やめる側（`#dropResumes`）が書き損じていても、見回りのたびに同じ一件で止まらないよう、こちらでもやめる（やめられなければ後へ回す）
     this.#bg((async () => {
-      await this.#unfinished.cancel(item.id, { byUser: true }).catch(() => this.#unfinished.postpone(item.id).catch(() => undefined));
+      await this.#unfinished.cancel(item.id, { byUser: true }).catch(() => this.#unfinished.postpone(item.id).catch((e: unknown) => {
+        // 後へも回せなければ、続きの見回りは止めずに、何が起きたかだけ画面へ出す（黙って捨てない）
+        this.broadcast({ type: 'log', level: 'error', text: `スマホでやめた頼みのやり残しを、やめることも後へ回すこともできませんでした: ${e instanceof Error ? e.message : String(e)}` });
+      }));
       await this.#settleGoals();
       this.broadcast({ type: 'unfinished' });
     })(), 'やり残しの取り消しが落ちました');

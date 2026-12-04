@@ -39,7 +39,7 @@ function oneLine(text: string): string {
 /** `node --check` の stderr から、行と誤りの文を 1 行にする。 */
 export function readNodeCheck(stderr: string): string {
   const lines = stderr.split(/\r?\n/);
-  const at = /:(\d+)\s*$/.exec(lines.find((l) => /:\d+\s*$/.test(l)) ?? '');
+  const at = /:(\d+)\s*$/.exec(lines.find((l) => /:\d+\s*$/.test(l)) ?? ''); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
   const err = lines.find((l) => /^\s*\w*Error\b/.test(l)) ?? lines.find((l) => l.trim()) ?? '';
   return oneLine(`${at ? `${at[1]} 行目: ` : ''}${err.trim()}`);
 }

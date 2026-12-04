@@ -334,7 +334,7 @@ export class OpenAiCompatibleProvider implements ChatProvider {
         const note = !finished && bytes.length < 128 ? beatText.decode(bytes) : '';
         // 進み（何トークン目か）を上へ知らせる。最初の 1 トークンの前（入力を読んでいる間）も知らせる
         if (note && bytes.length < 64 && req.onProgress) {
-          const at = /^: working (\d+)\s*$/.exec(note);
+          const at = /^: working (\d+)\s*$/.exec(note); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
           if (at && Number(at[1]) > progressSeen) { progressSeen = Number(at[1]); req.onProgress(progressSeen); }
         }
         if (firstToken && note && bytes.length < 64) {

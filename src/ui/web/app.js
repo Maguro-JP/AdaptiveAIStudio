@@ -2964,7 +2964,10 @@ function showCoding(r) {
   $('codingStatus').textContent = r.line ?? '';
 }
 async function loadCoding() {
-  const r = await getJson('/api/coding').catch(() => null);
+  const r = await getJson('/api/coding').catch((e) => {
+    $('codingStatus').textContent = `読めませんでした: ${e.message ?? e}`;
+    return null;
+  });
   if (r) showCoding(r);
 }
 $('codingChoice').onchange = async () => {
