@@ -702,6 +702,21 @@ export function autoLayout(graph, dir = 'ltr', opts = {}) {
   return graph;
 }
 
+/** 全ブロックを画面に収める。小さな画面でも、手動ズームの下限で切らない。 */
+export function fitGraphViewport(graph, width, height) {
+  const defaultView = { zoom: 1, minZoom: 0.3, pan: { x: 0, y: 0 } };
+  if (!graph.nodes.length || width <= 0 || height <= 0) return defaultView;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const n of graph.nodes) {
+    left = Math.min(left, n.x - 20);
+    top = Math.min(top, n.y - 20);
+    right = Math.max(right, n.x + 240);
+    bottom = Math.max(bottom, n.y + 280);
+  }
+  const zoom = Math.min(1, width / (right - left), height / (bottom - top));
+  return { zoom, minZoom: Math.min(0.3, zoom), pan: { x: -left * zoom, y: -top * zoom } };
+}
+
 /** 読む順。つなぎの順（前のブロックが必ず先）、同じなら名前の順。輪があっても全部を一度ずつ返す。 */
 export function readingOrder(graph) {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
