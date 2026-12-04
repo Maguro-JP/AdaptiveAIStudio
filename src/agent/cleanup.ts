@@ -783,7 +783,7 @@ export async function removalProblem(
   if (gone.length === 0 && shut.length === 0) return undefined;
   const named = new Set([...goneNames, ...shut.filter((n) => !fromStar.has(n))]);
   if (named.size > MAX_NAMES) {
-    return `一度に消す宣言が多すぎます（${named.size} 個）。${MAX_NAMES} 個以下に分けて、一つずつ使われていないことを確かめながら消してください。書いていません`;
+    return `一度に消す宣言が多すぎます（${named.size} 個）。${MAX_NAMES} 個以下に分けて、一つずつ使われていないことを確かめながら進めてください。書いていません`;
   }
 
   const problems: string[] = [];

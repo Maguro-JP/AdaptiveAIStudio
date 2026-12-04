@@ -4674,38 +4674,18 @@ export class UiServer {
       const runtime = await this.#localRuntime();
       const models = await runtime.list();
       if (models.length > 0) {
-        /*
-         * **llama.cpp の道も、送る前に読む。**
-         *
-         * 起動は `preload`（`#warmLlamacpp`）が唯一の担い手だったので、
-         * warm を切った（または先読みが失敗した）機械では、送りの入口が
-         * 「準備完了」を返し、**llama-server が立っていない繋ぎ先へ**
-         * 会話がそのまま流れていた。inproc と同じ考え方で、読んで
-         * いなければ `NOT_LOADED_YET` を返し（送り口が読み込みから
-         * 始める）、読む段では送るときと同じ選び方で `ensureLoaded`
-         * まで通す。
-         */
-        if (runtime.id === 'llamacpp' && runtime.loaded().length === 0) {
-          if (!load) return NOT_LOADED_YET;
-          const ref = await this.#modelToRead(models);
-          if (!ref) return undefined;
-          this.#loading = { ref, began: Date.now() };
-          this.#jobsChanged();
-          try {
-            await runtime.ensureLoaded(ref);
-          } catch (e) {
-            const detail = e instanceof Error ? e.message : String(e);
-            return `${ref} を読み込めませんでした。\n${detail.slice(0, 300)}\n`
-              + `保存先: ${this.#opts.config.runtime?.modelsDir ?? modelsDir()}`;
-          } finally {
-            this.#loading = undefined;
-            this.#jobsChanged();
-          }
-          return undefined;
-        }
         // この中で読む道では、**読むまで口が立たない。**
         // 先に読ませておかないと、上の層は繋がらない先を叩くことになる。
-        if (runtime.id === 'inproc' && runtime.loaded().length === 0) {
+        /*
+         * **llama.cpp の道も、同じ所で送る前に読む。**
+         *
+         * 起動は `preload`（`#warmLlamacpp`）が唯一の担い手だったので、warm を切った（または先読みが失敗した）機械では、
+         * 送りの入口が「準備完了」を返し、llama-server が立っていない繋ぎ先へ会話がそのまま流れていた。
+         * llamacpp だけを見る別の分岐で読んでいたのを、GGUF の道（`usesGguf`）として inproc と同じ所にまとめた
+         * （片方だけを見る分岐は、もう片方を足したときに置き去りになる。test/inproc.test.ts）。読んでいなければ
+         * `NOT_LOADED_YET` を返し、読む段では選び方・入らないときの断り・中身が GGUF かの確かめ・読んでいる間の知らせも同じにする
+         */
+        if (usesGguf(runtime.id) && runtime.loaded().length === 0) {
           /*
            * **名前の順で先頭を掴まない。**
            *

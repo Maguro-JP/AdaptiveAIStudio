@@ -2153,7 +2153,9 @@ export class Session {
       }
 
       // ツールが全部弾かれたのに、本文だけが「やりました」になっている形を見逃さない。
-      if (finishedReason === 'completed' && failedTools.length > 0 && !wroteSomething) {
+      // 「作成しました」の押し戻しのあとも書かずに終えた回（noProgress）も、弾かれたツールを言う（押し戻しを足してから、
+      // 終わり方が completed から noProgress に変わり、止められたことを言わなくなっていた）
+      if ((finishedReason === 'completed' || finishedReason === 'noProgress') && failedTools.length > 0 && !wroteSomething) {
         yield { type: 'toolsFailed', names: [...new Set(failedTools)] };
       }
 
