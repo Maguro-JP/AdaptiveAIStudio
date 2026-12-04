@@ -165,7 +165,8 @@ let stateDir = '';
 let home = '';
 let configWhileConnected = '';
 async function shot(name) {
-  if (shots) await page.screenshot({ path: join(shots, name) }).catch(() => undefined);
+  // 写しは確かめの判定に使わないので、撮れなくても続ける。撮れなかったことと理由は残す（無いまま黙らない）
+  if (shots) await page.screenshot({ path: join(shots, name) }).catch((e) => console.log(`  （画面の写し ${name} を撮れませんでした: ${String(e?.message ?? e).split('\n')[0]}）`));
 }
 
 const card = (name) => page.locator('.mcp-card').filter({ has: page.locator('.mcp-name', { hasText: new RegExp(`^${name.replace(/[()（）]/g, '\\$&')}$`) }) });
@@ -213,11 +214,12 @@ async function ask(text, press = '許可') {
   let started = false;
   while (Date.now() < until) {
     for (const box of await page.locator('.ask').all()) {
-      if (!(await box.isVisible().catch(() => false))) continue;
+      // 帯は押すと消える。一覧を取ってから触るまでの間に消えたものは、次の周で取り直す（消えたことは失敗ではない）
+      if (!(await box.isVisible().catch(() => false))) continue; // no-fake: ignore（消えた帯は見えないものとして飛ばす）
       const btn = box.getByRole('button', { name: press, exact: true }).first();
-      if (!(await btn.isVisible().catch(() => false))) continue;
+      if (!(await btn.isVisible().catch(() => false))) continue; // no-fake: ignore（消えた帯は見えないものとして飛ばす）
       heads.push((await box.locator('.ask-head').first().innerText().catch(() => '')).trim());
-      await btn.click().catch(() => undefined);
+      await btn.click().catch(() => undefined); // no-fake: ignore（押す前に消えた帯は次の周で取り直す。押せたかは /api/approvals で見る）
     }
     const s = await api('/api/approvals');
     if (s.busy === true || s.planning) started = true;
@@ -401,7 +403,7 @@ const CHECKS = [
       const before = github.requests.length;
       const got = await pressAndWait(c.getByRole('button', { name: /^繋(ぐ|ぎ直す)$/ }));
       await shot('github-8-local.png');
-      const n = Number(/ツールを起こせました（(\d+) 件）/.exec(got)?.[1] ?? 0);
+      const n = Number(/ツールを起こせました（(\d+) 件）/.exec(got)?.[1] ?? 0); // code-check: ignore 正規表現の exec（命令は走らせない）
       const spec = (await api('/api/mcp')).servers?.find((s) => s.name === 'github-local');
       const ok = n > 0 && !tags.includes('npm が要る') && github.requests.length === before && /トークンが通るかは、最初に使うときに分かります/.test(got)
         && !/^npx /.test(spec?.command ?? 'npx ');
@@ -467,7 +469,7 @@ try {
   }
   const info = await api('/api/info');
   stateDir = info.stateDir ?? '';
-  home = info.home ?? '';
+  home = info.home ?? ''; // content-audit: ignore（info.home は返事の項目の名前で、機械の名前ではない）
   envPath = (await api('/api/mcp')).envPath ?? '';
   if (!envPath) throw new Error('トークンの保存先（/api/mcp の envPath）が分かりません');
   envBefore = existsSync(envPath) ? readFileSync(envPath) : undefined;
@@ -499,8 +501,8 @@ try {
   console.log(`== FAIL 起動: ${e.message}`);
   failed += 1;
 } finally {
-  await browser?.close().catch(() => undefined);
-  await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined);
+  await browser?.close().catch(() => undefined); // no-fake: ignore（終わりの後始末。閉じられなくても下で止める）
+  await fetch(`http://127.0.0.1:${port}/api/quit`, { method: 'POST' }).catch(() => undefined); // no-fake: ignore（終わりの後始末。本体が先に終わっていれば届かない。下の stopAll で止める）
   await new Promise((r) => setTimeout(r, 1500));
   stopAll();
   // トークンの保存先を、始める前の中身に戻す（無かったなら消す）

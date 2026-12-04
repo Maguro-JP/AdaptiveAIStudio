@@ -161,6 +161,30 @@ describe('繋いだ直後に確かめる', () => {
       if (pid > 0 && alive(pid)) process.kill(pid, 'SIGKILL');
     }
   });
+
+  test('起こす途中で投げても「理由は不明」に丸めず、投げた中身を返す。渡したトークンは伏せる', async () => {
+    // start() は投げない作り。それでも投げたとき（作りの誤り）に、理由を捨てて「理由は不明」と言っていた。
+    // 投げさせる口は無いので、渡す名前の表を、最初に読まれたときだけ投げる形にする（2 回目からは名前を返す）
+    const KEY = 'aas-probe-key-5e8d2b7c91a4';
+    process.env.AAS_PROBE_TEST_KEY = KEY;
+    let reads = 0;
+    const envFrom = {
+      get TOKEN(): string {
+        reads += 1;
+        if (reads === 1) throw new Error(`読めませんでした（${KEY}）`);
+        return 'AAS_PROBE_TEST_KEY';
+      },
+    };
+    try {
+      const got = await probeService('throws', { command: process.execPath, envFrom });
+      assert.equal(got.ok, false);
+      assert.match(got.failure ?? '', /^立ち上げの途中で落ちました: 読めませんでした/);
+      assert.ok(!(got.failure ?? '').includes(KEY), `理由にトークンが出ている: ${got.failure}`);
+      assert.match(got.failure ?? '', /\[伏せ字\]/);
+    } finally {
+      delete process.env.AAS_PROBE_TEST_KEY;
+    }
+  });
 });
 
 describe('カタログが、トークンの作り方と権限を返す', () => {

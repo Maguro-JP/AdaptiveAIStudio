@@ -12,7 +12,7 @@ import { saveMcpServer, removeMcpServer, savedMcpServer } from '../ui/settings.t
 import { findEntry, specFrom, missingSecrets, needsNpx, CATALOG, type CatalogEntry } from '../mcp/catalog.ts';
 import { githubLaunch } from './github-mcp.ts';
 import { canRun } from './which.ts';
-import { McpClient, type McpServerSpec } from '../mcp/client.ts';
+import { McpClient, hideSpecSecrets, type McpServerSpec } from '../mcp/client.ts';
 import { deliverableCount } from '../mcp/tools.ts';
 
 export interface ConnectResult {
@@ -187,9 +187,14 @@ export async function probeService(id: string, spec: McpServerSpec): Promise<Con
   const remote = spec.url !== undefined;
   const client = new McpClient(id, spec);
   try {
-    const up = await client.start().catch(() => false);
+    // start() は投げない作り。投げたら作りの誤りなので、「理由は不明」に丸めず、投げた中身を理由に返す（渡したトークンは伏せる）
+    let thrown: string | undefined;
+    const up = await client.start().catch((e: unknown) => {
+      thrown = hideSpecSecrets(`立ち上げの途中で落ちました: ${e instanceof Error ? e.message : String(e)}`, spec);
+      return false;
+    });
     if (up) return { ok: true, tools: deliverableCount(client), remote };
-    const failure = client.failure ?? '理由は不明';
+    const failure = client.failure ?? thrown ?? '理由は不明';
     const hint = connectHint(failure, spec);
     return { ok: false, remote, failure, ...(hint ? { hint } : {}) };
   } finally {

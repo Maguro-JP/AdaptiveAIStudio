@@ -163,6 +163,24 @@ export function childEnvFor(
   return env;
 }
 
+/**
+ * 渡した API キー（`envFrom`・`headersFrom` の値）を伏せる。鍵が通らないときに鍵を標準エラーに書く相手があり、
+ * 失敗の文（相手の標準エラー・遠くの相手の返事）を通じて、画面の記録・`/api/mcp`・モデルの履歴にそのまま出ていた。
+ * McpClient の外で失敗の文を作る所（繋いだ直後の確かめ）も、これを通す。伏せ方を二か所に書かない。
+ */
+export function hideSpecSecrets(
+  text: string,
+  spec: { envFrom?: Record<string, string>; headersFrom?: Record<string, string> },
+  base: NodeJS.ProcessEnv = process.env,
+): string {
+  let out = text;
+  for (const from of [...Object.values(spec.envFrom ?? {}), ...Object.values(spec.headersFrom ?? {})]) {
+    const value = base[from];
+    if (value && value.length >= 4) out = out.split(value).join('[伏せ字]');
+  }
+  return out;
+}
+
 export class McpClient {
   readonly name: string;
   readonly #spec: McpServerSpec;
@@ -207,17 +225,9 @@ export class McpClient {
   get tools(): readonly McpToolSpec[] { return this.#tools; }
   get failure(): string | undefined { return this.#failure === undefined ? undefined : this.#hide(this.#failure); }
 
-  /**
-   * 渡した API キー（`envFrom`・`headersFrom` の値）を伏せる。鍵が通らないときに鍵を標準エラーに書く相手があり、
-   * 失敗の文（相手の標準エラー・遠くの相手の返事）を通じて、画面の記録・`/api/mcp`・モデルの履歴にそのまま出ていた。
-   */
+  /** 渡した API キーを伏せる（`hideSpecSecrets`）。 */
   #hide(text: string): string {
-    let out = text;
-    for (const from of [...Object.values(this.#spec.envFrom ?? {}), ...Object.values(this.#spec.headersFrom ?? {})]) {
-      const value = process.env[from];
-      if (value && value.length >= 4) out = out.split(value).join('[伏せ字]');
-    }
-    return out;
+    return hideSpecSecrets(text, this.#spec);
   }
 
   /** `headersFrom` の名前が環境に無かったもの（値は持たない）。 */
