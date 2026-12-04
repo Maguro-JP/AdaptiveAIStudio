@@ -200,7 +200,7 @@ describe('頼みの記録', () => {
     r.observe(busy('c1', true));
     r.observe(settled('c1', 'failed'));
     r.observe(busy('c1', false));
-    r.resumed('c1');
+    r.resumed(a.id, 'c1');
     r.observe(busy('c1', true));
     assert.equal(r.get(a.id)?.state, 'working');
     assert.equal('why' in r.get(a.id)!, false);
@@ -210,7 +210,7 @@ describe('頼みの記録', () => {
 
     const b = r.add('止めた頼み', 'c2');
     r.askStop(b.id, { dequeued: true });
-    r.resumed('c2');
+    r.resumed(b.id, 'c2');
     assert.equal(r.get(b.id)?.state, 'stopped');
   });
 
@@ -246,7 +246,7 @@ describe('頼みの記録', () => {
     assert.equal('answer' in byId().get(a.id)!, false, '一覧の形（答えの頭だけ）のまま');
   });
 
-  test('本体が続ける頼み（やり残しに在る会話の最後の頼み）には resumes が付く。人が止めた・進んでいる・会話の最後でない頼みには付かない', () => {
+  test('本体が続ける頼み（その頼みから出たやり残しが在り、会話の最後の頼み）には resumes が付く。人が止めた・進んでいる・会話の最後でない頼みには付かない', () => {
     const r = new Requests();
     const ended = (c: string, reason: string, more: Record<string, unknown> = {}) => {
       r.observe(busy(c, true));
@@ -267,15 +267,18 @@ describe('頼みの記録', () => {
     ended('c6', 'failed');
     const newer = r.add('同じ会話の後の頼み', 'c6');
     ended('c6', 'failed');
-    const all = new Set(['c1', 'c2', 'c3', 'c4', 'c5', 'c6']);
+    // やり残しに在る頼みの名前（呼び手が、やり残しの requestId から渡す）
+    const all = new Set([failed, mine, pc, unchecked, going, older, newer].map((e) => e.id));
     const by = new Map(r.summaries(all).map((s) => [s.id, s.resumes === true]));
     assert.deepEqual(
       [failed, mine, pc, unchecked, going, older, newer].map((e) => by.get(e.id)),
       [true, false, false, true, false, false, true],
     );
     assert.equal(r.resumes(failed.id, all), true);
-    // やり残しに無い会話には付かない（呼び手が、続ける予定の会話だけを渡す）
+    // やり残しに無い頼みには付かない（呼び手が、続ける予定の頼みだけを渡す）
     assert.equal(r.summaries(new Set()).some((s) => 'resumes' in s), false);
+    // 会話の名前を渡しても付かない（やり残しが頼みから出たものかを、会話ではなく頼みの名前で見る）
+    assert.equal(r.summaries(new Set(['c1', 'c4', 'c6'])).some((s) => 'resumes' in s), false);
     assert.equal(r.summaries().some((s) => 'resumes' in s), false);
   });
 
@@ -300,7 +303,7 @@ describe('頼みの記録', () => {
     r.observe(settled('c1', 'completed', { verified: false, checked: 'failed' }));
     r.observe(busy('c1', false));
     assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.verified], ['done', false]);
-    r.resumed('c1');
+    r.resumed(a.id, 'c1');
     assert.equal(r.get(a.id)?.state, 'waiting');
     assert.equal('verified' in r.get(a.id)!, false, '前の回の確かめの結果を残さない');
     assert.equal('endedAt' in r.get(a.id)!, false);
@@ -320,8 +323,8 @@ describe('頼みの記録', () => {
     r.stopResuming(a.id);
     assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.cause], ['stopped', 'user']);
     assert.match(r.get(a.id)?.why ?? '', /止める.*続きを始めません/);
-    assert.equal(r.resumes(a.id, new Set(['c1'])), false);
-    r.resumed('c1');
+    assert.equal(r.resumes(a.id, new Set([a.id])), false);
+    r.resumed(a.id, 'c1');
     assert.equal(r.get(a.id)?.state, 'stopped', '人が止めたものは戻さない');
 
     const b = r.add('確かめが通らなかった頼み', 'c2');
@@ -330,6 +333,70 @@ describe('頼みの記録', () => {
     r.observe(busy('c2', false));
     r.stopResuming(b.id);
     assert.deepEqual([r.get(b.id)?.state, r.get(b.id)?.verified], ['done', false]);
+  });
+
+  test('続きで作業中に戻すのは、名指しした頼みが、続きの走る会話の最後の頼みのときだけ（別の会話・後に頼みがある・終わった頼みの名前違い）', () => {
+    const r = new Requests();
+    const ended = (c: string, reason: string) => {
+      r.observe(busy(c, true));
+      r.observe(settled(c, reason));
+      r.observe(busy(c, false));
+    };
+    const a = r.add('落ちた頼み', 'c1');
+    ended('c1', 'failed');
+    // 別の会話で走る続き（段に割った続きは、いま載っている会話で走る）では戻さない
+    r.resumed(a.id, 'c9');
+    assert.equal(r.get(a.id)?.state, 'stopped');
+    // 同じ会話に後の頼みがあれば、前の頼みは戻さない
+    const older = r.add('同じ会話の前の頼み', 'c2');
+    ended('c2', 'failed');
+    r.add('同じ会話の後の頼み', 'c2');
+    ended('c2', 'completed');
+    r.resumed(older.id, 'c2');
+    assert.equal(r.get(older.id)?.state, 'stopped');
+    // 名前の無い頼みでは何も起きない
+    r.resumed('rzzzzzzzz', 'c1');
+    assert.equal(r.get(a.id)?.state, 'stopped');
+    r.resumed(a.id, 'c1');
+    assert.equal(r.get(a.id)?.state, 'waiting');
+  });
+
+  test('やり残しを書く回が受け持っていた頼みを引ける: 作業中の頼み、本体を止めたときに作業中だった頼み。頼みの回でなければ無い', async () => {
+    const r = new Requests();
+    const done = r.add('終わった頼み', 'c1');
+    r.observe(busy('c1', true));
+    assert.equal(r.ownerOf('c1'), done.id, '終わりの合図（busy: false）までは、その頼みの回');
+    r.observe(settled('c1', 'completed'));
+    r.observe(busy('c1', false));
+    // 終わった頼みの会話を PC の画面で続けた回は、頼みの回ではない
+    assert.equal(r.ownerOf('c1'), undefined);
+    assert.equal(r.ownerOf('c0'), undefined);
+    const half = r.add('途中の頼み', 'c2');
+    r.observe(busy('c2', true));
+    const queued = r.add('待っている頼み', 'c3');
+    await r.shutdown();
+    // 止めた時点で「止まった」にしてあるが、その回の終わりがどの頼みの回だったかは引ける。走っていなかった待ちの頼みは引けない
+    assert.equal(r.ownerOf('c2'), half.id);
+    assert.equal(r.ownerOf('c3'), undefined);
+    assert.equal(r.get(queued.id)?.cause, 'restart');
+  });
+
+  test('PC の画面の ■: 受け取ったがまだ走り出していない頼みは、走り出した所で止める会話を返し、「PC の画面で止められました」になる', () => {
+    const r = new Requests();
+    const a = r.add('支度の間に ■ を押された頼み', 'c1');
+    const b = r.add('■ の時点で待っていたほかの頼み', 'c2');
+    r.cancelOpen();
+    const c = r.add('■ のあとに出した頼み', 'c3');
+    assert.equal(r.summaries().find((s) => s.id === a.id)?.stopping, true, '止まるまでは「止めています」');
+    assert.equal(r.observe(busy('c1', true)), 'c1', '走り出した所で、止める会話を返す');
+    r.observe(settled('c1', 'aborted'));
+    r.observe(busy('c1', false));
+    assert.deepEqual([r.get(a.id)?.state, r.get(a.id)?.cause, r.get(a.id)?.why], ['stopped', 'cancelled', 'PC の画面で止められました']);
+    assert.equal(r.observe(busy('c2', true)), 'c2', '■ の時点で待っていた頼みは全部止める');
+    assert.equal(r.get(b.id)?.state, 'working', '止まったかは本体の終わり方で決める');
+    // ■ の後に出した頼みは止めない
+    assert.equal(r.observe(busy('c3', true)), undefined);
+    assert.equal('stopping' in r.summaries().find((s) => s.id === c.id)!, false);
   });
 
   test('一覧に出す形は答えの頭だけ。やり直しの元は、在る頼みの名前だけを受ける', () => {

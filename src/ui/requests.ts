@@ -9,7 +9,9 @@
  * - 記録は `state/requests.json` に置く。本体を起こし直したとき、途中だった頼みは「止まった」にする
  *   （走っていないものを「作業中」と見せない）
  * - 本体の都合で止まった頼み（落ちた・起こし直した・確かめが通らなかった）は、本体がやり残しとして手が空いたら続ける。
- *   続けると決まっている間は一覧に `resumes` を付け（呼び手がやり残しを見て渡す）、続きが始まったら作業中に戻す（`resumed`）。
+ *   やり残しには、どの頼みの回から出たかを書く（呼び手が `ownerOf` で引く）。そのやり残しが在る間は一覧に `resumes` を付け
+ *   （呼び手がやり残しを見て渡す）、その続きが始まったら作業中に戻す（`resumed`）。会話だけで結びつけない（PC の画面で
+ *   同じ会話を続けて出たやり残しを、終わった頼みの続きと取り違える）。
  *   人が止めた頼み（スマホの「止める」・PC の ■）は、やり残しにしない（呼び手が `runningIn` で見分ける）
  *
  * 状態の名前（waiting・working・done・stopped）は機械が読む合図。画面が日本語に直す。
@@ -77,7 +79,14 @@ function whyOf(reason: string | undefined, detail: string | undefined): string {
   return detail ? `${head}（${detail.slice(0, 300)}）` : head;
 }
 
-interface Running { fresh: boolean; settled?: { reason: string; verified: boolean; checked?: string }; detail?: string; error?: string; stopAsked?: boolean }
+/**
+ * 走っている（走り出しを待っている）頼みの途中の様子。`stopAsked` はスマホの「止める」、`cancelAsked` は PC の画面の ■（まとめて止める）が、
+ * 走り出す前に押されたこと。走り出した所で呼び手に止めさせる（`observe` の戻り値）。
+ */
+interface Running {
+  fresh: boolean; settled?: { reason: string; verified: boolean; checked?: string }; detail?: string; error?: string;
+  stopAsked?: boolean; cancelAsked?: boolean;
+}
 
 export class Requests {
   readonly #file: string | undefined;
@@ -91,6 +100,11 @@ export class Requests {
   #lastProblem = '';
   #saving: Promise<void> = Promise.resolve();
   #textTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * 本体を止めたとき（`shutdown`）に作業中だった頼み（会話 → 頼み）。止めたあとに届く、その回の終わり（やり残しを書く所）が
+   * どの頼みの回だったかを引く（`ownerOf`。止めた時点で頼みは「止まった」にしてあり、作業中では引けない）。
+   */
+  readonly #haltedWorking = new Map<string, string>();
 
   constructor(opts: { file?: string; now?: () => number; saved?: RequestEntry[]; onChange?: () => void; onProblem?: (why: string) => void } = {}) {
     this.#file = opts.file;
@@ -137,19 +151,32 @@ export class Requests {
   summaries(resuming: ReadonlySet<string> = new Set()): Array<RequestSummary & { stopping?: true; resumes?: true }> {
     return this.list().map((e) => ({
       ...summaryOf(e),
-      ...(open(e) && this.stopAsked(e.id) ? { stopping: true as const } : {}),
+      ...(open(e) && this.#stopPending(e.id) ? { stopping: true as const } : {}),
       ...(this.resumes(e.id, resuming) ? { resumes: true as const } : {}),
     }));
   }
 
   /**
-   * 本体がやり残しとして、この頼みの続きを手が空いたら始めるか。`resuming` は、やり残しに在る（続ける予定の）会話。
+   * 本体がやり残しとして、この頼みの続きを手が空いたら始めるか。`resuming` は、やり残しに在る（続ける予定の）頼みの名前
+   * （やり残しを書いたときに、その回が受け持っていた頼み。`ownerOf`）。
    * 続きを始めると作業中に戻す頼み（`resumed` が戻すもの）だけ。会話の中では最後の頼みが、その会話の作業を受け持つ。
    */
   resumes(id: string, resuming: ReadonlySet<string>): boolean {
     const e = this.get(id);
-    if (!e || open(e) || stoppedByPerson(e) || !resuming.has(e.conversationId)) return false;
+    if (!e || open(e) || stoppedByPerson(e) || !resuming.has(e.id)) return false;
     return this.#lastIn(e.conversationId) === e;
+  }
+
+  /**
+   * この会話で走った回が受け持っていた頼み（やり残しに、どの頼みの回から出たかを書くため）。作業中の頼みか、
+   * 本体を止めたとき（`shutdown`）にこの会話で作業中だった頼み。無ければ、頼みの回ではない（PC の画面から続けた分など）。
+   */
+  ownerOf(conversationId: string): string | undefined {
+    const working = this.#list.find((e) => e.conversationId === conversationId && e.state === 'working');
+    if (working) return working.id;
+    const halted = this.#haltedWorking.get(conversationId);
+    const e = halted ? this.get(halted) : undefined;
+    return e && e.state === 'stopped' && e.cause === 'restart' ? e.id : undefined;
   }
 
   get(id: string): RequestEntry | undefined { return this.#list.find((e) => e.id === id); }
@@ -251,13 +278,15 @@ export class Requests {
     const entry = this.#list.find((e) => e.conversationId === conversationId && open(e));
     if (!entry) return undefined;
     const kept = this.#running.get(entry.id);
-    this.#running.set(entry.id, { fresh: true, ...(kept?.stopAsked ? { stopAsked: true } : {}) });
+    this.#running.set(entry.id, {
+      fresh: true, ...(kept?.stopAsked ? { stopAsked: true } : {}), ...(kept?.cancelAsked ? { cancelAsked: true } : {}),
+    });
     if (entry.state !== 'working') {
       entry.state = 'working';
       entry.startedAt = new Date(this.#now()).toISOString();
       this.#changed();
     }
-    return kept?.stopAsked ? conversationId : undefined;
+    return kept?.stopAsked || kept?.cancelAsked ? conversationId : undefined;
   }
 
   #ended(conversationId: string): void {
@@ -304,6 +333,27 @@ export class Requests {
   /** 止めるを押してあるか（走り出しを待っているもの）。 */
   stopAsked(id: string): boolean { return this.#running.get(id)?.stopAsked === true; }
 
+  /** スマホの「止める」か PC の画面の ■ が押されて、まだ止まっていないか。 */
+  #stopPending(id: string): boolean {
+    const run = this.#running.get(id);
+    return run?.stopAsked === true || run?.cancelAsked === true;
+  }
+
+  /**
+   * PC の画面の ■（まとめて止める）。いま待ち・作業中の頼みは、走り出した所で止めると覚える（呼び手が順番待ちを外し、走っているものを
+   * 止めたあとに呼ぶ）。受け取ったがまだ走り出していない頼み（本体の支度の間・読み込みを待つ間）は、止める先がまだ無い。
+   * 覚えずにいたので、■ のあとに走り出して終わりまで進んでいた。止まったわけは「PC の画面で止められました」（`cancelled`）。
+   */
+  cancelOpen(): void {
+    for (const e of this.#list) {
+      if (!open(e)) continue;
+      const run = this.#running.get(e.id) ?? { fresh: true };
+      run.cancelAsked = true;
+      this.#running.set(e.id, run);
+    }
+    this.#onChange?.();
+  }
+
   /** 走り出す前に外れた頼み（順番待ちから取り消された・始められなかった）を、止まったにする。 */
   dropWaiting(conversationId: string, text: string, cause: StopCause, why: string): void {
     const said = text.slice(0, MAX_TEXT);
@@ -319,12 +369,14 @@ export class Requests {
   }
 
   /**
-   * 本体が、やり残しの続きとして同じ会話を自分から再開した。本体の都合で止まっていた頼み（落ちた・起こし直した）と、
-   * 確かめが通らずに終わった頼み（本体は終わっていないと見て続ける）は、作業中に戻す。人が止めたものは戻さない。
+   * 本体が、頼み `id` の回から出たやり残し（`ownerOf`）の続きを、会話 `conversationId` で自分から再開した。本体の都合で止まっていた頼み
+   * （落ちた・起こし直した）と、確かめが通らずに終わった頼み（本体は終わっていないと見て続ける）は、作業中に戻す。
+   * 人が止めたもの・別の会話で走る続き（段に割った続きは、いま載っている会話で走る）・会話の最後の頼みでないものは戻さない。
    */
-  resumed(conversationId: string): void {
-    const entry = this.#lastIn(conversationId);
-    if (!entry || open(entry) || stoppedByPerson(entry)) return;
+  resumed(id: string, conversationId: string): void {
+    const entry = this.get(id);
+    if (!entry || entry.conversationId !== conversationId || this.#lastIn(conversationId) !== entry) return;
+    if (open(entry) || stoppedByPerson(entry)) return;
     entry.state = 'waiting';
     delete entry.why;
     delete entry.cause;
@@ -348,7 +400,11 @@ export class Requests {
 
   /** 本体を止める。途中の頼みは止まったにして、書き終えてから返る。 */
   async shutdown(): Promise<void> {
-    for (const e of this.#list) if (open(e)) this.#stopNow(e, 'restart', STOPPED_WITH_APP);
+    for (const e of this.#list) {
+      if (!open(e)) continue;
+      if (e.state === 'working') this.#haltedWorking.set(e.conversationId, e.id);
+      this.#stopNow(e, 'restart', STOPPED_WITH_APP);
+    }
     await this.flush();
   }
 
