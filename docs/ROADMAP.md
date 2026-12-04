@@ -185,7 +185,7 @@ HTTPではなく子プロセスとして起動し、標準入出力で会話す�
 | P5 | 画面（チャット + 差分 + 役割表示） | 済（ブラウザ。Tauri にはしない。§3.4） | Chromium で押して回っただけ。Windows のブラウザで 0 回 |
 | P6 | インストーラ配布（NSIS） | 済。タグを付けると組む（v0.3.0 から setup.exe が出ている） | 一度も開いていない |
 | P8 | Cursor と並ぶ使い勝手 | エディタ（開く・直す・Ctrl+S）、当てた変更を塊ごと・行ごとに戻す、索引は触ったものだけ読み直す、Tab 補完（灰色で見せて Tab で入れる） | Chromium で押して回っただけ。本物のモデルでの補完の当たり具合は 0 回 |
-| P7 | Project Memory / 独自ワークフロー | 済。置き場の決まり（`AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `.cursor/rules/*` / `.github/copilot-instructions.md`）は自動で読む（`src/agent/project-rules.ts`）。独自ワークフローは、作業場の `.claude/skills/*/SKILL.md` がそのままコマンドになる（`src/agent/commands.ts`。`$ARGUMENTS` に後ろが入る） | Chromium で押して確かめた（2026-09-19。コマンドの一覧に出て、押すと `/名前 ` が入る） |
+| P7 | Project Memory / 独自ワークフロー | 済。置き場の決まり（`AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `.cursor/rules/*` / `.github` の `copilot-instructions.md`）は自動で読む（`src/agent/project-rules.ts`）。独自ワークフローは、作業場の `.claude/skills/*/SKILL.md` がそのままコマンドになる（`src/agent/commands.ts`。`$ARGUMENTS` に後ろが入る） | Chromium で押して確かめた（2026-09-19。コマンドの一覧に出て、押すと `/名前 ` が入る） |
 
 右の列を埋める順番は、入口から（4.3）。P1 の右が「Windows で 1 回」に
 なるまで、P2 以降の右は触らない。
