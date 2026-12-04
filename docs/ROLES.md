@@ -108,7 +108,10 @@
 （役職の `removesOnlyUnused`、`src/agent/cleanup.ts`）。
 
 - 書き込みの前に、書いた後の姿と前の姿の宣言を比べる。消える名前（関数・クラス・型・メソッド・import など）が、
-  書いた後の同じファイルか、作業場のほかのファイルにまだ出てくるなら、書かずに使っている所を返す
+  書いた後の同じファイルか、作業場のほかのファイルにまだ出てくるなら、書かずに使っている所を返す。
+  一つの文で並べた宣言（`export const a = 1, b = 2`）、分割代入（`export const { a, b } = obj`・`[c, d] = pair`）、
+  Python の左辺を並べた代入（`HOST, PORT = …`・`a = b = 1`）も、並べた名前の全部を見る。Python の `if`・`try` の中の代入（モジュールの名前になる）と
+  class の中の代入（`Conf.RETRIES` のように属性として使える）も見る。def の中の代入は見ない
 - 外へ出している口を閉じるのも、使っている所があれば断る。`export` を外す、`export { a }`・`module.exports = { a }`・`exports.a =` から外す、
   `export * from './x'` を外す（`./x` が外へ出している名前で探す。先を読めなければ断る）、default（`export default`・`module.exports =`）を外す
   （受け取る側が名前を決めるので、このファイルを道で指している所を探す）
@@ -121,6 +124,13 @@
 - 命令は、通す形だけを通す（`src/agent/cleanup-commands.ts`）。通すのは、試験・型・lint を直さない形で確かめる命令
   （`npm test`・`node --test`・`pytest`・`tsc --noEmit`・`eslint`・`ruff check --no-fix`・`prettier --check` など）と、読むだけの命令。
   `npm run lint` のような package.json の命令は、中身（pre・post も）を読み、`eslint --fix` のような書き換える形があれば断る。
+  中身の知らないツールも、`--fix`・`--write` のような書き換える選択肢があれば断る（`next lint --fix`・`oxlint --fix`）。
+  package.json の命令を並べて走らせるツール（`npm-run-all`・`run-s`・`run-p` の `lint:*`、`concurrently` の引用符で囲んだ命令と `npm:lint`、
+  `node --run`）は、並べた命令の中身も読む。ほかの所に書いた命令を走らせるツール（`turbo`・`lerna`・`nx`・`wireit`・`deno task`・
+  `yarn workspaces foreach`・`pnpm recursive`・`npm -ws`・`lint-staged`・`pre-commit`・`make`・`gulp`・`tox` など）は、中身を読んでいないので断る。
+  試験の期待値（スナップショット）を書き直す選択肢（jest・vitest の `-u`、`--updateSnapshot`、`--update`、node の `--test-update-snapshots`、
+  `--update-snapshots`、`--snapshot-update`、`--force-regen`、`INSTA_UPDATE` などの値の設定）も断る。期待値を書き直すと、
+  片付けの前と同じ結果になったかを確かめられなくなるため。
   ほかは断り、片付けを差分の見える edit_file / write_file に寄せる（殻に渡す `bash -c`・`find -delete`・`xargs rm`・
   `black .`・`autoflake --in-place`・自分で書いた script を `node x.mjs` で走らせる形も含む）。`/dev/null` へ捨てる形は通す
 - 外へ出る道（network・mcp）は持たない。外から持ち込んだものでコードを書き換えないため
@@ -148,6 +158,8 @@
 - 送るのは、公開の場所から取った依存だけ。npm は `resolved` が `registry.npmjs.org` の tarball のもの（名前もその URL から取るので、
   別名で入れた包みも本当の名前で照会する）。社内の registry・git・tarball の URL から取った依存や、`pypi.org` 以外の場所を指す
   requirements（`--extra-index-url` など）の依存は、名前そのものが社内の情報なので送らず、数だけを渡す
+- pip の requirements の選択肢は pip install の一回の全体に効く。`-r`・`-c` で取り込む・取り込まれるファイルと、同じフォルダの
+  `requirements*.txt` は一緒に入れる組として見て、組のどれかが `pypi.org` 以外を指す（取り込む先を読めないときも）なら組の全部を送らない
 - 返事は持ち込みの検問に通し、取るのは決まった形の番号（`GHSA-…`・`CVE-…`・`PYSEC-…` など）だけ。資料として囲んで渡す
 - 外への道を閉じている（`network.enabled: false`）・許可リストに無い・外へ出るたびに尋ねる設定・考えごとに外を読ませない設定では照会せず、
   「確かめていない」と書いて渡す

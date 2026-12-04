@@ -10,6 +10,8 @@
  *
  * 見る宣言（行の形で拾う。文法までは解かない。拾い過ぎは「消させない」側に倒れるので構わない）:
  *   広い      関数・クラス・型・メソッド（`foo(a) {` の形）・Python の def、字下げの無い const/let/var
+ *             （一つの文で並べた `a = 1, b = 2` と、分割代入の `{ a, b }`・`[c, d]` も）、Python のモジュールの代入
+ *             （`HOST, PORT = …`・`a = b = 1`、`if`・`try` の中の代入も）と class の中の代入（属性）。def の中の代入は拾わない
  *             → 同じファイルと、ほかの全部のファイルで探す
  *   モジュール Python の import で受けた名前（`from .util import helper`）。ほかのファイルが `from pkg import helper` で
  *             このモジュールから import できる（ruff の F401 がちょうど指す行）
@@ -63,6 +65,289 @@ const VAR_DECL = new RegExp(`^(\\s*)(export\\s+)?(?:declare\\s+)?(?:const|let|va
  */
 const METHOD_DECL = new RegExp(`^\\s+(?:(?:public|private|protected|static|readonly|async|override|get|set)\\s+)*#?(${ID})\\s*(?:<[^>()]*>)?\\s*\\(([^()'"\`]*)\\)\\s*(?::[^{=]*)?\\{\\s*$`);
 
+/** 宣言の文の始まり（字下げ（1）・export（2））。文の中身は `bindingNames` で読む */
+const VAR_STATEMENT = /^([ \t]*)(export[ \t]+)?(?:declare[ \t]+)?(?:const|let|var)[ \t]+/gm;
+const IDENT_AT = /^[A-Za-z_$][\w$]*/;
+const IDENT_ONLY = /^[A-Za-z_$][\w$]*$/;
+/** 宣言の名前の後ろに来てよい字（`a =`・`a: T`・`a!: T`・`a,`・`a;`・行の終わり） */
+const AFTER_BINDING = /^[ \t]*(?:[=:;,!\n]|$)/;
+/** 行の終わりでも文が続くと分かる、行末の字と次の行の頭の字 */
+const CONTINUES_AFTER = /[,=+\-*/%&|^!~?:<>.([{]$/;
+const CONTINUES_BEFORE = /^[,.?:=+\-*/%&|^<>]/;
+
+/**
+ * 文字列・注釈・括弧を飛ばしながら、深さ 0 の字を一つずつ渡す。`at(i, depth)` が数を返せば、そこで止める。
+ * `angle` が真の間は `<` `>` も括弧として数える（型の `Map<string, number>` の `,` で割らない）。
+ */
+function scan(text: string, from: number, at: (i: number, depth: number, angle: { on: boolean }) => number | undefined): number {
+  const stack: string[] = [];
+  const angle = { on: false };
+  let angles = 0;
+  for (let i = from; i < text.length; i += 1) {
+    const c = text[i]!;
+    const top = stack[stack.length - 1];
+    if (top === '`') {
+      if (c === '\\') { i += 1; continue; }
+      if (c === '`') stack.pop();
+      else if (c === '$' && text[i + 1] === '{') { stack.push('${'); i += 1; }
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      let e = i + 1;
+      while (e < text.length && text[e] !== c && text[e] !== '\n') e += text[e] === '\\' ? 2 : 1;
+      // 閉じない引用符は行の終わりまで。改行は次の回で渡す（文の終わりを見るため）
+      i = text[e] === '\n' ? e - 1 : e;
+      continue;
+    }
+    if (c === '`') { stack.push('`'); continue; }
+    if (c === '/' && text[i + 1] === '/') { while (i + 1 < text.length && text[i + 1] !== '\n') i += 1; continue; }
+    if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+    if (c === '(' || c === '[' || c === '{') { stack.push(c); continue; }
+    if (c === ')' || c === ']' || c === '}') {
+      if (stack.length === 0) { const r = at(i, -1, angle); if (r !== undefined) return r; continue; }
+      stack.pop();
+      continue;
+    }
+    if (stack.length > 0) continue;
+    if (angle.on && c === '<') { angles += 1; continue; }
+    if (angle.on && c === '>' && text[i - 1] !== '=') { if (angles > 0) angles -= 1; continue; }
+    if (!angle.on) angles = 0;
+    if (angles > 0) continue;
+    const r = at(i, 0, angle);
+    if (r !== undefined) return r;
+  }
+  return text.length;
+}
+
+/** 深さ 0 の `,` で割る（`{ a, b: { c } }` の中身を割るため） */
+function splitTop(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  scan(text, 0, (i, depth) => {
+    if (depth === 0 && text[i] === ',') { parts.push(text.slice(start, i)); start = i + 1; }
+    return undefined;
+  });
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** 深さ 0 で最初に出る字の位置（無ければ -1）。`=` は `==`・`=>`・`<=`・`>=`・`!=` を除く */
+function firstTop(text: string, ch: '=' | ':'): number {
+  let found = -1;
+  scan(text, 0, (i, depth) => {
+    if (depth !== 0 || text[i] !== ch) return undefined;
+    if (ch === '=' && (/[=>]/.test(text[i + 1] ?? '') || /[=!<>]/.test(text[i - 1] ?? ''))) return undefined;
+    found = i;
+    return text.length;
+  });
+  return found;
+}
+
+/** 分割代入の形（`{ a, b: c, d = 1, ...e }`・`[f, , g = 2, ...h]`）から、宣言される名前を取る */
+function patternNames(pattern: string): string[] {
+  const p = pattern.trim();
+  if (IDENT_ONLY.test(p)) return [p];
+  if (!/^[{[]/.test(p)) return [];
+  const object = p.startsWith('{');
+  const out: string[] = [];
+  for (const raw of splitTop(p.slice(1, -1))) {
+    let el = raw.trim();
+    if (el === '') continue;
+    if (el.startsWith('...')) { out.push(...patternNames(el.slice(3))); continue; }
+    if (object) {
+      const colon = firstTop(el, ':');
+      const eq = firstTop(el, '=');
+      if (colon >= 0 && (eq < 0 || colon < eq)) el = el.slice(colon + 1);
+    }
+    const eq = firstTop(el, '=');
+    out.push(...patternNames(eq >= 0 ? el.slice(0, eq) : el));
+  }
+  return out;
+}
+
+/**
+ * `const`・`let`・`var` の文（`from` は種類の語の後ろ）が宣言する名前。一つの文で並べた形（`a = 1, b = 2`）と、
+ * 分割代入（`{ a, b }`・`[c, d]`）も読み、行を越えて続く形（`export const {\n  a,\n} = x;`）も読む。
+ */
+export function bindingNames(text: string, from: number): string[] {
+  const out: string[] = [];
+  let i = from;
+  for (let guard = 0; guard < 1000 && i < text.length; guard += 1) {
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    // 名前か、分割代入の形
+    let end: number;
+    if (text[i] === '{' || text[i] === '[') {
+      end = scan(text, i + 1, (j, depth) => (depth < 0 ? j + 1 : undefined));
+    } else {
+      const m = text.slice(i).match(IDENT_AT);
+      if (!m) break;
+      end = i + m[0].length;
+    }
+    const binding = text.slice(i, end);
+    // `const enum E`・`let x of`（for の中）は、名前の後ろが宣言の形でないので拾わない
+    const newline = text.indexOf('\n', end);
+    if (!AFTER_BINDING.test(text.slice(end, newline < 0 ? undefined : newline + 1))) break;
+    out.push(...patternNames(binding));
+    // 型（`: Map<string, number>`）と初めの値を飛ばし、深さ 0 の `,`（次の宣言）か文の終わりまで進む
+    let inType = /^[ \t]*!?[ \t]*:/.test(text.slice(end));
+    let next = -1;
+    let stop = text.length;
+    scan(text, end, (j, depth, angle) => {
+      angle.on = inType;
+      if (depth < 0) { stop = j; return j; }
+      const c = text[j]!;
+      if (inType && c === '=' && text[j + 1] !== '>') { inType = false; angle.on = false; return undefined; }
+      if (c === ',') { next = j + 1; return j; }
+      if (c === ';') { stop = j; return j; }
+      if (c === '\n') {
+        // 行の終わりでも、行末か次の行の頭が続きの形（`=`・`,`・`.` など）なら同じ文
+        const before = text.slice(Math.max(end, text.lastIndexOf('\n', j - 1) + 1), j).replace(/(?:^|\s)\/\/[^\n]*$/, '').trimEnd();
+        const after = text.slice(j + 1, j + 200).trimStart();
+        if (CONTINUES_AFTER.test(before) || CONTINUES_BEFORE.test(after)) return undefined;
+        stop = j;
+        return j;
+      }
+      return undefined;
+    });
+    if (next < 0 || stop < next) break;
+    i = next;
+  }
+  return out;
+}
+
+/** 文の始まりごとに、字下げ・export の有無と宣言する名前。外へ出さない `require(` の受け口は除く（上で狭いとして拾う） */
+function varStatements(body: string): Array<{ indent: string; exported: boolean; names: string[] }> {
+  const out: Array<{ indent: string; exported: boolean; names: string[] }> = [];
+  for (const m of body.matchAll(VAR_STATEMENT)) {
+    const lineEnd = body.indexOf('\n', m.index!);
+    const line = body.slice(m.index!, lineEnd < 0 ? undefined : lineEnd);
+    if (!m[2] && /\brequire\(/.test(line)) continue;
+    out.push({ indent: m[1]!, exported: Boolean(m[2]), names: bindingNames(body, m.index! + m[0].length) });
+  }
+  return out;
+}
+
+/**
+ * Python の論理行。括弧の中・行末の `\`・文字列（三重引用符も）は一つの行につなぎ、文字列は `""` に、注釈は空に置き換える
+ * （文字列の中の `=`・`#`・字下げを読まないため）。字下げ（タブは 8 の倍数まで）と、深さ 0 の代入の `=` の位置を返す。
+ */
+function pythonLogicalLines(body: string): Array<{ indent: number; text: string; eqs: number[] }> {
+  const out: Array<{ indent: number; text: string; eqs: number[] }> = [];
+  const n = body.length;
+  let i = 0;
+  while (i < n) {
+    let indent = 0;
+    while (i < n && (body[i] === ' ' || body[i] === '\t')) {
+      indent = body[i] === '\t' ? (Math.floor(indent / 8) + 1) * 8 : indent + 1;
+      i += 1;
+    }
+    let text = '';
+    const eqs: number[] = [];
+    let depth = 0;
+    while (i < n) {
+      const c = body[i]!;
+      if (c === '#') { while (i < n && body[i] !== '\n') i += 1; continue; }
+      if (c === '"' || c === "'") {
+        const quote = body.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+        let e = i + quote.length;
+        while (e < n && !body.startsWith(quote, e) && (quote.length === 3 || body[e] !== '\n')) e += body[e] === '\\' ? 2 : 1;
+        // 閉じない一重の文字列は行の終わりまで（改行は次の回で見る）
+        i = body.startsWith(quote, e) ? e + quote.length : Math.min(e, n);
+        text += '""';
+        continue;
+      }
+      if (c === '\\' && body[i + 1] === '\n') { text += ' '; i += 2; continue; }
+      if (c === '\r') { i += 1; continue; }
+      if (c === '\n') {
+        i += 1;
+        if (depth > 0) { text += ' '; continue; }
+        break;
+      }
+      // `;` で並べた文（`import os; HOST = "h"`）は、同じ字下げの別の文
+      if (c === ';' && depth === 0) {
+        if (text.trim() !== '') out.push({ indent, text, eqs: [...eqs] });
+        text = '';
+        eqs.length = 0;
+        i += 1;
+        continue;
+      }
+      if ('([{'.includes(c)) depth += 1;
+      else if (')]}'.includes(c)) depth = Math.max(0, depth - 1);
+      else if (c === '=' && depth === 0 && body[i + 1] !== '=' && !/[=!<>:+\-*/%&|^@]/.test(body[i - 1] ?? '')) eqs.push(text.length);
+      text += c;
+      i += 1;
+    }
+    if (text.trim() !== '') out.push({ indent, text, eqs });
+  }
+  return out;
+}
+
+/** 一行に書いた複合文の頭（`if DEBUG: LEVEL = 1`・`else: LEVEL = 2`）。`:` より後ろが左辺（`else` を名前として拾わない） */
+const PY_COMPOUND = /^(?:if|elif|else|try|except|finally|with|for|while)\b/;
+
+/** 深さ 0 の `:` の位置（`x: dict[str, int]`・`if d[1:2]: X` の `[1:2]` は数えない） */
+function pythonColons(text: string): number[] {
+  const out: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i]!;
+    if ('([{'.includes(c)) depth += 1;
+    else if (')]}'.includes(c)) depth = Math.max(0, depth - 1);
+    else if (c === ':' && depth === 0) out.push(i);
+  }
+  return out;
+}
+
+/**
+ * Python のモジュールの名前になる代入の左辺（`HOST, PORT = …`・`a = b = 1`・`(x, *rest) = …`・`n: int = 1`）。
+ * 字下げの無い代入のほか、`if`・`try`・`with` などの中の代入（`if sys.platform == "win32":` の下の `PATH = …`）も
+ * モジュールの名前になる。class の中の代入はクラスの属性（`Conf.RETRIES`）として、ほかのファイルから使える。
+ * def の中の代入は、その関数の中の名前なので拾わない。
+ */
+export function pythonTargets(body: string): string[] {
+  const out: string[] = [];
+  /** 囲んでいる def・class（字下げと、def か） */
+  const blocks: Array<{ indent: number; fn: boolean }> = [];
+  for (const line of pythonLogicalLines(body)) {
+    while (blocks.length > 0 && blocks[blocks.length - 1]!.indent >= line.indent) blocks.pop();
+    const header = line.text.match(/^(?:async[ \t]+)?(def|class)\b/);
+    if (header) { blocks.push({ indent: line.indent, fn: header[1] === 'def' }); continue; }
+    if (blocks.some((b) => b.fn)) continue;
+    let start = 0;
+    for (const at of line.eqs) {
+      let target = line.text.slice(start, at).trim();
+      start = at + 1;
+      const colons = pythonColons(target);
+      // 一行の複合文（`if DEBUG: LEVEL = 1`）は `:` より後ろ、型を書いた形（`n: int`）は `:` より前
+      if (colons.length > 0) {
+        target = PY_COMPOUND.test(target) ? target.slice(colons[colons.length - 1]! + 1) : target.slice(0, colons[0]);
+      }
+      out.push(...pythonTargetNames(target));
+    }
+  }
+  return out;
+}
+
+/** 左辺の一つ（`a`・`a, b`・`(a, [b, *c])`）の名前。属性・添字（`x.y`・`d['k']`）は名前を作らない */
+function pythonTargetNames(target: string): string[] {
+  let t = target.trim().replace(/^\*\s*/, '');
+  if (/^[A-Za-z_]\w*$/.test(t)) return [t];
+  const parts: string[] = [];
+  let depth = 0;
+  let cur = '';
+  for (const c of t) {
+    if ('([{'.includes(c)) depth += 1;
+    if (')]}'.includes(c)) depth -= 1;
+    if (c === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  parts.push(cur);
+  if (parts.length > 1) return parts.flatMap((p) => (p.trim() === '' ? [] : pythonTargetNames(p)));
+  t = t.trim();
+  if (/^[([].*[)\]]$/s.test(t)) return pythonTargetNames(t.slice(1, -1));
+  return [];
+}
+
 /** import の受け口（`a, { b as c, type d }`・`* as e`）から名前を取る。 */
 function importNames(clause: string): string[] {
   return clause.replace(/[{}]/g, ',').split(',')
@@ -88,8 +373,9 @@ export function declarations(text: string, path: string): Map<string, DeclScope>
   if (extname(path).toLowerCase() === '.py') {
     for (const m of body.matchAll(/^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)/gm)) put(m[1], 'wide');
     for (const m of body.matchAll(/^[ \t]*class[ \t]+([A-Za-z_]\w*)/gm)) put(m[1], 'wide');
-    // 字下げの無い代入は、ほかのファイルから import できる
+    // 字下げの無い代入は、ほかのファイルから import できる（`HOST, PORT = …`・`a = b = 1` の左辺も）
     for (const m of body.matchAll(/^([A-Za-z_]\w*)[ \t]*(?::[^=\n]+)?=(?!=)/gm)) put(m[1], 'wide');
+    for (const name of pythonTargets(body)) put(name, 'wide');
     // `from x import a, b as c`（括弧で複数行に分けた形も）・`import a.b as c`。
     // import した名前は、ほかのファイルがこのモジュールから import できる（`pkg/__init__.py` の `from .util import helper` を
     // main.py が `from pkg import helper` で使う）。字下げのある import も、`try:`・`if TYPE_CHECKING:` の中ならモジュールの名前になる
@@ -134,6 +420,10 @@ export function declarations(text: string, path: string): Map<string, DeclScope>
     if (v) put(v[3], v[1] === '' || v[2] ? 'wide' : 'local');
     const method = line.match(METHOD_DECL);
     if (method && !method[2]!.includes('=>')) put(method[1], 'wide');
+  }
+  // 一つの文で並べた形（`export const a = 1, b = 2`）と分割代入（`export const { a, b } = obj`）。行の形では一つ目しか拾えない
+  for (const s of varStatements(body)) {
+    for (const name of s.names) put(name, s.indent === '' || s.exported ? 'wide' : 'local');
   }
   return out;
 }
@@ -199,6 +489,10 @@ export function exportsOf(text: string, path: string): Set<string> {
   // `export { a, b as c }`・`export { x as default }`・`export { default } from './y'`
   for (const m of body.matchAll(/^[ \t]*export[ \t]+(?:type[ \t]+)?\{([^}]*)\}/gm)) {
     for (const name of importNames(m[1]!)) out.add(name);
+  }
+  // `export const a = 1, b = 2`・`export const { a, b: c } = obj`・`export const [d, e] = pair`
+  for (const s of varStatements(body)) {
+    if (s.exported) for (const name of s.names) if (!NOT_NAMES.has(name)) out.add(name);
   }
   // `module.exports = …` は、まるごと default として受け取られる（`const a = require('./a')`）。中の鍵は名前でも使われる
   for (const m of body.matchAll(/^[ \t]*module\.exports[ \t]*=(?!=)[ \t]*/gm)) {

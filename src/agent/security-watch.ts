@@ -17,7 +17,7 @@
  * 外から返ってきた文がそのままモデルの指示として読まれる道を作らない。照会をやめる設定（外への道を閉じる・尋ねる）なら照会しない。
  */
 import { readFile, stat } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, posix } from 'node:path';
 import { workspaceFiles } from './tools/fs.ts';
 import { realSafeResolve } from './tools/paths.ts';
 import { decodeForReading } from './tools/decode.ts';
@@ -137,27 +137,92 @@ function withoutOptions(spec: string): string {
 }
 
 /**
+ * pip の requirements の行で使える選択肢（pip の `req_file.py` の SUPPORTED_OPTIONS と SUPPORTED_OPTIONS_REQ。版で増減するので、
+ * 24 と今の main の両方の名前）と、値を取るか。pip は行を optparse で読むので、長い名前は一つに決まる頭だけでも通り（`--extra=`）、
+ * 短い名前は値を続けて書ける（`-ihttps://…`）。一つの行に幾つも並べてよい
+ */
+const PIP_LONG: Record<string, boolean> = {
+  'index-url': true, 'extra-index-url': true, 'no-index': false, constraint: true, requirement: true, editable: true,
+  'find-links': true, 'no-binary': true, 'only-binary': true, 'prefer-binary': false, 'require-hashes': false,
+  'no-require-hashes': false, pre: false, 'all-releases': true, 'only-final': true, 'trusted-host': true, 'use-feature': true,
+  'global-option': true, hash: true, 'config-settings': true,
+};
+const PIP_SHORT: Record<string, string> = { i: 'index-url', c: 'constraint', r: 'requirement', e: 'editable', f: 'find-links' };
+
+/** 長い名前の頭から、pip の選択肢の名前を一つに決める。決まらなければ undefined（pip も読めずに止まる） */
+function pipLong(name: string): string | undefined {
+  if (name in PIP_LONG) return name;
+  const hits = Object.keys(PIP_LONG).filter((k) => k.startsWith(name));
+  return hits.length === 1 ? hits[0] : undefined;
+}
+
+/**
+ * requirements の選択肢の行を読む。公開の PyPI でない場所を指すか（`--index-url` が pypi.org 以外・`--extra-index-url`・`--no-index`・
+ * `--find-links`、読めない選択肢）と、取り込む先（`-r`・`-c`）を返す
+ */
+function pipOptions(line: string): { privateIndex: boolean; includes: string[] } {
+  const words = line.split(/\s+/).filter(Boolean).map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
+  let privateIndex = false;
+  const includes: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i]!;
+    let name: string | undefined;
+    let value: string | undefined;
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      name = pipLong(eq < 0 ? w.slice(2) : w.slice(2, eq));
+      if (eq >= 0) value = w.slice(eq + 1);
+    } else if (/^-[A-Za-z]/.test(w)) {
+      name = PIP_SHORT[w[1]!];
+      if (w.length > 2) value = w.slice(2).replace(/^=/, '');
+    } else {
+      continue; // 前の選択肢の値（下で飛ばし損ねたもの）
+    }
+    if (name === undefined) { privateIndex = true; continue; }
+    if (PIP_LONG[name] && value === undefined) { value = words[i + 1]; i += 1; }
+    if (name === 'requirement' || name === 'constraint') includes.push(value ?? '');
+    else if (name === 'index-url') {
+      const host = (() => { try { return new URL(value ?? '').hostname; } catch { return ''; } })();
+      if (!PYPI_HOSTS.has(host)) privateIndex = true;
+    } else if (name === 'extra-index-url' || name === 'no-index' || name === 'find-links') privateIndex = true;
+  }
+  return { privateIndex, includes };
+}
+
+export interface Requirements {
+  pinned: DependencyEntry[];
+  unpinned: string[];
+  /** このファイルだけを見て、照会に送らない数（pypi.org 以外を指すなら pinned の全部） */
+  withheld: number;
+  /** pypi.org 以外の場所を指す選択肢か、読めない選択肢がある */
+  privateIndex: boolean;
+  /** `-r`・`-c` で取り込むファイル（書いたままの道） */
+  includes: string[];
+}
+
+/**
  * requirements.txt から、`==` で版を決めた依存と、決めていない依存の名前を取る。
  *
  * pip-compile --generate-hashes の形（`requests==2.31.0 \` の後ろの行に `--hash=` が続く形、一行に `--hash=` を付けた形）も読む。
  * 行末の `\` は次の行へ続く（pip の requirements の書き方）。
  * 公開の PyPI でない場所を指す選択肢（`--index-url` が pypi.org 以外・`--extra-index-url`・`--no-index`・`--find-links`）があれば、
  * そのファイルの依存はどれが社内の物か分からないので、照会に送らず `withheld` に数える。
+ * pip の文書のとおり、これらの選択肢は pip install の一回の全体に効く（`-r` で取り込んだファイル・一緒に渡したファイルにも）。
+ * ファイルをまたぐ分は `inventoryDependencies` が `privateIndex` と `includes` で見る。
  */
-export function readRequirements(text: string, from: string): { pinned: DependencyEntry[]; unpinned: string[]; withheld: number } {
+export function readRequirements(text: string, from: string): Requirements {
   const pinned: DependencyEntry[] = [];
   const unpinned: string[] = [];
   let privateIndex = false;
+  const includes: string[] = [];
   // 行の続き（`\` で終わる行）をつなげてから、注釈を落とす
   const lines = text.replace(/\r\n/g, '\n').replace(/\\\n/g, ' ').split('\n');
   for (const raw of lines) {
     const line = raw.replace(/(^|\s)#.*$/, '').trim();
     if (line.startsWith('-')) {
-      const opt = line.match(/^(-i|--index-url|--extra-index-url|--no-index|-f|--find-links)(?:[\s=]+(\S+))?/);
-      if (opt) {
-        const host = (() => { try { return new URL(opt[2] ?? '').hostname; } catch { return ''; } })();
-        if (!((opt[1] === '-i' || opt[1] === '--index-url') && PYPI_HOSTS.has(host))) privateIndex = true;
-      }
+      const opts = pipOptions(line);
+      if (opts.privateIndex) privateIndex = true;
+      includes.push(...opts.includes);
       continue;
     }
     // 空行・URL や道で指すものは、名前と版の組にならない
@@ -170,8 +235,66 @@ export function readRequirements(text: string, from: string): { pinned: Dependen
       if (name) unpinned.push(`${normalizePyPi(name)}（${from}）`);
     }
   }
-  if (privateIndex) return { pinned: [], unpinned, withheld: pinned.length };
-  return { pinned, unpinned, withheld: 0 };
+  if (privateIndex) return { pinned: [], unpinned, withheld: pinned.length, privateIndex, includes };
+  return { pinned, unpinned, withheld: 0, privateIndex, includes };
+}
+
+/** 取り込みを辿る上限（ファイルの数）。超えたら、どこを指すか分からないので送らない側に倒す */
+const MAX_REQUIREMENT_FILES = 200;
+
+/**
+ * requirements のファイルを、一緒に pip install される組に分ける。`-r`・`-c` で取り込む・取り込まれる関係と、同じフォルダに
+ * 置いた関係（`pip install -r requirements.txt -r requirements-dev.txt` と一緒に渡すことが多い。私の推測）でつなぐ。
+ * 組のどれかが pypi.org 以外を指す・取り込む先を読めない（作業場の外・URL・`${VAR}`・無い）なら、組の全部を照会に送らない。
+ * 返すのは、送らないファイル（作業場からの道）の集まり。
+ */
+async function privateRequirementGroups(root: string, parsed: Map<string, Requirements>): Promise<Set<string>> {
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    let r = x;
+    while (parent.has(r) && parent.get(r) !== r) r = parent.get(r)!;
+    parent.set(x, r);
+    return r;
+  };
+  const join = (a: string, b: string): void => { parent.set(find(a), find(b)); };
+  const bad = new Set<string>();
+  const queue = [...parsed.keys()];
+  for (const rel of queue) find(rel);
+  while (queue.length > 0) {
+    const rel = queue.shift()!;
+    const r = parsed.get(rel)!;
+    if (r.privateIndex) bad.add(rel);
+    for (const inc of r.includes) {
+      const target = /^[a-z][\w+.-]*:\/\//i.test(inc) || inc.includes('${') || inc === '' || /^(?:[/\\]|[A-Za-z]:)/.test(inc)
+        ? undefined : posix.normalize(posix.join(posix.dirname(rel), inc.replace(/\\/g, '/')));
+      if (target === undefined || target === '..' || target.startsWith('../')) { bad.add(rel); continue; }
+      if (!parsed.has(target)) {
+        if (parsed.size >= MAX_REQUIREMENT_FILES) { bad.add(rel); continue; }
+        const abs = await realSafeResolve(root, target);
+        let text: string | undefined;
+        try {
+          if (abs) text = await readFile(abs, 'utf8');
+        } catch {
+          text = undefined;
+        }
+        if (text === undefined) { bad.add(rel); continue; }
+        parsed.set(target, readRequirements(text, target));
+        queue.push(target);
+      }
+      join(rel, target);
+    }
+  }
+  // 同じフォルダの requirements*.txt
+  const byDir = new Map<string, string>();
+  for (const rel of parsed.keys()) {
+    if (!REQUIREMENTS.test(basename(rel))) continue;
+    const dir = posix.dirname(rel);
+    const first = byDir.get(dir);
+    if (first === undefined) byDir.set(dir, rel);
+    else join(rel, first);
+  }
+  const badRoots = new Set([...bad].map(find));
+  return new Set([...parsed.keys()].filter((rel) => badRoots.has(find(rel))));
 }
 
 /** 作業場の依存を棚卸しする。同じ名前と版は一つにまとめる。読めない宣言ファイルは理由を残して先へ進む。 */
@@ -180,6 +303,9 @@ export async function inventoryDependencies(root: string, files?: string[]): Pro
   const listed = files ?? (await workspaceFiles(root)).files;
   const manifests = listed.filter((f) => basename(f) === LOCKFILE || REQUIREMENTS.test(basename(f)));
   const seen = new Set<string>();
+  /** 宣言ファイルごとの読んだ結果（requirements は、組を見てから送るかを決める） */
+  const read: Array<{ rel: string; got: DependencyEntry[] } | { rel: string; req: Requirements }> = [];
+  const parsed = new Map<string, Requirements>();
   for (const rel of manifests) {
     const abs = await realSafeResolve(root, rel);
     if (!abs) continue;
@@ -191,21 +317,36 @@ export async function inventoryDependencies(root: string, files?: string[]): Pro
       continue;
     }
     inv.manifests.push(rel);
-    let got: DependencyEntry[];
     try {
       if (basename(rel) === LOCKFILE) {
         const held = { count: 0 };
-        got = readLockfile(text, rel, held);
+        read.push({ rel, got: readLockfile(text, rel, held) });
         if (held.count > 0) inv.withheld.push(`${rel} の ${held.count} 件（取ってきた場所が ${NPM_REGISTRY_HOST} ではない・分からない）`);
       } else {
-        const r = readRequirements(text, rel);
-        got = r.pinned;
-        inv.unpinned.push(...r.unpinned);
-        if (r.withheld > 0) inv.withheld.push(`${rel} の ${r.withheld} 件（pypi.org 以外の場所を指している）`);
+        const req = readRequirements(text, rel);
+        parsed.set(rel, req);
+        read.push({ rel, req });
       }
     } catch (e) {
       inv.unreadable.push(`${rel}（${e instanceof Error ? e.message : String(e)}）`);
       continue;
+    }
+  }
+  // pip の選択肢は pip install の一回の全体に効くので、一緒に入れるファイルのどれかが pypi.org 以外を指せば、組の全部を送らない
+  const privateFiles = await privateRequirementGroups(root, parsed);
+  for (const entry of read) {
+    let got: DependencyEntry[];
+    if ('got' in entry) got = entry.got;
+    else {
+      const { rel, req } = entry;
+      inv.unpinned.push(...req.unpinned);
+      if (req.privateIndex) {
+        got = [];
+        if (req.withheld > 0) inv.withheld.push(`${rel} の ${req.withheld} 件（pypi.org 以外の場所を指している）`);
+      } else if (privateFiles.has(rel)) {
+        got = [];
+        if (req.pinned.length > 0) inv.withheld.push(`${rel} の ${req.pinned.length} 件（一緒に入れるファイル（-r で取り込む・取り込まれる、同じフォルダ）が pypi.org 以外の場所を指すか、取り込む先を読めない）`);
+      } else got = req.pinned;
     }
     for (const p of got) {
       const key = `${p.ecosystem}:${p.name}@${p.version}`;

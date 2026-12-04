@@ -8,7 +8,9 @@
  *
  * **通す形を並べ、ほかは断る。**通すのは、確かめの命令（試験・型・lint を、直さない形で）と、読むだけの命令。
  * `npm test`・`npm run lint` のような package.json の命令は、中身（pre・post も）を読んで確かめる（`"lint": "eslint --fix ."` はよくある）。
- * 中身は作業場が決めた命令なので、知らないツールは通し、知っている書き換えの形だけを断る。
+ * 中身は作業場が決めた命令なので、知らないツールは通し、知っている書き換えの形だけを断る。知らないツールでも `--fix`・`--write` は断り、
+ * package.json の命令を並べて走らせるツール（npm-run-all・run-s・run-p・concurrently・`node --run`）は並べた命令の中身も読む。
+ * 試験の期待値（スナップショット）を書き直す選択肢（`-u`・`--updateSnapshot`・`--update`）は、どちらの場でも断る。
  *
  * 守れないこと（止めたいのは、不注意で使われている物を消すこと。わざと抜け道を作るモデルを止める仕切りではない）:
  *   - 清掃員が書いた試験のファイルを、試験として走らせる（試験の中には何でも書ける）
@@ -42,6 +44,7 @@ export const WHY = {
   script: '確かめ（test・lint・typecheck など）ではない package.json の命令',
   ruff: '`--no-fix` の無い ruff check（設定の fix = true だと直してしまう。`ruff check --no-fix` で走らせる）',
   tsc: '`--noEmit` の無い tsc（ファイルを書き出す）',
+  snapshot: '試験の期待値（スナップショット）を書き直す選択肢（`-u`・`--updateSnapshot`・`--update` など。期待値を書き直すと、同じ結果になったかを確かめられない）',
 } as const;
 
 /** 書き出しても片付けの確かめを壊さない行き先（捨てる先と、作り直せる出力のフォルダ） */
@@ -193,6 +196,30 @@ function fixFlag(args: string[]): string | undefined {
     ? WHY.fix : undefined;
 }
 
+/**
+ * 試験の期待値（スナップショット・golden のファイル）を、今の結果で書き直す選択肢。片付けで振る舞いが変わって試験が落ちたとき、
+ * これで期待値を書き直すと「同じ試験を回して、前と同じ結果になった」が素通りになる。
+ *   jest `-u`・`--updateSnapshot`、vitest `-u`・`--update`、node `--test-update-snapshots`、bun・playwright・ava `--update-snapshots`、
+ *   deno の snapshot `--update`、syrupy `--snapshot-update`、pytest-regressions `--force-regen`・`--regen-all`、
+ *   inline-snapshot `--inline-snapshot=fix` など（report・short-report・disable は書かない）
+ */
+const SNAPSHOT_LONG = /^--(?:update|update-?snapshots?|test-update-snapshots|snapshot-update(?:-new-only)?|force-regen|regen-all)(?:=|$)/i;
+const INLINE_SNAPSHOT_READ = new Set(['report', 'short-report', 'disable']);
+
+/** `short` が真なら `-u`（`-ou` のようにまとめた形も）も見る。`-u` が別の意味のツール（`diff -u`・`python -u`）があるので、試験のツールにだけ当てる */
+function snapshotFlag(args: string[], short = false): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = norm(args[i]!);
+    if (SNAPSHOT_LONG.test(a)) return WHY.snapshot;
+    if (/^--inline-snapshot(?:=|$)/.test(a)) {
+      const value = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[i + 1] ?? '';
+      if (value.split(',').some((v) => !INLINE_SNAPSHOT_READ.has(v.trim()))) return WHY.snapshot;
+    }
+    if (short && /^-[A-Za-z]*u[A-Za-z]*$/.test(a)) return WHY.snapshot;
+  }
+  return undefined;
+}
+
 /** 報告を書き出す選択肢の行き先が、作り直せるフォルダか */
 function reportTo(args: string[], ...flags: string[]): string | undefined {
   return valuesOf(args, ...flags).some((v) => !harmless(v)) ? WHY.write : undefined;
@@ -221,13 +248,24 @@ function programOf(raw: string): { name: string; path: boolean } {
 const DANGEROUS_ENV = /^(?:LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES|BASH_ENV|ENV|PROMPT_COMMAND|GIT_EXTERNAL_DIFF|GIT_CONFIG_\w*|PYTHONSTARTUP|PERL5OPT|RUBYOPT)$/;
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
+/**
+ * 前に付ける値の設定のうち、ほかの所で決めた命令や場所へ切り替えるもの（npm の設定 `npm_config_prefix`・`npm_config_script_shell`、
+ * concurrently の選択肢 `CONCURRENTLY_TEARDOWN`）。中身を確かめられない
+ */
+const REDIRECTING_ENV = /^(?:npm_config_|CONCURRENTLY_)/i;
+/** 期待値を書き直させる値の設定（insta の `INSTA_UPDATE`・expect-test の `UPDATE_EXPECT` など。名前の形は私の推測で広めに取った） */
+const SNAPSHOT_ENV = /SNAPSHOT|^UPDATE_|_UPDATE$|GOLDEN|REGEN|^TRYBUILD$|BLESS/i;
+
 function envProblem(word: string, run: Run): string | undefined {
   const at = word.indexOf('=');
   const name = word.slice(0, at);
-  if (DANGEROUS_ENV.test(name)) return WHY.opaque;
+  if (DANGEROUS_ENV.test(name) || REDIRECTING_ENV.test(name)) return WHY.opaque;
+  if (SNAPSHOT_ENV.test(name)) return WHY.snapshot;
   if (name === 'NODE_OPTIONS') {
     const opts = word.slice(at + 1).split(/\s+/).filter(Boolean);
     if (hasFlag(opts, '-e', '--eval', '-p', '--print')) return WHY.inline;
+    const snapshot = snapshotFlag(opts);
+    if (snapshot) return snapshot;
     if (run.mode === 'own' && valuesOf(opts, '-r', '--require', '--import', '--loader', '--experimental-loader').some(pathLike)) return WHY.run;
   }
   return undefined;
@@ -264,11 +302,11 @@ const scriptNameOk = (n: string): boolean => SCRIPT_OK.test(n) && !SCRIPT_NG.tes
 const QUIET = new Set(['--silent', '-s', '-q', '--quiet', '--if-present', '--no-color', '--color', '--loglevel', '--reporter']);
 const QUIET_VALUED = new Set(['--loglevel', '--reporter']);
 /** 別の package.json の命令を走らせる選択肢 */
-const OTHER_PACKAGE = /^(?:--prefix|-C|--dir|--filter|-F|--workspace|-w|--workspaces|-r|--recursive|--cwd)(?:=|$)/;
+const OTHER_PACKAGE = /^(?:--prefix|-C|--dir|--filter|-F|--workspace|-w|--workspaces|-ws|-r|--recursive|--cwd)(?:=|$)/;
 
-/** 試験に渡す後ろの語に、書き換える選択肢が無いか（`npm test -- --fix`） */
+/** 試験に渡す後ろの語に、書き換える選択肢が無いか（`npm test -- --fix`・`npm test -- -u`。走るツールが分からないので `-u` も断る） */
 function passthrough(args: string[]): string | undefined {
-  return fixFlag(args);
+  return fixFlag(args) ?? snapshotFlag(args, true);
 }
 
 /** package.json の命令を一つ走らせる（`npm run x`・`pnpm x`）。名前と、後ろに渡す語を見る */
@@ -290,6 +328,9 @@ function packageManager(pm: string, args: string[], run: Run, depth: number): st
   const sub = args[k];
   const rest = args.slice(k + 1);
   if (sub === undefined) return pm === 'yarn' ? WHY.install : (run.mode === 'own' ? WHY.other : undefined);
+  // 作業場のほかの package.json の命令を走らせる（`yarn workspaces foreach -A run lint`・`yarn workspace web run lint`、
+  // pnpm の `recursive`。pnpm の文書の別名は `m`・`multi`・`recursive`・`-r`）
+  if ((pm === 'yarn' && (sub === 'workspace' || sub === 'workspaces')) || (pm === 'pnpm' && ['recursive', 'm', 'multi'].includes(sub))) return WHY.opaque;
   if (!['exec', 'x', 'dlx'].includes(sub)) {
     // `npm run x -w pkg`・`pnpm -r test` は別の package.json を走らせる。`--` より後ろ（`npm test -- -w 2`）は試験に渡す語なので見ない
     const end = rest.indexOf('--');
@@ -338,6 +379,7 @@ const NODE_VALUED = new Set([
   '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern', '--test-concurrency',
   '--test-timeout', '--test-shard', '--test-isolation', '--test-coverage-include', '--test-coverage-exclude', '--import',
   '--require', '-r', '--loader', '--experimental-loader', '--conditions', '-C', '--env-file', '--input-type', '--watch-path',
+  '--run',
 ]);
 
 /** node（tsx・ts-node も）: 走らせてよいのは試験のファイルだけ。文字列を走らせる形は、どの場でも断る */
@@ -355,6 +397,12 @@ function node(args: string[], run: Run): string | undefined {
       const [flag, attached] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined];
       const value = attached ?? (NODE_VALUED.has(flag) ? args[i + 1] ?? '' : undefined);
       if (attached === undefined && NODE_VALUED.has(flag)) i += 1;
+      // `node --run x`（Node 22 から）は package.json の命令を走らせる。npm run と同じく中身を読む。後ろの語はその命令に渡る
+      if (flag === '--run') {
+        if (run.mode === 'own' && !scriptNameOk(value ?? '')) return `${WHY.script}: ${value}`;
+        run.scripts.push({ name: value ?? '', cwd: run.cwd });
+        return passthrough(args.slice(i + 1));
+      }
       if (value !== undefined && run.mode === 'own') {
         if (['--import', '--require', '-r', '--loader', '--experimental-loader'].includes(flag) && pathLike(value)) return WHY.run;
         if (flag === '--test-reporter-destination' && !['stdout', 'stderr'].includes(value) && !harmless(value)) return WHY.write;
@@ -374,6 +422,8 @@ function node(args: string[], run: Run): string | undefined {
 }
 
 function bunTest(args: string[], run: Run): string | undefined {
+  const snapshot = snapshotFlag(args, true);
+  if (snapshot) return snapshot;
   if (run.mode === 'script') return undefined;
   // `./x.ts` のように道で渡すと、試験の名前でなくても走らせる
   const notTest = positionals(args).find((p) => (pathLike(p) || /[\\/]/.test(p)) && !testPath(p));
@@ -475,12 +525,15 @@ const CHECKERS: Record<string, Rule> = {
   biome: (a, run) => fixFlag(a) ?? (run.mode === 'own' && !['check', 'lint', 'format', 'ci', 'version'].includes(positionals(a)[0] ?? '') && !hasFlag(a, '--version') ? WHY.other : undefined),
   tsc,
   'vue-tsc': tsc,
-  jest: (a) => reportTo(a, '--outputFile'),
-  vitest: (a) => (a.some((x, i) => {
+  jest: (a) => snapshotFlag(a, true) ?? reportTo(a, '--outputFile', '--coverageDirectory'),
+  vitest: (a) => snapshotFlag(a, true) ?? (a.some((x, i) => {
     const f = norm(x);
     if (!/^--outputFile(?:\.\w+)?(?:=|$)/.test(f)) return false;
     return !harmless(f.includes('=') ? f.slice(f.indexOf('=') + 1) : a[i + 1] ?? '');
   }) ? WHY.write : undefined),
+  // 並べた形（通す命令）には入れない。package.json の命令の中で期待値を書き直す形だけを断る
+  playwright: (a, run) => snapshotFlag(a, true) ?? (run.mode === 'own' ? WHY.other : undefined),
+  ava: (a, run) => snapshotFlag(a, true) ?? (run.mode === 'own' ? WHY.other : undefined),
   mocha: (a, run) => {
     if (run.mode === 'script') return undefined;
     if (valuesOf(a, '-r', '--require').some(pathLike)) return WHY.run;
@@ -588,6 +641,8 @@ function cargo(args: string[], run: Run): string | undefined {
   const sub = positionals(args)[0] ?? '';
   const rest = args.slice(args.indexOf(sub) + 1);
   if (sub === 'fix') return WHY.fix;
+  // `cargo insta accept`・`cargo insta test --accept` は期待値を書き直す。どれが書かないかを並べていないので、まとめて断る
+  if (sub === 'insta') return WHY.snapshot;
   if (sub === 'fmt') return hasFlag(rest, '--check') ? undefined : WHY.fix;
   if (sub === 'clippy') return fixFlag(rest);
   if (['install', 'add', 'remove', 'rm', 'update', 'uninstall'].includes(sub)) return WHY.install;
@@ -602,6 +657,8 @@ function go(args: string[], run: Run): string | undefined {
   if (sub === 'generate') return WHY.inline;
   if (sub === 'get' || sub === 'install' || (sub === 'mod' && rest[0] !== 'graph' && rest[0] !== 'why' && rest[0] !== 'verify')) return WHY.install;
   if (sub === 'test') {
+    // golden のファイルを書き直す、試験の中で決めた旗（`go test ./... -update` がよくある形。私の推測で並べた）
+    if (rest.some((a) => /^--?(?:update|golden|regen|rewrite)(?:=|$)/i.test(norm(a)))) return WHY.snapshot;
     const out = rest.flatMap((a, i) => {
       const m = norm(a).match(/^--?(o|coverprofile|cpuprofile|memprofile|blockprofile|mutexprofile|trace|outputdir)(?:=(.*))?$/);
       return m ? [m[2] ?? rest[i + 1] ?? ''] : [];
@@ -619,13 +676,110 @@ function deno(args: string[], run: Run): string | undefined {
   if (sub === 'fmt') return hasFlag(rest, '--check') ? undefined : WHY.fix;
   if (sub === 'lint') return fixFlag(rest);
   if (sub === 'check' || sub === '--version' || sub === 'info') return undefined;
+  // `deno task x` は deno.json の命令を走らせる。中身を読んでいない
+  if (sub === 'task') return WHY.opaque;
   if (sub === 'test') {
+    // `deno test -- --update`・`deno test -u` は期待値を書き直す
+    const snapshot = snapshotFlag(rest, true);
+    if (snapshot) return snapshot;
     if (run.mode === 'script') return undefined;
     const notTest = positionals(rest).find((p) => !testPath(p));
     return notTest ? `${WHY.run}: ${notTest}` : undefined;
   }
   if (['install', 'add', 'remove', 'uninstall', 'outdated'].includes(sub)) return WHY.install;
   return run.mode === 'own' ? WHY.other : undefined;
+}
+
+/**
+ * ほかの所に書いた命令を走らせるツール。どれも中身を読んでいないので断る。
+ *   turbo・lerna・nx・rush・moon: 作業場のほかの package.json の命令。wireit: package.json の設定に書いた命令。
+ *   lint-staged・pre-commit・lefthook: 設定に書いた命令（lint-staged の文書の例は `eslint --fix`・`prettier --write`）。
+ *   make・just・task・gulp・grunt・rake・invoke・tox・nox・pdm・hatch: Makefile・justfile・Taskfile・gulpfile・tox.ini・
+ *   noxfile.py・pyproject.toml の命令。
+ * lint-staged の設定は lint-staged の README で確かめた。ほかは私の推測で並べた
+ */
+const TASK_RUNNERS = new Set([
+  'turbo', 'lerna', 'nx', 'wireit', 'rush', 'rushx', 'moon', 'lint-staged', 'pre-commit', 'lefthook', 'make', 'gmake', 'just', 'task',
+  'gulp', 'grunt', 'rake', 'invoke', 'inv', 'tox', 'nox', 'pdm', 'hatch',
+]);
+
+/**
+ * npm-run-all・run-s・run-p: 名前か形（`lint:*`）で package.json の命令を並べて走らせる。`"lint -- --fix"` のように
+ * 命令に語を付けた形と、`--` より後ろの語（`{1}`・`{@}`・`{*}` で命令に入る）も見る。
+ * 通す命令に並べていないので、清掃員が自分で書いた命令としては走らせない
+ */
+function npmRunAll(args: string[], run: Run): string | undefined {
+  if (run.mode === 'own') return WHY.other;
+  const end = args.indexOf('--');
+  const trailing = end < 0 ? [] : args.slice(end + 1);
+  const flagged = passthrough(trailing);
+  if (flagged) return flagged;
+  const head = end < 0 ? args : args.slice(0, end);
+  for (let i = 0; i < head.length; i += 1) {
+    const a = norm(head[i]!);
+    if (a.startsWith('-')) {
+      // 別の npm で走らせる
+      if (a === '--npm-path' || a.startsWith('--npm-path=')) return WHY.opaque;
+      if (a === '--max-parallel') i += 1;
+      continue;
+    }
+    const [pattern, ...rest] = head[i]!.trim().split(/\s+/);
+    const why = passthrough(rest);
+    if (why) return why;
+    if (pattern) run.scripts.push({ name: pattern, cwd: run.cwd });
+  }
+  return undefined;
+}
+
+/** concurrently の値を取る選択肢（`concurrently --help` の一覧と同じもの。`--teardown` は命令として読む） */
+const CONCURRENTLY_VALUED = new Set([
+  '-m', '--max-processes', '-n', '--names', '--name-separator', '-s', '--success', '--hide', '--show', '-ks', '--kill-signal',
+  '--kill-timeout', '-p', '--prefix', '-c', '--prefix-colors', '-l', '--prefix-length', '-t', '--timestamp-format',
+  '--restart-tries', '--restart-after', '--default-input-target',
+]);
+/** concurrently の短い書き方（`npm:lint`）。npm・pnpm・yarn・bun は `run`、node は `--run`、deno は `task` */
+const CONCURRENTLY_SHORTCUT: Record<string, string> = {
+  npm: 'npm run', pnpm: 'pnpm run', yarn: 'yarn run', bun: 'bun run', node: 'node --run', deno: 'deno task',
+};
+
+/**
+ * concurrently: 引用符で囲んだ語の一つずつが命令。`--` より後ろの語も命令になる（`-P` なら命令の中の `{1}`・`{@}` に入る語）。
+ * `--teardown` の値も終わりに走る命令。どれも同じ場の命令として読む
+ */
+function concurrently(args: string[], run: Run): string | undefined {
+  if (run.mode === 'own') return WHY.other;
+  const commands: string[] = [];
+  const end = args.indexOf('--');
+  // `-P` のときは命令の中の `{@}` に入る語（`jest {@}` に `-u`）。走るツールが分からないので `-u` も見る
+  const flagged = end < 0 ? undefined : passthrough(args.slice(end + 1));
+  if (flagged) return flagged;
+  let after = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = norm(args[i]!);
+    if (!after && a === '--') { after = true; continue; }
+    if (!after && a.startsWith('-') && a.length > 1) {
+      const [flag, attached] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined];
+      // 命令を読む殻を替える
+      if (flag === '--shell') return WHY.opaque;
+      if (flag === '--teardown') {
+        commands.push(attached ?? args[i + 1] ?? '');
+        if (attached === undefined) i += 1;
+        continue;
+      }
+      if (attached === undefined && CONCURRENTLY_VALUED.has(flag)) i += 1;
+      continue;
+    }
+    commands.push(args[i]!);
+  }
+  for (const raw of commands) {
+    // `npm:lint:*(!fix)` の除く形は外し、形に当たる命令を全部読む（多めに読む側に倒す）
+    const short = raw.trim().match(/^(npm|pnpm|yarn|bun|node|deno):(\S+)(.*)$/s);
+    const command = short ? `${CONCURRENTLY_SHORTCUT[short[1]!]} ${short[2]!.replace(/\(![^)]*\)/g, '')}${short[3]}` : raw;
+    const inner = analyze(command, 'script', run.cwd);
+    if (inner.why) return `concurrently の命令（${raw}）の中の、${inner.why}`;
+    run.scripts.push(...inner.scripts);
+  }
+  return undefined;
 }
 
 /** 一つの命令（区切りの間）を見る。包む語（`env`・`timeout`・`npx`）は外して、中の命令を見る */
@@ -673,6 +827,18 @@ function check(words: string[], run: Run, depth: number): string | undefined {
 
   // ファイルを道で指して走らせる（`./x.sh`・`scripts/fix.mjs`）。依存のフォルダの実行ファイル（`node_modules/.bin/eslint`）は名前で見る
   if (path && run.mode === 'own' && !testPath(raw)) return `${WHY.run}: ${raw}`;
+
+  // 知らないツールでも、書き換える選択肢（`next lint --fix`・`oxlint --fix`）と期待値を書き直す選択肢は断る。
+  // 読むだけの命令（`echo … --fix`・`grep -- --write`）の語は文字なので見ない
+  if (!READ_ONLY.has(name)) {
+    const flagged = fixFlag(args) ?? snapshotFlag(args);
+    if (flagged) return flagged;
+  }
+  // package.json の命令を名前や形で並べて走らせるツール。並べた命令の中身を読む
+  if (name === 'npm-run-all' || name === 'npm-run-all2' || name === 'run-s' || name === 'run-p') return npmRunAll(args, run);
+  if (name === 'concurrently' || name === 'conc') return concurrently(args, run);
+  // ほかの所（作業場のほかの package.json・ツールの設定）に書いた命令を走らせるツール。中身を読んでいない
+  if (TASK_RUNNERS.has(name)) return WHY.opaque;
 
   if (WRITERS.has(name)) {
     if (run.mode === 'script' && positionals(args).every(harmless)) return undefined;
@@ -798,15 +964,38 @@ export async function commandProblem(command: string, root: string): Promise<str
     const scripts = await readScripts(root, ref.cwd);
     if (scripts === 'unreadable') return `${WHY.opaque}: ${posix.join(ref.cwd, 'package.json')} を読めない`;
     if (!scripts) continue;
-    for (const name of [`pre${ref.name}`, ref.name, `post${ref.name}`]) {
-      const body = scripts[name];
-      const key = `${ref.cwd}\0${name}`;
-      if (typeof body !== 'string' || seen.has(key)) continue;
-      seen.add(key);
-      const inner = analyze(body, 'script', ref.cwd);
-      if (inner.why) return `package.json の ${name}（${body}）の中の、${inner.why}`;
-      queue.push(...inner.scripts.map((s) => ({ ...s, depth: ref.depth + 1 })));
+    for (const base of matchingScripts(ref.name, Object.keys(scripts))) {
+      for (const name of [`pre${base}`, base, `post${base}`]) {
+        const body = scripts[name];
+        const key = `${ref.cwd}\0${name}`;
+        if (typeof body !== 'string' || seen.has(key)) continue;
+        seen.add(key);
+        const inner = analyze(body, 'script', ref.cwd);
+        if (inner.why) return `package.json の ${name}（${body}）の中の、${inner.why}`;
+        queue.push(...inner.scripts.map((s) => ({ ...s, depth: ref.depth + 1 })));
+      }
     }
   }
   return undefined;
+}
+
+/**
+ * 走る命令の名前。形（npm-run-all・concurrently の `lint:*`・`build:**`、pnpm の `/^lint:.*$/`）なら、当たる名前を全部。
+ * `*` は `:` も越えて当てる（ツールより多めに読む側に倒す）。読めない正規表現なら全部の名前を読む
+ */
+export function matchingScripts(pattern: string, names: string[]): string[] {
+  if (pattern.length > 2 && pattern.startsWith('/') && pattern.endsWith('/')) {
+    try {
+      const re = new RegExp(pattern.slice(1, -1));
+      return names.filter((n) => re.test(n));
+    } catch {
+      return names;
+    }
+  }
+  const special = pattern.search(/[*?[\]{}()!@+|]/);
+  if (special < 0) return [pattern];
+  // `*`・`?` のほかの形（`{a,b}`・`[ab]`・`!(fix)`）は、その前までが同じ名前を全部読む（多めに読む）
+  if (/[[\]{}()!@+|]/.test(pattern)) return names.filter((n) => n.startsWith(pattern.slice(0, special)));
+  const re = new RegExp(`^${[...pattern].map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.^$\\/]/g, '\\$&'))).join('')}$`);
+  return names.filter((n) => re.test(n));
 }

@@ -156,6 +156,60 @@ describe('依存の棚卸し', () => {
     assert.deepEqual(pub.pinned.map((p) => p.name), ['requests']);
   });
 
+  test('**pip の選択肢は、頭だけの長い名前・続けて書いた短い名前・一つの行に並べた形でも読む**（pip は行を optparse で読む）', () => {
+    for (const line of [
+      '--extra=https://pypi.corp.example/simple', '-ihttps://pypi.corp.example/simple', '--pre --extra-index-url https://pypi.corp.example/simple',
+      '--index https://pypi.corp.example/simple', '--no-ind', '-f https://files.corp.example/wheels', '--use-pep517',
+    ]) {
+      const r = readRequirements(`${line}\ncorp-secret==1.0.0\n`, 'requirements.txt');
+      assert.deepEqual(r.pinned, [], `${line} のファイルの依存を送ろうとした`);
+      assert.equal(r.privateIndex, true, line);
+    }
+    for (const line of ['-i https://pypi.org/simple', '-ihttps://pypi.org/simple', '--index-url=https://pypi.org/simple', '--index https://pypi.org/simple', '--pre', '--require-hashes', '--trusted-host pypi.org']) {
+      const r = readRequirements(`${line}\nrequests==2.31.0\n`, 'requirements.txt');
+      assert.deepEqual(r.pinned.map((p) => p.name), ['requests'], `${line} のファイルの依存を送らない側に倒した`);
+    }
+    assert.deepEqual(readRequirements('-r base.txt\n-cconstraints.txt\n--requirement=dev/extra.txt\nrequests==2.31.0\n', 'requirements.txt').includes,
+      ['base.txt', 'constraints.txt', 'dev/extra.txt']);
+  });
+
+  test('**-r で取り込む・取り込まれるファイルが pypi.org 以外を指せば、そのファイルの依存も照会に送らない**（pip の選択肢は一回の pip install の全体に効く）', async () => {
+    const root = await workspace({
+      // 取り込まれる側が社内の場所を指す
+      'requirements.txt': '--extra-index-url https://pypi.corp.example/simple\nrequests==2.31.0\n',
+      'requirements-dev.txt': '-r requirements.txt\ncorp-test-utils==1.4.0\npytest==8.0.0\n',
+      // 取り込む側が社内の場所を指す（別のフォルダの、名前の形が requirements でないファイルを取り込む）
+      'svc/requirements-internal.txt': '--index-url https://pypi.corp.example/simple\n-r ../shared/base.txt\n',
+      'shared/base.txt': 'corp-base-lib==2.0.0\n',
+      'shared/requirements.txt': '-r base.txt\ncorp-shared==3.0.0\n',
+      // 取り込む先を読めない（無い・作業場の外）
+      'tools/requirements.txt': '-r missing.txt\ncorp-tools==1.0.0\n',
+      'ext/requirements.txt': '-r ../../outside/requirements.txt\ncorp-ext==1.0.0\n',
+      // 関係の無いフォルダの公開の依存は、今までどおり送る
+      'web/requirements.txt': 'flask==3.0.0\n',
+    });
+    const osv = fakeOsv((qs) => ({ results: qs.map(() => ({})) }));
+    const w = await watchSecurity(root, { osv: { fetchImpl: osv.fetchImpl } });
+    const sent = JSON.stringify(osv.sent.map((s) => s.body));
+    for (const secret of ['corp', 'pytest', 'requests']) assert.ok(!sent.includes(secret), `${secret} を外へ送った: ${sent}`);
+    assert.ok(sent.includes('flask'), `関係の無いフォルダの公開の依存まで送らなかった: ${sent}`);
+    const text = describeSecurityWatch(w);
+    assert.match(text, /requirements-dev\.txt の 2 件/);
+    assert.match(text, /shared\/requirements\.txt の 1 件/);
+    assert.match(text, /tools\/requirements\.txt の 1 件/);
+    assert.match(text, /ext\/requirements\.txt の 1 件/);
+  });
+
+  test('同じフォルダの requirements は一緒に入れることが多いので、どれかが pypi.org 以外を指せば組の全部を送らない', async () => {
+    const root = await workspace({
+      'requirements.txt': '--extra-index-url https://pypi.corp.example/simple\nrequests==2.31.0\n',
+      'requirements-docs.txt': 'corp-docs-theme==1.0.0\n',
+    });
+    const inv = await inventoryDependencies(root);
+    assert.deepEqual(inv.packages, [], JSON.stringify(inv.packages));
+    assert.ok(inv.withheld.some((l) => /requirements-docs\.txt の 1 件/.test(l)), inv.withheld.join(' / '));
+  });
+
   test('**公開の registry 以外から取った npm の依存は、名前も URL も照会に送らない**（社内の registry・git・tarball）', async () => {
     const v1 = JSON.stringify({
       lockfileVersion: 1,

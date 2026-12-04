@@ -18,7 +18,7 @@ import { tempDir } from './tmp.ts';
 import { editFileTool, writeFileTool } from '../src/agent/tools/fs.ts';
 import { RoleRegistry, toolsFor } from '../src/roles/registry.ts';
 import { BUILTIN_ROLES, janitor, librarian, worker } from '../src/roles/builtin.ts';
-import { declarations, exportsOf, starExports, commandRewrites } from '../src/agent/cleanup.ts';
+import { declarations, exportsOf, starExports, commandRewrites, commandProblem } from '../src/agent/cleanup.ts';
 import type { Tool, ToolContext } from '../src/agent/tools/types.ts';
 import type { Role } from '../src/roles/role.ts';
 
@@ -322,6 +322,59 @@ describe('清掃員は、外へ出している口を消さない', () => {
   });
 });
 
+describe('清掃員は、並べた宣言と分割代入の名前も見る', () => {
+  const refused = async (files: Record<string, string>, path: string, find: string, replace: string, name: RegExp): Promise<void> => {
+    const root = await workspace(files);
+    const r = await tool(janitor, 'edit_file').run({ path, find, replace }, ctxAt(root));
+    assert.equal(r.isError, true, `${find} を消すのを通した: ${r.content}`);
+    assert.match(r.content, name);
+    assert.equal(await readFile(join(root, path), 'utf8'), files[path], '断ったのに書いている');
+  };
+
+  test('**`export const { aa, bb } = obj` の行を消すのは、aa を使っている所があれば断る**', async () => {
+    await refused({ 'src/a.ts': 'export const { aa, bb } = obj;\nexport const cc = 1;\n', 'src/b.ts': "import { aa } from './a.ts';\nconsole.log(aa);\n" },
+      'src/a.ts', 'export const { aa, bb } = obj;\n', '', /aa: ほかのファイルでまだ使われています（src\/b\.ts:1/);
+  });
+
+  test('**`export const [first, second] = pair` の行を消すのは、second を使っている所があれば断る**', async () => {
+    await refused({ 'src/a.ts': 'export const [first, second] = pair;\nexport const cc = 1;\n', 'src/b.ts': "import { second } from './a.ts';\nconsole.log(second);\n" },
+      'src/a.ts', 'export const [first, second] = pair;\n', '', /second: ほかのファイルでまだ使われています/);
+  });
+
+  test('**`export const aa = 1, bb = 2` から bb を外すのは、bb を使っている所があれば断る**', async () => {
+    await refused({ 'src/a.ts': 'export const aa = 1, bb = 2;\n', 'src/b.ts': "import { bb } from './a.ts';\nconsole.log(bb);\n" },
+      'src/a.ts', 'export const aa = 1, bb = 2;', 'export const aa = 1;', /bb: ほかのファイルでまだ使われています（src\/b\.ts:1/);
+  });
+
+  test('**Python の `HOST, PORT = …` を消すのは、PORT を import している所があれば断る**', async () => {
+    await refused({ 'pkg/__init__.py': '', 'pkg/conf.py': 'HOST, PORT = "localhost", 8080\nDEBUG = False\n', 'main.py': 'from pkg.conf import PORT\nprint(PORT)\n' },
+      'pkg/conf.py', 'HOST, PORT = "localhost", 8080\n', '', /PORT: ほかのファイルでまだ使われています（main\.py:1/);
+    await refused({ 'conf.py': 'A = B = 1\n', 'main.py': 'from conf import B\n' }, 'conf.py', 'A = B = 1\n', '', /B: ほかのファイルでまだ使われています/);
+  });
+
+  test('**Python の if・try の中の代入と class の属性を消すのも、使っている所があれば断る**（モジュールの名前・属性になる）', async () => {
+    const conf = 'import sys\nif sys.platform == "win32":\n    DATA_DIR = "C:/data"\nelse:\n    DATA_DIR = "/var/data"\n';
+    await refused({ 'conf.py': conf, 'main.py': 'from conf import DATA_DIR\n' }, 'conf.py', conf.slice(conf.indexOf('if ')), '', /DATA_DIR: ほかのファイルでまだ使われています（main\.py:1/);
+    const cls = 'class Conf:\n    RETRIES = 3\n\n    def run(self):\n        return 1\n';
+    await refused({ 'conf.py': cls, 'main.py': 'from conf import Conf\nprint(Conf.RETRIES)\n' }, 'conf.py', '    RETRIES = 3\n', '', /RETRIES: ほかのファイルでまだ使われています（main\.py:2/);
+  });
+
+  test('並べた名前のうち、使われていないものだけを外すのは通す', async () => {
+    const root = await workspace({
+      'src/a.ts': 'export const { aa, bb } = obj;\nexport const cc = 1, dd = 2;\n', 'src/b.ts': "import { aa, cc } from './a.ts';\nconsole.log(aa, cc);\n",
+      'conf.py': 'HOST, PORT = "localhost", 8080\n', 'main.py': 'from conf import PORT\n',
+    });
+    const edit = tool(janitor, 'edit_file');
+    for (const [path, find, replace] of [
+      ['src/a.ts', '{ aa, bb }', '{ aa }'], ['src/a.ts', 'cc = 1, dd = 2', 'cc = 1'], ['conf.py', 'HOST, PORT = "localhost", 8080', 'PORT = 8080'],
+    ] as const) {
+      const r = await edit.run({ path, find, replace }, ctxAt(root));
+      assert.ok(!r.isError, `${find} → ${replace} を断った: ${r.content}`);
+    }
+    assert.equal(await readFile(join(root, 'src/a.ts'), 'utf8'), 'export const { aa } = obj;\nexport const cc = 1;\n');
+  });
+});
+
 describe('清掃員は、作業場の全部を探してから消す', () => {
   test('**build/ と . で始まるフォルダだけが使っている関数も、使われているとして消させない**', async () => {
     const root = await workspace({
@@ -457,6 +510,62 @@ describe('清掃員の命令', () => {
     await writeFile(join(root, 'package.json'), '{ 壊れている');
     assert.ok((await run.run({ command: 'npm test' }, ctxAt(root))).isError, '中身を読めない package.json の命令を通した');
   });
+
+  test('**試験の期待値（スナップショット）を書き直す選択肢は断る**（書き直すと、片付けの前と同じ結果かを確かめられない）', async () => {
+    const run = tool(janitor, 'run_command');
+    ran.length = 0;
+    const root = await workspace({ 'package.json': JSON.stringify({ scripts: { test: 'vitest run', 'test:unit': 'jest -u' } }) });
+    for (const command of [
+      'npx jest -u', 'npx jest --ci=false --updateSnapshot', 'npx vitest -u', 'npx vitest run --update', 'npm test -- -u',
+      'npm test -- --updateSnapshot', 'node --test --test-update-snapshots', 'bun test --update-snapshots', 'npx jest -ou',
+      'pytest --snapshot-update', 'pytest --force-regen', 'pytest --inline-snapshot=fix', 'deno test -A -- --update',
+      'INSTA_UPDATE=always cargo test', 'UPDATE_EXPECT=1 cargo test', 'NODE_OPTIONS=--test-update-snapshots npm test',
+      'go test ./... -update', 'cargo insta accept', 'npm run test:unit',
+    ]) {
+      const r = await run.run({ command }, ctxAt(root));
+      assert.equal(r.isError, true, `${command} を通した`);
+      assert.match(r.content, /期待値/, `${command} を断った理由が期待値ではない: ${r.content}`);
+    }
+    assert.deepEqual(ran, [], `断ったはずの命令が走った: ${ran.join(' / ')}`);
+    // 書き直さない形と、ほかの意味の -u（diff の形・Python の出力）は通す
+    for (const command of ['npx jest', 'npx jest --ci', 'npx vitest run', 'pytest --inline-snapshot=report', 'git diff -u', 'npm test']) {
+      const r = await run.run({ command }, ctxAt(root));
+      assert.ok(!r.isError, `${command} を断った: ${r.content}`);
+    }
+  });
+
+  test('**package.json の命令の中身では、知らないツールの --fix と、命令を並べて走らせるツールの中身も見る**', async () => {
+    const problem = async (scripts: Record<string, string>, command = 'npm run lint'): Promise<string | undefined> => {
+      const root = await workspace({ 'package.json': JSON.stringify({ scripts }) });
+      return commandProblem(command, root);
+    };
+    const fix = { 'lint:fix': 'eslint --fix .', 'lint:js': 'eslint .' };
+    for (const [scripts, command] of [
+      [{ lint: 'next lint --fix' }], [{ lint: 'oxlint --fix' }], [{ lint: 'tslint --fix -p .' }], [{ lint: 'markdownlint-cli2 --fix "**/*.md"' }],
+      [{ lint: 'run-s lint:*', ...fix }], [{ lint: 'npm-run-all lint:*', ...fix }], [{ lint: 'run-p --print-label "lint:**"', ...fix }],
+      [{ lint: 'run-s "lint:js -- --fix"', ...fix }], [{ lint: 'npm-run-all --npm-path ./bin/npm lint:js', ...fix }],
+      [{ lint: 'concurrently "eslint --fix ." "tsc"' }], [{ lint: "concurrently 'npm:lint:*(!js)'", ...fix }],
+      [{ lint: 'concurrently --teardown "rm -rf src" "tsc --noEmit"' }], [{ lint: 'concurrently -P "jest {@}" -- -u' }],
+      [{ lint: 'pnpm run "/^lint:.*/"', ...fix }], [{ lint: 'turbo run lint' }],
+      // ほかの所に書いた命令を走らせるツール（中身を読んでいない）
+      [{ lint: 'yarn workspaces foreach -A run lint' }], [{ lint: 'yarn workspace web run lint' }], [{ lint: 'pnpm recursive run lint' }],
+      [{ lint: 'npm run lint:js -ws', 'lint:js': 'eslint .' }], [{ lint: 'lint-staged' }], [{ lint: 'npx lint-staged' }],
+      [{ lint: 'pre-commit run --all-files' }], [{ lint: 'make lint' }], [{ lint: 'gulp lint' }], [{ lint: 'tox -e lint' }],
+      [{ test: 'eslint --fix .' }, 'node --run test'], [{ lint: 'node --run fix', fix: 'eslint --fix .' }],
+    ] as Array<[Record<string, string>, string?]>) {
+      assert.ok(await problem(scripts, command), `${JSON.stringify(scripts)} の ${command ?? 'npm run lint'} を通した`);
+    }
+    // 書き換えない中身なら通す
+    const ok = { 'lint:js': 'eslint .', 'lint:ts': 'tsc --noEmit' };
+    for (const scripts of [
+      { lint: 'next lint' }, { lint: 'run-s lint:*', ...ok }, { lint: 'npm-run-all --parallel lint:js lint:ts', ...ok },
+      { lint: 'concurrently "eslint ." "tsc --noEmit"' }, { lint: 'concurrently -n js,ts "npm:lint:*"', ...ok },
+    ] as Array<Record<string, string>>) {
+      assert.equal(await problem(scripts), undefined, `${JSON.stringify(scripts)} を断った`);
+    }
+    assert.equal(await problem({ test: 'eslint .' }, 'node --run test'), undefined, 'node --run test を断った');
+    assert.match(await problem({ lint: 'run-s lint:*', ...fix }) ?? '', /lint:fix/, '断った命令の名前を言っていない');
+  });
 });
 
 describe('宣言の拾い方', () => {
@@ -491,5 +600,91 @@ describe('宣言の拾い方', () => {
     const e = exportsOf("export function a() {}\nfunction b() {}\nexport { b as c };\nexport const d = 1;\n", 'm.ts');
     assert.deepEqual([...e].sort(), ['a', 'c', 'd']);
     assert.equal(exportsOf('def a():\n  pass\n', 'm.py').size, 0);
+  });
+
+  test('一つの文で並べた宣言と分割代入（行を越える形・型・初めの値の中の `,` も）', () => {
+    const text = [
+      'export const { aa, bb: renamed, cc = 1, dd: { ee }, ...ff } = obj;',
+      'export const [first, , second = 2, [third], ...rest] = pair;',
+      'export let m: Map<string, number> = new Map(), m2 = 3;',
+      'export const fn: (a: number, b: string) => void = () => {}, fn2 = { x: [1, 2] };',
+      "export const s1 = 'a,b', s2 = `x${[1, 2]}y`;",
+      'export const multi =',
+      '  1,',
+      '  multi2 = 2;',
+      'export const {',
+      '  ml1,',
+      '  ml2,',
+      '} = source;',
+      'export const asi = 1',
+      'call(notA, notB)',
+      'export const enum Color { Red }',
+      'function f() {',
+      '  const { inner1 } = x;',
+      '  for (const z of list) {}',
+      '}',
+    ].join('\n');
+    const names = ['aa', 'renamed', 'cc', 'ee', 'ff', 'first', 'second', 'third', 'rest', 'm', 'm2', 'fn', 'fn2', 's1', 's2', 'multi', 'multi2', 'ml1', 'ml2', 'asi'];
+    const d = declarations(text, 'm.ts');
+    for (const n of names) assert.equal(d.get(n), 'wide', n);
+    assert.equal(d.get('inner1'), 'local');
+    for (const n of ['bb', 'dd', 'notA', 'notB', 'string', 'number', 'enum', 'z', 'b']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
+    const e = exportsOf(text, 'm.ts');
+    for (const n of names) assert.ok(e.has(n), `${n} を外へ出している名前に数えていない`);
+    assert.equal(e.has('inner1'), false);
+  });
+
+  test('Python の左辺を並べた代入（`HOST, PORT = …`・`a = b = 1`・括弧・行の続き）', () => {
+    const d = declarations([
+      'HOST, PORT = "localhost", 8080',
+      'a = b = 1',
+      '(x, [y, *z]) = 1, (2, 3, 4)',
+      'n: dict[str, int] = {}',
+      'obj.attr, w = 1, 2',
+      'f = lambda q=1: q',
+      'u1, \\',
+      '  u2 = 1, 2',
+      'v += 1',
+      "s = 'k=v'",
+      'def g(k=1):',
+      '    local = 2',
+    ].join('\n'), 'm.py');
+    for (const n of ['HOST', 'PORT', 'a', 'b', 'x', 'y', 'z', 'n', 'w', 'f', 'u1', 'u2', 's', 'g']) assert.equal(d.get(n), 'wide', n);
+    for (const n of ['obj', 'attr', 'q', 'k', 'local', 'v']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
+  });
+
+  test('Python の if・try の中の代入はモジュールの名前、class の中の代入は属性、def の中の代入は拾わない', () => {
+    const d = declarations([
+      'import sys',
+      'if sys.platform == "win32":',
+      '    DEFAULT_PATH = "C:\\\\"',
+      'else:',
+      '    DEFAULT_PATH, SEP = "/", "/"',
+      'try:',
+      '\tTIMEOUT = int(env)',
+      'except ValueError:',
+      '\tTIMEOUT = 30',
+      'if DEBUG: LEVEL = 1',
+      'else: LEVEL2 = 2',
+      'import os; HOST2 = "h"; PORT2 = 1',
+      'class Conf:',
+      '    RETRIES = 3',
+      '    def run(self, opt=1):',
+      '        local_x = 1',
+      '        if local_x:',
+      '            local_y = 2',
+      '    LIMIT: int = 5',
+      'def f():',
+      '    inner = 1',
+      '    class Inner:',
+      '        ATTR = 1',
+      'HELP = """',
+      '    in_doc = 2',
+      '"""',
+      'AFTER = (1,',
+      '    2)',
+    ].join('\n'), 'm.py');
+    for (const n of ['DEFAULT_PATH', 'SEP', 'TIMEOUT', 'LEVEL', 'LEVEL2', 'HOST2', 'PORT2', 'RETRIES', 'LIMIT', 'HELP', 'AFTER']) assert.equal(d.get(n), 'wide', n);
+    for (const n of ['local_x', 'local_y', 'inner', 'ATTR', 'in_doc', 'opt', 'else', 'if', 'DEBUG']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
   });
 });
