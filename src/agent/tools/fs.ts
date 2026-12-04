@@ -313,6 +313,46 @@ export async function searchText(
   return out;
 }
 
+/** 作業場の全部のファイルと、見なかった所。 */
+export interface WorkspaceFiles {
+  /** 作業場からの相対パス（`/` 区切り） */
+  files: string[];
+  /** 見て回り切らなかった理由（ファイル数・深さの上限、中を見られないフォルダ）。全部見たなら undefined */
+  incomplete?: string;
+}
+
+/**
+ * 作業場のファイルを一覧する（list_files・search_text と同じ見て回り方で、.gitignore に書かれたものは見ない）。
+ *
+ * 機械が作業場全体を見る所（清掃員の守り・安全担当の見回り）が使う。見て回り方を別に書くと、.gitignore を見る／見ない、
+ * 打ち切りを言う／言わない、で片方だけずれる。**見なかった所は incomplete で言う**（全部見た結果として「無い」と言わない）。
+ *
+ * list_files・search_text が決め打ちで飛ばす所（`.` で始まるもの、`build`・`dist`・`target`・`.next`・`.venv`）も、ここでは降りる。
+ * .gitignore に無いなら作業場の一部で、`build/release.ts` や `.storybook/preview.ts` だけが使っている関数もある
+ * （飛ばしたまま incomplete にも入れずにいたので、清掃員がそれを「使われていない」として消せた）。
+ * 一覧に入れないのは次の三つだけで、どれも作業場のコードではない:
+ *   - `.git`（git の中身）と `node_modules`（入れた依存の中身。依存は安全担当が照会で見る）
+ *   - .gitignore に書かれたもの（そのリポジトリが「見なくていい」と書いたもの）
+ *   - リンク（辿ると作業場の外へ出る。中を指すリンクの先は、元の場所で見ている）
+ */
+export async function workspaceFiles(root: string): Promise<WorkspaceFiles> {
+  const abs = await realSafeResolve(root, '.');
+  if (!abs) return { files: [], incomplete: '作業場を開けません' };
+  const files: string[] = [];
+  const walked: Walked = { capped: false, everywhere: true };
+  try {
+    await walk(abs, root, files, 0, await ignoresFor(root, '.'), walked);
+  } catch (e) {
+    return { files, incomplete: `作業場を一覧できません（${describe(e)}）` };
+  }
+  const why = [
+    walked.capped ? `ファイルが多いので ${WALK_FILES} 個までしか見ていません` : '',
+    walked.deep ? `${WALK_DEPTH} 階より深い所は見ていません` : '',
+    walked.unreadableDirs ? `中を見られないフォルダが ${walked.unreadableDirs} 個あります` : '',
+  ].filter((s) => s !== '');
+  return why.length > 0 ? { files, incomplete: why.join('。') } : { files };
+}
+
 /**
  * 見せる 200 字を、当たった所を含むように切る。頭から切っていたので、長い行（縮めた JS など）では当たりが外に落ち、
  * 何に当たったのか見えなかった。切った側には … を付ける。
@@ -839,6 +879,11 @@ interface Walked {
   skipped?: string[];
   /** 辿らなかったリンクの数 */
   links?: number;
+  /**
+   * 決め打ちで飛ばす所（`.` で始まるもの、`dist`・`build` などの名前）も降りる。機械が作業場全体を確かめる所（`workspaceFiles`）が立てる。
+   * それでも `.git` と `node_modules` は降りない（作業場のコードではない）。.gitignore に書かれたものも見ない
+   */
+  everywhere?: boolean;
 }
 
 /**
@@ -874,8 +919,9 @@ async function walk(
     if (!isAbsent(e) && capped) capped.unreadableDirs = (capped.unreadableDirs ?? 0) + 1;
     return;
   }
+  const everywhere = capped?.everywhere === true;
   for (const e of entries) {
-    if (e.name.startsWith('.') && e.name !== '.github') {
+    if (e.name === '.git' || (!everywhere && e.name.startsWith('.') && e.name !== '.github')) {
       if (capped && e.name !== '.git') capped.dots = (capped.dots ?? 0) + 1;
       continue;
     }
@@ -885,7 +931,7 @@ async function walk(
     if (ign?.ignores(rel, e.isDirectory())) continue;
     // 決め打ちで飛ばす名前（`dist`・`build` など）は、.gitignore に無くても見ない（大きい）。ただし黙って落とさず、飛ばした所を数える
     // （`node_modules` と `.git` は説明に書いてあるので数えない）
-    if (SKIP_DIRS.has(e.name)) {
+    if (SKIP_DIRS.has(e.name) && (!everywhere || e.name === 'node_modules')) {
       if (capped && e.isDirectory() && e.name !== 'node_modules' && e.name !== '.git') (capped.skipped ??= []).push(rel);
       continue;
     }

@@ -8,6 +8,7 @@
 import type { Role, ToolAccess } from './role.ts';
 import { BUILTIN_ROLES } from './builtin.ts';
 import type { Tool } from '../agent/tools/types.ts';
+import { guardRemovals } from '../agent/cleanup.ts';
 
 export interface RoleOverride {
   id: string;
@@ -242,6 +243,8 @@ export class RoleRegistry {
       formerly: o.formerly ?? (inherits ? base?.formerly : undefined),
       succeededBy: o.succeededBy ?? (inherits ? base?.succeededBy : undefined),
       retired: o.retired ?? (inherits ? base?.retired : undefined),
+      // 守り（使われている物を消させない）は元の役職（extends の先）から受け継ぐ。設定からは外せない（気質を変えても、消し方の守りは残す）
+      ...(base?.removesOnlyUnused ? { removesOnlyUnused: true } : {}),
     };
     /*
      * 権限は決まった語の並びだけを受ける。文字列（`"read,write,network"`）で書くと、`includes` の部分一致で権限が付き、
@@ -283,5 +286,7 @@ export function toolsFor(
   for (const access of ['read', 'write', 'execute', 'network', 'mcp'] as const) {
     if (role.access.includes(access)) tools.push(...(pool[access] ?? []));
   }
-  return tools;
+  // 使われていない物だけを消す役職（清掃員）は、書くツールと命令を包む。配る所がここ一つなので、ここで包めば
+  // 段取り・合議・暇なときの考えごとのどの道で呼ばれても効く
+  return role.removesOnlyUnused ? tools.map(guardRemovals) : tools;
 }

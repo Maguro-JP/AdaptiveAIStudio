@@ -67,6 +67,16 @@ export interface Role {
 
   /** 引き継ぎ済みかどうか。名簿には残るが、新しい割り当ては行かない。 */
   retired?: boolean;
+
+  /**
+   * 消してよいのは、使われていないと検索で確かめた物だけ。
+   *
+   * 立てると、書き込みのツールを包み、**まだどこかで呼ばれている名前の宣言を消す書き込みを、書く前に断る**
+   * （`src/agent/cleanup.ts` の `guardRemovals`）。命令は、試験・型・lint を直さない形で確かめる命令と読むだけの命令だけを通し
+   * （`src/agent/cleanup-commands.ts`）、片付けは差分の見える edit_file / write_file に寄せる。清掃員（janitor）に立てる。
+   * 「消さないでください」と頼むのではなく、書く手前で止める。設定からは外せない（元の役職から受け継ぐ）。
+   */
+  removesOnlyUnused?: boolean;
 }
 
 /** 役職からシステムプロンプトを組み立てる。 */
