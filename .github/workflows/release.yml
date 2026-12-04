@@ -66,8 +66,12 @@ jobs:
             echo "go=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # 月の境目は UTC で数える（cron も UTC。00:23 UTC は JST の同じ日の 09:23 なので、月はずれない）
-          SINCE="$(date -u +%Y-%m)-01T00:00:00Z"
+          # 月の境目は日本時間で数える。日本時間の今月 1 日 00:00 を UTC に直す（前の日の 15:00Z）。
+          # UTC の月初にすると、日本時間 1 日 00:00〜09:00 に release/v* などで出した版を前の月に数え、
+          # その日の 09:23 の回が版をもう一つ上げる
+          NOW=$(date -u +%s)
+          JST_MONTH=$(date -u -d "@$((NOW + 9 * 3600))" +%Y-%m)
+          SINCE=$(date -u -d "${JST_MONTH}-01T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
           # 版の名前。タグの v1.2.3 と、release/v1.2.3 のブランチ（prepare が版を拾う形と同じ）。portable などは数えない
           VER='^(release/)?v[0-9]+[.][0-9]+[.][0-9]+$'
           # 版を組んでいる最中の回（release/v* のブランチ・タグ。この回を除く）があれば、終わるまで待つ。

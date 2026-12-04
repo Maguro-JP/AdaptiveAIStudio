@@ -328,6 +328,8 @@ describe('CI の使い方', () => {
     assert.match(check, /grep -q '\^success '[^\n]*then GO=false/, '成功した回があっても止めない');
     assert.match(check, /target_commitish/, '公開まで済んだかを Release で見ていない');
     assert.match(check, /grep -qxF "\$\{SHA\}"; then GO=false/, '公開まで済んで落ちた回で止めない');
+    // 止める行は、GO=true の後に置く。前に置くと GO=true が上書きして止まらない（並べ替え 1 行で外れる）
+    assertStopsAfterGo(check, ["grep -q '^success '", 'grep -qxF "${SHA}"; then GO=false']);
     // 止めたら、版を決める prepare も setup.exe の installer も回らない
     const prepare = jobs.find((j) => j.startsWith('prepare:'));
     assert.ok(prepare, 'prepare が無い');
@@ -366,10 +368,48 @@ describe('CI の使い方', () => {
     assert.ok(monthTags.includes('select(.tag_name | test(\\"${VER}\\"))'), '版の名前で絞っていない（portable なども数える）');
     // 今月の版が在れば、どこから出したものでも止める
     assert.match(check, /if \[ -n "\$\{MONTH_TAGS\}" \]; then GO=false; fi/, '今月の版が在っても止めない');
+    assertStopsAfterGo(check, ['if [ -n "${MONTH_TAGS}" ]; then GO=false; fi']);
     // 今月の schedule の回は、この回を除いて見る（下の待ち合わせにも同じ絞りがあるので、回の読み方そのものを見る）
     const runs = /RUNS=\$\(gh api [^\n]*\\\n[^\n]*\\\n[^\n]*\n/.exec(check)?.[0];
     assert.ok(runs, '今月の schedule の回を読んでいない（RUNS が無い）');
     assert.ok(runs.includes('select(.id != ${GITHUB_RUN_ID})'), 'この回自身を今月の回に数えている（いつも止まる）');
+  });
+
+  /*
+   * 「今月」は日本時間の月で数える。UTC の月初で数えていた間は、日本時間 1 日 00:00〜09:00 に
+   * release/v* などで出した版を前の月に数え、その日の 09:23 の回が版をもう一つ上げる形だった。
+   */
+  test('今月の版は日本時間の月で数える（日本時間 1 日 00:00〜09:00 に出した版も今月に入る）', sourceOnly, async () => {
+    const raw = (await readFile(join(installRoot(), '.github', 'workflows', 'release.yml'), 'utf8')).replace(/\r\n/g, '\n');
+    const check = ciJobs(raw).find((j) => j.startsWith('monthly-check:'));
+    assert.ok(check, '今月の分を見る段（monthly-check）が無い');
+    const lines = check.split('\n').map((l) => l.trim());
+    const since = lines.filter((l) => l.startsWith('SINCE='));
+    assert.equal(since.length, 1, `SINCE を決める行が ${since.length} 行ある`);
+    assert.equal(since[0], 'SINCE=$(date -u -d "${JST_MONTH}-01T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)',
+      '今月の始まりを日本時間の 1 日 00:00 にしていない');
+    assert.ok(lines.includes('NOW=$(date -u +%s)'), '今の時刻を読んでいない');
+    assert.ok(lines.includes('JST_MONTH=$(date -u -d "@$((NOW + 9 * 3600))" +%Y-%m)'), '日本時間の年月を出していない');
+    const at = (s: string): number => check.indexOf(s);
+    assert.ok(at('NOW=') < at('JST_MONTH=') && at('JST_MONTH=') < at('SINCE='), '使う前に決めていない');
+    // 書いてある 3 行を、時刻を決めて bash で動かす（Windows の bash は WSL のことがあるので、ほかの OS で）
+    if (process.platform === 'win32') return;
+    const run = (nowIso: string): Promise<string> => new Promise((ok, ng) => {
+      const script = [`NOW=$(date -u -d '${nowIso}' +%s)`,
+        lines.find((l) => l.startsWith('JST_MONTH='))!, since[0]!, 'printf %s "${SINCE}"'].join('\n');
+      execFile('bash', ['-ec', script], (e, out) => (e ? ng(e) : ok(String(out))));
+    });
+    // 日本時間 12 月 1 日 05:30 に出した版は 12 月に入る
+    assert.equal(await run('2026-11-30T20:30:00Z'), '2026-11-30T15:00:00Z');
+    assert.equal(await run('2026-12-01T00:23:00Z'), '2026-11-30T15:00:00Z');
+    assert.equal(await run('2026-12-03T00:23:00Z'), '2026-11-30T15:00:00Z');
+    // 日本時間 11 月 30 日 23:59 は 11 月
+    assert.equal(await run('2026-11-30T14:59:00Z'), '2026-10-31T15:00:00Z');
+    // 年をまたぐ
+    assert.equal(await run('2026-12-31T15:00:00Z'), '2026-12-31T15:00:00Z');
+    // Release の公開日時との比べ（文字列の大小）が効く形（Z 付きの同じ書き方）
+    assert.ok('2026-11-30T20:30:00Z' >= (await run('2026-12-01T00:23:00Z')), '日本時間 1 日 05:30 に出した版を今月に数えない');
+    assert.ok(!('2026-11-30T14:59:59Z' >= (await run('2026-12-01T00:23:00Z'))), '前の月に出した版を今月に数える');
   });
 
   /*
@@ -444,6 +484,33 @@ describe('CI の使い方', () => {
       '手元で組む installer.mjs が GPU 用を入れていない');
   });
 });
+
+/**
+ * monthly-check の GO の並びを見る。GO=true の代入は 1 回だけで、止める行（GO=false）は全部その後ろ、
+ * 答えを書く行（go=${GO}）は全部の後ろ。止める行を GO=true の前へ 1 行動かすと、上書きされて止まらない。
+ */
+function assertStopsAfterGo(check: string, stops: string[]): void {
+  const at = (s: string): number => check.indexOf(s);
+  assert.equal(check.split('GO=true').length - 1, 1, 'GO=true の代入が 1 回でない');
+  const go = at('GO=true');
+  const out = at('echo "go=${GO}"');
+  assert.ok(out > go, 'GO を決める前に答えを書いている');
+  // 書いてある GO=false の全部
+  let i = check.indexOf('GO=false');
+  let n = 0;
+  while (i >= 0) {
+    n += 1;
+    assert.ok(i > go, `GO=false の ${n} 個目が GO=true より前にある（上書きされて止まらない）`);
+    assert.ok(i < out, `GO=false の ${n} 個目が答えを書いた後にある（効かない）`);
+    i = check.indexOf('GO=false', i + 1);
+  }
+  assert.ok(n >= 3, `止める行が ${n} 個しか無い`);
+  for (const s of stops) {
+    const p = at(s);
+    assert.ok(p >= 0, `止める行が無い: ${s}`);
+    assert.ok(p > go && p < out, `止める行が GO=true と答えの間に無い: ${s}`);
+  }
+}
 
 /**
  * `ci.yml` を仕事ごとに切る。
