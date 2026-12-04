@@ -622,6 +622,9 @@ describe('答えの文を書く頼み・どう直すかを訊く頼みは、フ�
       // 引いた文の中の語は、後ろに頼む形の文があっても数えない。文ごとに分けて見る（対）
       '次の文を要約して: v2 でログインを追加した。要約は 3 行で書いて', '次の文を要約して: ログインを追加したこと。',
       '以下の文章を要約して:\nバグを修正した\n機能を追加した', '次の文を要約して: v2 で README.md に説明を追加した。',
+      // 引いた文の最初の文は、頼む形で終わっていても引いた文（メールや依頼文に返事を書く・要約する頼み）
+      '次のメールに返事を書いて: 明日までに資料を修正してください。', '以下のメールを要約して: 資料を修正してください。',
+      '次のメールに返事を書いて:\n明日までに資料を直してください。よろしくお願いします。',
     ]) assert.equal(asksToChange(t), false, t);
   });
 
@@ -647,6 +650,20 @@ describe('答えの文を書く頼み・どう直すかを訊く頼みは、フ�
       assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '引いた文のあとの保存の指示を、引いた文と一緒に捨てている');
       const last = r.events.at(-1);
       assert.equal(last?.type === 'finished' && last.reason, 'noProgress', `書いていないのに済んだとした: ${JSON.stringify(last)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('**「次のメールに返事を書いて: …してください。」の返事の文は、押し戻さずに済んだとする**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `承知しました。資料を修正しました。\n${DONE_MARK}\n` },
+      { text: `承知しました。資料を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true, '次のメールに返事を書いて: 明日までに資料を修正してください。');
+    try {
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '返事を書く頼みの答えを、引いた文の頼みと取り違えて押し戻している');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `正しい返事を失敗扱いにした: ${JSON.stringify(last)}`);
       assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
     } finally { await r.close(); }
   });
