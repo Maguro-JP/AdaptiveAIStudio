@@ -16,7 +16,7 @@
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { reportEnd } from './not-checked.mjs';
@@ -25,6 +25,7 @@ import { treeMoved } from './pushed-tree.mjs';
 import { findBrowser } from './find-browser.mjs';
 import { installHooks } from './hooks.mjs';
 import { startFakeGithub } from './fake-github.mjs';
+import { prepareSweepHome } from './sweep-home.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,61 +80,13 @@ async function sweep() {
   // 終わるときに消す（途中の抜け道が多いので、終わり際にまとめて。消していなかったので、回すたびに aas-check- が溜まった）
   process.on('exit', () => { rmSync(home, { recursive: true, force: true }); });
   /*
-   * **使い込んだ状態を作ってから押す。**
-   *
-   * ここはまっさらな置き場で立ち上げていたので、溜まってから出る崩れが
-   * 一度も再現しなかった。実際に「戻す」の一覧が 30 件並んで横の並びを占領し、
-   * その下の「会話」と「作業場」が画面の外へ出た。押せないので、機能が
-   * 在っても無いのと同じになる。**利用者が先に見つけた。**
-   *
-   * 溜まるものは、溜めた状態で押す。
+   * 使い込んだ状態（戻り先 30 件・会話 3 件）を作り、モデルを取りに行かない設定を書く。
+   * 中身と理由は `scripts/sweep-home.mjs`（試験 `test/sweep-home.test.ts` も同じものを作って見る）。
    */
-  const undoDir = join(home, 'undo');
-  mkdirSync(undoDir, { recursive: true });
-  /*
-   * 戻り先は作業場の根を持ち、画面は今の作業場のものだけを出す。根を持たせないと一覧は空になり、
-   * 30 件を溜めたつもりで空の一覧を押して通る。画面と同じ決め方で根を求め、溜めた分が見えることを先に確かめる。
-   */
-  const { defaultWorkRoot } = await import('../src/core/home.ts');
-  const { UndoStore, rootKey } = await import('../src/core/undo.ts');
-  const savedHome = process.env.AAS_HOME;
-  process.env.AAS_HOME = home;
-  const workRoot = defaultWorkRoot(root);
-  if (savedHome === undefined) delete process.env.AAS_HOME; else process.env.AAS_HOME = savedHome;
-  for (let i = 0; i < 30; i += 1) {
-    const id = `u-check-${i}`;
-    writeFileSync(join(undoDir, `${id}.json`), JSON.stringify({
-      id,
-      at: Date.now() - i * 60_000,
-      request: `src/a.txt を書き換えて（テストのために作ったもの ${i}）`,
-      paths: ['src/a.txt'],
-      files: [{ path: 'src/a.txt', content: '' }],
-      root: rootKey(workRoot),
-    }));
-  }
-  const seen = (await new UndoStore(workRoot, undoDir).list()).length;
-  if (seen !== 30) {
-    console.error(`溜めた戻り先が一覧に出ていません（${seen} / 30）。sweep で「戻す」の一覧を確かめられません`);
+  const { config, undoSeen } = await prepareSweepHome(root, home);
+  if (undoSeen !== 30) {
+    console.error(`溜めた戻り先が一覧に出ていません（${undoSeen} / 30）。sweep で「戻す」の一覧を確かめられません`);
     return 1;
-  }
-  /*
-   * 会話も溜めておく。
-   *
-   * ここまで、押して回るときの一覧は**必ず空**だった。空の一覧では
-   * 「開く」も「消す」も押す相手がいないので、**素通りしていた。**
-   * 実際に「会話が消せない」「新規で会話が開けない」不具合が残っていた。
-   * その二つを、こちらでは一度も押していなかったことになる。
-   */
-  const convDir = join(home, 'conversations');
-  mkdirSync(convDir, { recursive: true });
-  for (let i = 0; i < 3; i += 1) {
-    const id = `c20260101-00000${i}-000${i}`;
-    const at = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
-    writeFileSync(join(convDir, `${id}.jsonl`), [
-      JSON.stringify({ t: 'meta', id, title: `テストのために作った会話 ${i}`, createdAt: at }),
-      JSON.stringify({ t: 'msg', at, m: { role: 'user', content: `確かめ ${i}` } }),
-      JSON.stringify({ t: 'msg', at, m: { role: 'assistant', content: `はい ${i}` } }),
-    ].join('\n') + '\n');
   }
 
   // 画面で GitHub を繋ぐと、押した答えを返すために一度名乗りに行く。本物へ出ないよう、手元の偽の GitHub に向ける
@@ -148,7 +101,7 @@ async function sweep() {
     env: {
       ...process.env,
       AAS_HOME: home,
-      AAS_CONFIG: join(home, 'aas.config.json'),
+      AAS_CONFIG: config,
       AAS_UI_PORT: String(port),
       // 画面を開かない。開けても、この場では見る人がいない。
       AAS_UI_NO_OPEN: '1',

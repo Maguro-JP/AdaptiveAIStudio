@@ -105,6 +105,22 @@ const check = async (name, fn) => {
   }
 };
 
+/*
+ * **--no-model で回すなら、モデルが無いことを先に（と最後に）確かめる。**
+ *
+ * 本体はモデルが一つも無いと、起こしたときに推奨のモデルを自分から取りに行く。配布元へ繋がる機械では
+ * 押している途中に取り終わり、「送ると断る」「まだ話せません」の確かめが、モデルの在る画面を押して落ちた
+ * （2026-12-02。落ちた理由の文からは、前提が崩れたことが読めなかった）。前提が崩れたら、そう言う。
+ * 起こす側は設定 `runtime.autoFetch: false` で起こす（`scripts/sweep-home.mjs`）。
+ */
+const noModelHolds = (when) => check(`モデルを置いていない前提（${when}）`, async () => {
+  const m = await p.evaluate(() => fetch('/api/models').then((r) => r.json()));
+  const have = (m.installed ?? []).map((x) => x.ref);
+  if (have.length > 0) throw new Error(`モデルが在る: ${have.join(', ')}（保存先 ${m.modelsDir}）`);
+  if (m.fetching) throw new Error(`モデルを取りに行っている（${m.fetching.id}・${m.fetching.state}）。起こす側で runtime.autoFetch を false にする`);
+});
+if (noModel) await noModelHolds('はじめ');
+
 // 横の板：畳んで、開き直せるか
 await check('板を畳む', async () => {
   await p.locator('#sideToggle').click();
@@ -2166,6 +2182,7 @@ await check('状態が読めなくても、画面は止まらない', async () =
   if ((await notes()).includes('状態を読めませんでした')) throw new Error('読めるようになっても、読めなかった知らせが残っている');
 });
 
+if (noModel) await noModelHolds('おわり');
 if (shot) await p.screenshot({ path: shot, fullPage: false });
 await b.close();
 console.log(bad.length === 0 ? '見つかった不具合: なし' : `見つかった不具合 ${bad.length} 件:\n- ${bad.join('\n- ')}`);
