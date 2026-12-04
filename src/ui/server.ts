@@ -11,8 +11,10 @@
  * 素の HTML と ES モジュールなら、組み立ての手順すら要らない。
  */
 import { ABILITY_DEFAULT, ABILITY_IDS, ABILITY_LABEL, abilityOn, isAbilityId } from '../core/abilities.ts';
-import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type EscalateAnswer } from '../core/network-provider.ts';
+import { fetchLiveWithRetry, innerCandidates, isNetworkModel, type CodingAnswer, type EscalateAnswer } from '../core/network-provider.ts';
 import { markSuits, namedSlowNote, pickLargeModel, suitsHere } from '../runtime/large-model.ts';
+import { codingFitness } from '../runtime/coding-fitness.ts';
+import { codingLine, codingMode, pickCodingModel, type CodingPick } from '../runtime/coding-model.ts';
 import { how } from '../cli/how.ts';
 import { placeKey } from '../memory/memory.ts';
 import { proposalHere, actionRequest } from '../agent/proposals.ts';
@@ -34,7 +36,7 @@ import { revertLines, type RevertPick } from '../agent/hunks.ts';
 import { buildCompletionInput, cleanCompletion } from '../core/completion.ts';
 import { writeEnvValue } from '../core/env.ts';
 import { canRun } from '../core/which.ts';
-import { saveAbility, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
+import { saveAbility, saveCoding, saveEscalate, saveExtensionEnabled, saveLocation, saveBlocksDirection, saveMcpServer, saveWorkRoot, savedWorkRoot } from './settings.ts';
 import { extensionById, extensionDataDir, extensionEnabled, extensionForPath, listExtensions, offPanelKinds } from '../extensions/registry.ts';
 import { IdeaService, IdeasError } from '../extensions/ideas/service.ts';
 import { autoThemes } from '../extensions/ideas/themes.ts';
@@ -233,6 +235,8 @@ export interface UiServerOptions {
 export type UiEvent =
   /** 記録の一行。seq は本体が振る（過去分の取り直しと、届いた分を重ねないため）。 */
   | { type: 'log'; level: 'info' | 'warn' | 'error'; text: string; seq?: number; at?: string }
+  /** 回している間の進み（何トークン目か）。本文が出ない間も届く。画面の「動いています」の横に出す。 */
+  | { type: 'progress'; tokens: number }
   | { type: 'report'; state: 'running' | 'done' | 'failed' }
   | { type: 'plan'; items: unknown[] }
   | { type: 'stateChanged' }
@@ -797,8 +801,12 @@ export class UiServer {
       journals: await this.journals(),
       approve: (req, meta) => this.#ask(req, meta),
       onLog: (level, text) => this.broadcast({ type: 'log', level, text }),
+      // 回している間の進み。待ちの長いモデル（SSD から読む）でも、止まっていないことが数で分かる
+      onProgress: (tokens) => this.broadcast({ type: 'progress', tokens }),
       // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
       escalate: (inner) => this.#escalateTarget(inner),
+      // コードの作業に使うモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
+      coding: (inner, about) => this.#codingAnswer(inner, about),
       // 足しの力の入り切り。訊かれるたびに今の設定を読む（画面で切り替えたら、次の頼みから効く）
       abilities: () => this.#opts.config.abilities,
       /*
@@ -1914,6 +1922,8 @@ export class UiServer {
         // この PC に合うか（速いメモリに丸ごと入る）と、合うものの中でいちばん大きいものの勧め（DECISIONS 2026-11-28）
         installed: markSuits(await Promise.all(installed.map(async (m) => ({
           ref: m.ref, sizeBytes: m.sizeBytes,
+          // コードの作業がまともに通るか（測った数字が在るものだけ。無ければ「測っていない」。docs/CODING.md）
+          coding: codingFitness(m.ref).line,
           ...(usesGguf(runtime.id) ? { path: join(dir, m.ref) } : {}),
           ...(placing ? await this.#placementFor(dir, m.ref, m.sizeBytes, backend, installed.map((x) => x.ref)) : {}),
         }))), (m) => m.sizeBytes ?? 0),
@@ -1928,6 +1938,7 @@ export class UiServer {
         fetching: this.#fetching ?? null,
         catalog: markSuits(AVAILABLE_MODELS.map((m) => ({
           id: m.id, note: m.note, approxGB: m.approxGB,
+          coding: codingFitness(m.id).line,
           ...(machine ? (() => {
             const bytes = m.facts?.bytes ?? m.approxGB * 1024 ** 3;
             // もう手元に在るものは、ディスクの空きを数えない
@@ -2271,6 +2282,37 @@ export class UiServer {
     }
 
     /*
+     * コードの作業に使うモデル（docs/CODING.md）。GET は今の選び方と、いまコードの作業をどのモデルで行うか（この PC での具合つき）。
+     * PUT は { choice }（auto おまかせ・off 使わない・置いてあるモデルの名前）。保存したら、いま動いている設定にも入れる（次の頼みから効く）。
+     */
+    if (path === '/api/coding' && (req.method === 'GET' || req.method === 'PUT')) {
+      const runtime = await this.#localRuntime();
+      const models = await runtime.list().catch(() => []);
+      if (req.method === 'PUT') {
+        const body = (await readBody(req) ?? {}) as { choice?: unknown };
+        const choice = typeof body.choice === 'string' ? body.choice : '';
+        if (choice !== 'auto' && choice !== 'off' && !models.some((m) => m.ref === choice)) {
+          return send(res, 400, { error: 'choice（auto・off・置いてあるモデルの名前）が要ります' });
+        }
+        await saveCoding(choice);
+        if (choice === 'auto') delete this.#opts.config.coding;
+        else this.#opts.config.coding = choice === 'off' ? { enabled: false } : { model: choice };
+      }
+      const cfg = this.#opts.config.coding;
+      const mode = codingMode(cfg);
+      const got = await this.#codingTarget(innerCandidates(this.#session?.candidates ?? [])).catch((e: unknown) => ({
+        pick: { state: 'keep', why: `調べられませんでした（${e instanceof Error ? e.message : String(e)}）` } as CodingPick, current: undefined as string | undefined,
+      }));
+      return send(res, 200, {
+        choice: mode === 'named' ? cfg!.model : mode,
+        models: models.map((m) => m.ref),
+        state: got.pick.state,
+        ...(got.pick.state === 'ready' ? { model: got.pick.ref, fit: got.pick.fit ?? '' } : {}),
+        line: codingLine(got.pick, got.current),
+      });
+    }
+
+    /*
      * 足しの力（答えの形を縛る・長い文の区切り読み・批評）の入り切り。GET は今の状態、PUT は { id, enabled } で 1 つ切り替える。
      * 批評は、いま批評に使える大きいモデルが在るか（無ければ理由）も返す。
      */
@@ -2458,6 +2500,8 @@ export class UiServer {
       // 「終了」は必ず効く。作業中なら、承認待ちを拒否で解き、作業と子の処理を止めてから終わる
       // （作業中に 409 で断ると、承認待ちのまま終われなかった。記録の書き出しは stop() が行う）
       const busy = (session && this.#busyNow(session)) || this.#prep > 0 || this.#queue.length > 0;
+      // 誰が終了を頼んだかを記録に残す（作業の途中で本体が止まったとき、画面からか・別のプログラムからかを後から言えるように）
+      this.broadcast({ type: 'log', level: 'info', text: `終了を頼まれました（${String(req.headers['user-agent'] ?? '名乗りなし').slice(0, 80)}）` });
       if (busy) {
         this.#cancelAll();
         this.broadcast({ type: 'log', level: 'warn', text: '作業中の依頼を止めて終了します' });
@@ -3604,6 +3648,8 @@ export class UiServer {
     const read = (async () => ({
       gguf: markSuits(await Promise.all((await listGguf(liveDir)).map(async (m, _i, all) => ({
         ...m,
+        // コードの作業がまともに通るか（測った数字が在るものだけ。無ければ「測っていない」）
+        coding: codingFitness(m.ref).line,
         // 絶対の道。画面で開く・コピーするため。
         path: join(liveDir, m.ref),
         // どう置いても入らないときだけ付く（メモリより大きいだけなら、SSD から読む計画になる）。計画は `plan` に一行で
@@ -4149,6 +4195,52 @@ export class UiServer {
     const read = parsePolish(out, asked);
     await ideas.setPolished(read.texts);
     return { cards: await ideas.cards(Object.keys(read.texts)), ...(read.best ? { best: read.best } : {}) };
+  }
+
+  /**
+   * コードの作業を、どのモデルで行うか（docs/CODING.md）。選ぶのは `pickCodingModel`、動くか・具合は置き方の計画（`planHere`）。
+   * 返すのは、選んだ結果と、いま会話に使っているモデル（設定の画面の 1 行に使う）。
+   */
+  async #codingTarget(inner: readonly string[], about?: { narrow?: boolean }): Promise<{ pick: CodingPick; current: string | undefined; provider: string }> {
+    const cfg = this.#opts.config.coding;
+    const head = inner[0];
+    const cut = head ? head.indexOf(':') : -1;
+    const provider = cut > 0 ? head!.slice(0, cut) : 'inproc';
+    if (codingMode(cfg) === 'off') return { pick: { state: 'off' }, current: cut > 0 ? head!.slice(cut + 1) : this.#opts.config.runtime?.model, provider };
+    const runtime = await this.#localRuntime();
+    if (runtime.id !== 'inproc') return { pick: { state: 'keep', why: 'この中で読む動かし方（inproc）のときだけ、コードの作業に別のモデルを使えます' }, current: undefined, provider };
+    const models = await runtime.list();
+    const backend = this.#lastBackend;
+    const current = (cut > 0 ? head!.slice(cut + 1) : undefined) ?? this.#opts.config.runtime?.model ?? runtime.loaded()[0]
+      ?? await this.#modelToRead(models, backend);
+    const dir = this.#opts.config.runtime?.modelsDir ?? modelsDir();
+    const pick = await pickCodingModel({
+      models,
+      ...(current ? { current } : {}),
+      ...(cfg ? { config: cfg } : {}),
+      chatNamed: Boolean(this.#opts.config.runtime?.model),
+      ...(about?.narrow ? { narrow: true } : {}),
+      // 測った段（数字の在るモデルだけ。docs/CODING.md）
+      tier: (ref) => codingFitness(ref).tier,
+      plan: async (m) => {
+        if (!(await looksLikeGguf(modelPath(dir, m.ref)))) return { possible: false };
+        const { plan } = await planHere({
+          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
+          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+        });
+        return { possible: plan.possible, fit: plan.fit };
+      },
+    });
+    return { pick, current, provider };
+  }
+
+  /** ネットワークの送り口に返す形にする。 */
+  async #codingAnswer(inner: readonly string[], about?: { narrow?: boolean }): Promise<CodingAnswer> {
+    const { pick, provider } = await this.#codingTarget(inner, about);
+    if (pick.state === 'off') return { state: 'off' };
+    if (pick.state === 'keep') return { state: 'keep' };
+    if (pick.state === 'none') return { state: 'none', why: pick.why };
+    return { state: 'ready', candidate: `${provider}:${pick.ref}`, label: pick.ref, ...(pick.fit === 'ssd' ? { fromSsd: true } : {}) };
   }
 
   async #escalateTarget(inner: readonly string[], evenIfOff = false): Promise<EscalateAnswer> {

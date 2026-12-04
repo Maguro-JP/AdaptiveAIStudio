@@ -320,6 +320,20 @@ export async function saveEscalate(enabled: boolean): Promise<string> {
   });
 }
 
+/**
+ * コードの作業に使うモデルを設定に書く（`coding`）。`auto`（おまかせ）は書いてあるものを消す。
+ * `off`（使わない）は `enabled: false`、ほかはモデルの名前（指名）。
+ */
+export async function saveCoding(choice: string): Promise<string> {
+  return editConfig((current, at) => {
+    const next: Record<string, unknown> = { ...current };
+    if (choice === 'auto') delete next.coding;
+    else if (choice === 'off') next.coding = { enabled: false };
+    else next.coding = { model: choice };
+    return { next, result: at };
+  });
+}
+
 /** 足しの力の入り切りを設定に書く（`abilities.<id>`）。既定と同じなら書いてあるものを消す。 */
 export async function saveAbility(id: AbilityId, enabled: boolean): Promise<string> {
   return editConfig((current, at) => {

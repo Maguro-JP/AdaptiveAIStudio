@@ -822,3 +822,174 @@ describe('頭の BOM と、行の途中の本物の出現', () => {
     assert.equal(got.text, 'X\n  * a\n  * b\n');
   });
 });
+
+/**
+ * read_file は行の頭に「番号とタブ」を付けて返す。小さいモデルはそれを find にそのまま写す
+ * （物差しの 4B: code-read-and-add で落ちた 3 回とも `11\t  get(id) {` の形で「見つかりません」を繰り返した。docs/CODING.md）。
+ */
+describe('read_file の行番号ごと写した find', () => {
+  const STORE = 'function createStore() {\n  const items = new Map();\n  return {\n    get(id) {\n      return items.get(id) ?? null;\n    },\n  };\n}\n';
+
+  test('**find の全部の行に行番号が付いていたら、外して当て、外したことを言う**（replace の行の番号も外す）', async () => {
+    const { root } = await fixture(STORE, 'store.js');
+    const r = await editFileTool.run({
+      path: 'store.js',
+      find: '4\t    get(id) {\n5\t      return items.get(id) ?? null;\n6\t    },',
+      replace: '4\t    get(id) {\n5\t      return items.get(id) ?? null;\n6\t    },\n    list() {\n      return [...items.values()];\n    },',
+    }, await ctxAt(root));
+    assert.notEqual(r.isError, true, r.content);
+    assert.match(r.content, /行番号.*外して当てました/);
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'),
+      'function createStore() {\n  const items = new Map();\n  return {\n    get(id) {\n      return items.get(id) ?? null;\n    },\n    list() {\n      return [...items.values()];\n    },\n  };\n}\n');
+  });
+
+  test('番号の付いていない行が混ざった find は外さない（対。見つからないと言う）', async () => {
+    const { root } = await fixture(STORE, 'store.js');
+    const r = await editFileTool.run({
+      path: 'store.js', find: '4\t    get(id) {\n      return items.get(id) ?? null;', replace: 'x',
+    }, await ctxAt(root));
+    assert.equal(r.isError, true, '番号の付いていない行が混ざった find を、外して当てた');
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'), STORE);
+  });
+
+  test('中身そのものが「番号とタブ」で始まる行（TSV）は、そのまま当てる（対）', () => {
+    const tsv = '1\tapple\n2\tbanana\n';
+    const got = applyEdit(tsv, '2\tbanana', '2\tcherry', false);
+    assert.equal(got.hits, 1);
+    assert.equal(got.text, '1\tapple\n2\tcherry\n');
+    assert.notEqual(got.how, 'numbered');
+    assert.notEqual(got.numbered, true);
+  });
+
+  /*
+   * 番号を外したあとの当て直しが両端で当たったのに、どう当てたかを番号の側で上書きしていたので、「渡された find の真ん中は、
+   * ファイルの中身と違っていました」が消え、find に無い行（validate(x)）まで消えたことを言わなかった
+   */
+  test('**外したうえで両端で当てたら、両方を言う**（真ん中が違っていたことを消さない）', async () => {
+    const { root } = await fixture('function a() {\n  const x = 1;\n  validate(x);\n  return x;\n}\n', 'a.js');
+    const r = await editFileTool.run({
+      path: 'a.js',
+      find: '1\tfunction a() {\n2\t  const x = 2;\n3\t  return x;\n4\t}',
+      replace: '1\tfunction a() {\n2\t  return 3;\n3\t}',
+    }, await ctxAt(root));
+    assert.notEqual(r.isError, true, r.content);
+    assert.match(r.content, /真ん中は、ファイルの中身と違っていました/, `両端で当てたことが消えた: ${r.content}`);
+    assert.match(r.content, /行番号.*外して当てました/, `番号を外したことが消えた: ${r.content}`);
+    // 番号を付けない同じ find と、同じ形で当てる（番号の有無で、当て方が変わらない）
+    const plain = applyEdit('function a() {\n  const x = 1;\n  validate(x);\n  return x;\n}\n',
+      'function a() {\n  const x = 2;\n  return x;\n}', 'function a() {\n  return 3;\n}', false);
+    assert.equal(await readFile(join(root, 'a.js'), 'utf8'), plain.text);
+    assert.equal(plain.how, 'anchor');
+  });
+
+  test('外したうえで字下げを合わせて当てたら、両方を言う', async () => {
+    const { root } = await fixture(STORE, 'store.js');
+    const r = await editFileTool.run({
+      path: 'store.js', find: '4\t      get(id) {', replace: '4\t      get(key) {',
+    }, await ctxAt(root));
+    assert.notEqual(r.isError, true, r.content);
+    assert.match(r.content, /字下げか行末の空白が違っていた/, r.content);
+    assert.match(r.content, /行番号.*外して当てました/, r.content);
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'), STORE.replace('get(id) {', 'get(key) {'));
+  });
+
+  test('並べた直しの 1 つ目を両端で、2 つ目を字下げで当てたら、両方を言う（上書きしない）', async () => {
+    const { root } = await fixture('function a() {\n  const x = 1;\n  validate(x);\n  return x;\n}\nfunction b() {\n  return 2;\n}\n', 'a.js');
+    const r = await editFileTool.run({
+      path: 'a.js',
+      edits: [
+        { find: 'function a() {\n  const x = 2;\n  return x;\n}', replace: 'function a() {\n  return 3;\n}' },
+        { find: '    return 2;', replace: '    return 4;' },
+      ],
+    }, await ctxAt(root));
+    assert.notEqual(r.isError, true, r.content);
+    assert.match(r.content, /真ん中は、ファイルの中身と違っていました/, `1 つ目の当て方が消えた: ${r.content}`);
+    assert.match(r.content, /字下げか行末の空白が違っていた/, r.content);
+  });
+
+  /*
+   * 番号を外してファイルのどこにでも当てていたので、中身の行が「数字とタブ」で始まるファイルで、どの行にも当たらない find の
+   * 番号を外した残りが別の行の途中に当たり、その行を書き換えていた（直す前は「見つかりません」）
+   */
+  test('**TSV で、どの行にも当たらない find（`3\\tbanana`）は、番号を外して別の行に当てない**', async () => {
+    const { root } = await fixture('1\tapple\n2\tbanana\n', 'ids.tsv');
+    const r = await editFileTool.run({ path: 'ids.tsv', find: '3\tbanana', replace: '3\tcherry' }, await ctxAt(root));
+    assert.equal(r.isError, true, `番号を外して別の行に当てた: ${r.content}`);
+    assert.match(r.content, /見つかりません/);
+    assert.equal(await readFile(join(root, 'ids.tsv'), 'utf8'), '1\tapple\n2\tbanana\n');
+    for (const find of ['1\tbanana', '2\tapple', '1\tapple\n3\tbanana']) {
+      const got = applyEdit('1\tapple\n2\tbanana\n', find, 'x', false);
+      assert.equal(got.hits, 0, `番号が指す行と違う所に当てた: ${JSON.stringify(find)} → ${JSON.stringify(got.text)}`);
+    }
+  });
+
+  test('TSV を read_file の番号ごと写した find（番号が 2 段）は、1 段だけ外して、その行に当てる（対）', () => {
+    const tsv = '1\tapple\n2\tbanana\n3\tcherry\n';
+    const two = applyEdit(tsv, '2\t2\tbanana', '2\t2\tmango', false);
+    assert.equal(two.text, '1\tapple\n2\tmango\n3\tcherry\n');
+    assert.equal(two.numbered, true);
+    // replace を中身だけ（1 段）で書いてきたら、中身の番号は外さない
+    const one = applyEdit(tsv, '2\t2\tbanana', '2\tmango', false);
+    assert.equal(one.text, '1\tapple\n2\tmango\n3\tcherry\n', `中身の番号まで外した: ${JSON.stringify(one.text)}`);
+  });
+
+  test('番号が read_file の形で並んでいない・指す行と違う find は外さない（対。見つからないと言う）', () => {
+    // 番号が飛んでいる
+    assert.equal(applyEdit(STORE, '4\t    get(id) {\n9\t      return items.get(id) ?? null;', 'x', false).hits, 0);
+    // 番号が指す行（3 行目は `  return {`）と中身が違う（古い番号）
+    assert.equal(applyEdit(STORE, '3\t    get(id) {\n4\t      return items.get(id) ?? null;', 'x', false).hits, 0);
+    // 指す行は合っている（対）
+    assert.equal(applyEdit(STORE, '4\t    get(id) {\n5\t      return items.get(id) ?? null;', 'x', false).hits, 1);
+  });
+
+  test('同じ形の塊が 2 つあっても、番号が指す方に当てる', () => {
+    const before = 'x\ny\nx\ny\n';
+    const got = applyEdit(before, '3\tx\n4\ty', '3\tX\n4\tY', false);
+    assert.equal(got.hits, 1, `番号が指す所の外まで数えた: ${got.hits}`);
+    assert.equal(got.text, 'x\ny\nX\nY\n');
+    // 前の塊を指したときも、すぐ後ろ（両端で当てる道が許す 2 行の中）の同じ形を数えない
+    const front = applyEdit(before, '1\tx\n2\ty', '1\tX\n2\tY', false);
+    assert.equal(front.hits, 1, `番号が指す前の塊のすぐ後ろまで数えた: ${front.hits}`);
+    assert.equal(front.text, 'X\nY\nx\ny\n');
+  });
+
+  test('**番号の指す所が合わなければ、少し後ろの同じ形には当てない**（番号が指していない行を書き換えない）', () => {
+    // 2 行目は x だが 3 行目は z。find の `x\ny` は 4〜5 行目に在るが、番号は 2〜3 行目を指している
+    const before = 'a\nx\nz\nx\ny\n';
+    const got = applyEdit(before, '2\tx\n3\ty', '2\tX\n3\tY', false);
+    assert.equal(got.hits, 0, `番号が指していない所に当てた: ${JSON.stringify(got.text)}`);
+    assert.equal(got.text, before);
+  });
+
+  test('前に空行の付いた find でも、最初の中身の行を番号の指す行と比べる（1 行ずれた所に当てない）', () => {
+    // find の 2 行目（番号 3）は x を指すが、ファイルの 3 行目は y。字下げを見ない道は空行を落として探すので、2 行目の x に 1 行ずれて当たりうる
+    const before = 'a\nx\ny\nz\n';
+    const got = applyEdit(before, '\n3\tx\n4\ty', '\n3\tX\n4\tY', false);
+    assert.equal(got.hits, 0, `番号の指す行と違う所に当てた: ${JSON.stringify(got.text)}`);
+    // 番号の指す行が合っていれば当てる（対）
+    const fit = applyEdit('a\nb\nx\ny\n', '\n3\tx\n4\ty', '\n3\tX\n4\tY', false);
+    assert.equal(fit.hits, 1);
+    assert.equal(fit.text, 'a\nb\nX\nY\n');
+  });
+
+  test('番号の指す行から始まる塊だけを両端で当てる（すぐ後ろに同じ頭の塊があっても、そちらを数えない）', () => {
+    // 真ん中の `q;` はファイルに無い。番号の付かない find なら、1 行目と 4 行目のどちらからも両端で当たるので決まらない（対）
+    const before = 'f() {\n  b;\n}\nf() {\n  b;\n}\n';
+    const plain = applyEdit(before, 'f() {\n  q;\n  b;\n}', 'G', false);
+    assert.equal(plain.hits, 2, `対の前提が崩れた: ${plain.hits}`);
+    const got = applyEdit(before, '1\tf() {\n2\t  q;\n3\t  b;\n4\t}', '1\tG', false);
+    assert.equal(got.hits, 1, `番号の指す行の外から始まる塊まで数えた: ${got.hits}`);
+    assert.equal(got.how, 'anchor');
+    assert.equal(got.text, 'G\nf() {\n  b;\n}\n');
+  });
+
+  test('外したあとの当て直しで、中身の番号をもう一段外さない', () => {
+    // 1 段外した `3\tx\n4\ty` は当たらない。もう一段外すと、中身の番号（3・4）を行番号と読んで別の行（x と y）を書き換える。
+    // 落ちるのは、番号を外してどこにでも当て、外したあとも外し続ける形（9c3f76b）。番号の指す行の中だけで探す今の形では、
+    // 外したあとの道（applyEditIn の numbers）を通しても当たる所は無いので、そこを true にしても落ちない
+    const before = '3\tx\njunk\nx\ny\n';
+    const got = applyEdit(before, '1\t3\tx\n2\t4\ty', 'Z', false);
+    assert.equal(got.hits, 0, `二段外して当てた: ${JSON.stringify(got.text)}`);
+    assert.equal(got.text, before);
+  });
+});

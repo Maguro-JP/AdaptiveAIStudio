@@ -327,10 +327,16 @@ export class OpenAiCompatibleProvider implements ChatProvider {
      * 数が増えていれば、進んだものとして数え直す。数が増えない合図は、今までどおり上限までしか延ばさない。
      */
     let beatTokens = 0;
+    let progressSeen = 0;
     const beatText = new TextDecoder();
     const alive = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(bytes, controller) {
         const note = !finished && bytes.length < 128 ? beatText.decode(bytes) : '';
+        // 進み（何トークン目か）を上へ知らせる。最初の 1 トークンの前（入力を読んでいる間）も知らせる
+        if (note && bytes.length < 64 && req.onProgress) {
+          const at = /^: working (\d+)\s*$/.exec(note);
+          if (at && Number(at[1]) > progressSeen) { progressSeen = Number(at[1]); req.onProgress(progressSeen); }
+        }
         if (firstToken && note && bytes.length < 64) {
           const m = /^: working (\d+)\s*$/.exec(note);
           const n = m ? Number(m[1]) : 0;

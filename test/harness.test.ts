@@ -674,3 +674,64 @@ describe('外へ出た先を、記録に残す', () => {
     assert.equal((await recordFor('run_command', { command: 'npm test' }))?.summary, 'npm test');
   });
 });
+
+/**
+ * 範囲を付けて読んでも、先頭から終わりまで全部が返ったなら、全部を読んだのと同じ。
+ * 小さいモデルは 16 行のファイルを `offset: 1, limit: 100` で読む。全文を書く前の確かめが「一部しか読んでいません」と止め、
+ * 読み直しを繰り返して終わっていた（物差しの 2B の code-read-and-add。docs/CODING.md）。
+ */
+describe('範囲つきで全部を読んだ', () => {
+  test('**offset 1・limit がファイルの行数以上の読みのあとなら、全文を置き換えられる**', async () => {
+    const root = await project({ 'store.js': 'one\ntwo\nthree\n' });
+    const h = harness([readBeforeWrite]);
+    const read = h.wrap(readFileTool, () => '');
+    const write = h.wrap(writeFileTool, () => '');
+    const got = await read.run({ path: 'store.js', offset: 1, limit: 100 }, ctx(root));
+    assert.notEqual(got.isError, true, got.content);
+    const r = await write.run({ path: 'store.js', content: 'one\ntwo\nthree\nfour\n' }, ctx(root));
+    assert.notEqual(r.isError, true, `全部を読んだのに止めた: ${r.content}`);
+    assert.equal(await readFile(join(root, 'store.js'), 'utf8'), 'one\ntwo\nthree\nfour\n');
+  });
+
+  test('limit だけで全部に届いた読みも同じ（対: 届かない limit・途中からの offset は、今までどおり止める）', async () => {
+    const root = await project({ 'a.ts': 'one\ntwo\nthree\n' });
+    const h = harness([readBeforeWrite]);
+    const read = h.wrap(readFileTool, () => '');
+    const write = h.wrap(writeFileTool, () => '');
+    await read.run({ path: 'a.ts', limit: 3 }, ctx(root));
+    assert.notEqual((await write.run({ path: 'a.ts', content: 'x\n' }, ctx(root))).isError, true);
+
+    const short = await project({ 'b.ts': 'one\ntwo\nthree\n' });
+    const h2 = harness([readBeforeWrite]);
+    await h2.wrap(readFileTool, () => '').run({ path: 'b.ts', offset: 1, limit: 2 }, ctx(short));
+    const r2 = await h2.wrap(writeFileTool, () => '').run({ path: 'b.ts', content: 'x\n' }, ctx(short));
+    assert.equal(r2.isError, true, '届かない limit の読みで全文を置き換えさせた');
+    assert.match(r2.content, /一部しか読んでいません/);
+
+    const mid = await project({ 'c.ts': 'one\ntwo\nthree\n' });
+    const h3 = harness([readBeforeWrite]);
+    await h3.wrap(readFileTool, () => '').run({ path: 'c.ts', offset: 2, limit: 100 }, ctx(mid));
+    const r3 = await h3.wrap(writeFileTool, () => '').run({ path: 'c.ts', content: 'x\n' }, ctx(mid));
+    assert.equal(r3.isError, true, '途中から読んだだけで全文を置き換えさせた');
+    assert.equal(await readFile(join(mid, 'c.ts'), 'utf8'), 'one\ntwo\nthree\n');
+  });
+
+  test('範囲つきで全部を読んだあとに中身が替わったら、読み直させる（全部の読みと同じ確かめを通る）', async () => {
+    const root = await project({ 'a.ts': 'one\ntwo\n' });
+    const h = harness([readBeforeWrite]);
+    await h.wrap(readFileTool, () => '').run({ path: 'a.ts', offset: 1, limit: 50 }, ctx(root));
+    await writeFile(join(root, 'a.ts'), 'one\ntwo\nadded by someone\n');
+    const r = await h.wrap(writeFileTool, () => '').run({ path: 'a.ts', content: 'x\n' }, ctx(root));
+    assert.equal(r.isError, true, '読んだ後に替わったファイルを、古い中身で上書きさせた');
+    assert.match(r.content, /最後に読んだ後で中身が替わっています/);
+  });
+
+  test('コンテキストウィンドウに収めるために切った読みは、範囲が全部に届いていても全部とは数えない', async () => {
+    const root = await project({ 'big.ts': Array.from({ length: 400 }, (_, i) => `const v${i} = ${i}; // ${'x'.repeat(40)}`).join('\n') + '\n' });
+    const h = harness([readBeforeWrite]);
+    const got = await h.wrap(readFileTool, () => '').run({ path: 'big.ts', offset: 1, limit: 1000 }, { ...ctx(root), contextTokens: 4096 });
+    assert.match(got.content, /行目まで。全体は 400 行/, `前提: コンテキストウィンドウで切れる: ${got.content.slice(-120)}`);
+    const r = await h.wrap(writeFileTool, () => '').run({ path: 'big.ts', content: 'x\n' }, ctx(root));
+    assert.equal(r.isError, true, '切れた読みで全文を置き換えさせた');
+  });
+});

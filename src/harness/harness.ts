@@ -157,8 +157,17 @@ export class Harness {
         // 二進と言われた read_file は失敗として返るが、何のファイルかは分かっている。「読んだ」に数え、見た中身の指紋も取る
         const binaryRead = result.isError === true && call.name === 'read_file' && result.content.includes('は二進のファイルなので読めません');
         const keep = (c: ToolCall): void => { history.push(c); if (taskHistory && taskHistory !== history) taskHistory.push(c); };
+        /*
+         * 範囲（offset・limit）を付けて読んだが、先頭から終わりまで全部が返った（`offset: 1, limit: 100` で 16 行のファイル）。
+         * 範囲を外した呼び出しとして積み、全部を読んだのと同じに数える。数えていなかったので、全文を書く前の確かめが
+         * 「一部しか読んでいません」と止め、小さいモデルは読み直しを繰り返して終わっていた（物差しの 2B。docs/CODING.md）。
+         * 全部が返ったかは、読んだ側（read_file）が言う（`whole`）。コンテキストウィンドウに収めるために切った読みは、全部とは言わない
+         */
+        const seen: ToolCall = call.name === 'read_file' && result.whole === true && (hasArg(call, 'offset') || hasArg(call, 'limit'))
+          ? { ...call, args: withoutRange(args) }
+          : call;
         if (!(result.isError && call.name === 'read_file')) {
-          keep(call);
+          keep(seen);
           // やり直しを求めた失敗（待つ間に変わった・掴まれていた）は、同じ内容の繰り返しに数えない。断られた・当たらなかったは数え続ける
           if (result.isError && RETRYABLE_WRITE.test(result.content)) markFailedWrite(call);
           if (result.isError && isWriteTool(call.name)) markNotWritten(call);
@@ -175,11 +184,11 @@ export class Harness {
          */
         if ((!result.isError || binaryRead) && typeof seenPath === 'string') {
           const printAfter = await fingerprint(toolCtx.root, seenPath);
-          const partial = call.name === 'read_file' && (hasArg(call, 'offset') || hasArg(call, 'limit'));
-          const trusted = call.name === 'write_file'
-            || (call.name === 'read_file' && !partial ? printBefore === printAfter
-              : printBefore !== undefined && printBefore === lastPrint(history.filter((c) => c !== call), toolCtx.root, seenPath));
-          if (printAfter !== undefined && trusted) markSeen(call, printAfter);
+          const partial = seen.name === 'read_file' && (hasArg(seen, 'offset') || hasArg(seen, 'limit'));
+          const trusted = seen.name === 'write_file'
+            || (seen.name === 'read_file' && !partial ? printBefore === printAfter
+              : printBefore !== undefined && printBefore === lastPrint(history.filter((c) => c !== seen), toolCtx.root, seenPath));
+          if (printAfter !== undefined && trusted) markSeen(seen, printAfter);
         }
 
         // 実行後の判定
@@ -246,4 +255,10 @@ function whereTo(url: string): string {
   } catch {
     return '（読めない URL）';
   }
+}
+
+/** 読む範囲（offset・limit）を外した引数。全部が返った範囲つきの読みを、全部の読みとして積むのに使う。 */
+function withoutRange(args: Record<string, unknown>): Record<string, unknown> {
+  const { offset: _offset, limit: _limit, ...rest } = args ?? {};
+  return rest;
 }

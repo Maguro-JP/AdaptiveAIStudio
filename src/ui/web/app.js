@@ -734,6 +734,8 @@ async function refreshState() {
 const run = {
   since: 0,
   timer: 0,
+  /** 回している間の進み（何トークン目か）。本文が出ない間も増える。0 は、まだ届いていない。 */
+  tokens: 0,
   set(state, text) {
     const box = $('run');
     box.dataset.state = state;
@@ -749,12 +751,15 @@ const run = {
       clearInterval(this.timer);
       this.timer = 0;
       this.since = 0;
+      this.tokens = 0;
       $('runTime').textContent = '';
     }
   },
   tick() {
     const sec = Math.floor((Date.now() - this.since) / 1000);
-    $('runTime').textContent = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
+    const time = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
+    // 時間だけでは、進んでいるのか固まっているのかが分からない。届いていれば、何トークン目かも出す
+    $('runTime').textContent = this.tokens > 0 ? `${time}・${this.tokens} トークン目` : time;
   },
 };
 
@@ -849,6 +854,10 @@ function listen() {
       run.set(e.busy ? 'busy' : 'idle', e.busy ? WAITING_REPLY : '待機中');
       // 動いている間は切り替えさせない。切り替えると、返事が別の会話に混ざる。
       drawConversations();
+    }
+    // 回している間の進み（何トークン目か）。本文が出ない間も届く。経過した時間の横に出す
+    if (e.type === 'progress' && Number.isFinite(e.tokens)) {
+      if (run.since) { run.tokens = e.tokens; run.tick(); }
     }
     /*
      * **読み込みの進み具合を、いつも見える所に出す。**
@@ -2287,6 +2296,7 @@ const DIR_NOTES = {
 async function loadCfg() {
   // 回す先は、選んであるモデルで変わる。一覧を読み直すたびに、こちらも読み直す
   void loadEscalate();
+  void loadCoding();
   void loadAbilities();
   // 返ってくるまでの間、空欄のまま黙らない。**読んでいることを出す。**
   $('cfgNote').style.whiteSpace = 'pre-line';
@@ -2377,6 +2387,8 @@ async function loadCfg() {
       // メモリより大きくても入るものは、どう動くかを言う（快適なものには何も足さない）
       + (!m.tooBig && m.fitLabel && m.fit !== 'comfortable' ? `　${m.fitLabel}` : '')
       + suitsText(m)
+      // コードの作業がまともに通るか（測った数字が根拠。数字の無いモデルは「測っていない」）
+      + (m.coding ? `　${m.coding}` : '')
       + (m.notGguf ? '　⚠ GGUF ではありません（中身が別物）' : '');
     // どれを使うかを、ここで決められる。決めなければ最初の一つ。
     const use = document.createElement('button');
@@ -2451,7 +2463,7 @@ async function loadCatalog() {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
     // この PC での具合を先に言う（選んでから「入りません」にしない）
-    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}）`;
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}${m.coding ? `・${m.coding}` : ''}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {
@@ -2930,6 +2942,46 @@ $('escalateOn').onchange = async () => {
     return;
   }
   showEscalate(r.body);
+};
+/**
+ * コードの作業に使うモデル。おまかせ・使わない・置いてあるモデルから選ぶ。いまどのモデルで行うかと、この PC での具合を 1 行で出す。
+ * 選ぶと、その場で保存して結果を言う。保存できなければ選ぶ前に戻す。
+ */
+function showCoding(r) {
+  const sel = $('codingChoice');
+  sel.textContent = '';
+  const add = (value, label) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    sel.appendChild(o);
+  };
+  add('auto', 'おまかせ（置いてある中で大きいもの）');
+  add('off', '使わない（会話のモデルで行う）');
+  for (const m of r.models ?? []) add(m, m);
+  sel.value = r.choice;
+  sel.dataset.saved = r.choice;
+  $('codingStatus').textContent = r.line ?? '';
+}
+async function loadCoding() {
+  const r = await getJson('/api/coding').catch(() => null);
+  if (r) showCoding(r);
+}
+$('codingChoice').onchange = async () => {
+  const sel = $('codingChoice');
+  const before = sel.dataset.saved ?? 'auto';
+  sel.disabled = true;
+  $('codingStatus').textContent = '保存しています…';
+  const r = await ask('/api/coding', {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ choice: sel.value }),
+  }, '保存できませんでした');
+  sel.disabled = false;
+  if (!r || !r.ok) {
+    sel.value = before;
+    $('codingStatus').textContent = r?.body?.error ?? '保存できませんでした';
+    return;
+  }
+  showCoding(r.body);
 };
 /**
  * 足しの力の入り切り。1 つずつチェックで切り替え、その場で保存して結果を言う。保存できなければ押す前に戻す。

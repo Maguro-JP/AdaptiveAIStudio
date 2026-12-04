@@ -21,6 +21,7 @@ import { ProviderRegistry } from '../src/core/registry.ts';
 import { ChatOrchestrator } from '../src/core/orchestrator.ts';
 import { Agent, type AgentEvent } from '../src/agent/loop.ts';
 import { readFileTool, writeFileTool } from '../src/agent/tools/fs.ts';
+import type { Tool } from '../src/agent/tools/types.ts';
 import { DONE_MARK } from '../src/agent/done.ts';
 
 type Step = { text: string; finish?: string } | { tool: string; args: unknown };
@@ -63,7 +64,7 @@ async function scripted(script: Step[]) {
   };
 }
 
-async function run(script: Step[], maxNudges?: number, expectsWork?: boolean, ask = 'a.txt を書き換えて') {
+async function run(script: Step[], maxNudges?: number, expectsWork?: boolean, ask = 'a.txt を書き換えて', tools: Tool[] = [readFileTool, writeFileTool]) {
   const root = await tempDir('aas-nudge-');
   await writeFile(join(root, 'a.txt'), 'もとの中身\n');
   const fake = await scripted(script);
@@ -72,7 +73,7 @@ async function run(script: Step[], maxNudges?: number, expectsWork?: boolean, as
     id: 'p', baseUrl: fake.baseUrl, locality: 'local', fallbackModels: ['m'],
   }));
   const agent = new Agent(new ChatOrchestrator(registry), {
-    candidates: ['p:m'], system: 'テスト', tools: [readFileTool, writeFileTool],
+    candidates: ['p:m'], system: 'テスト', tools,
     root, approve: () => Promise.resolve(true),
     ...(maxNudges !== undefined ? { maxNudges } : {}),
     ...(expectsWork !== undefined ? { expectsWork } : {}),
@@ -393,5 +394,298 @@ describe('途中で手を止めたら、押し戻す', () => {
       const last = on.events.at(-1) as { detail?: string };
       assert.match(last.detail ?? '', /2 回押し戻しましたが/);
     } finally { await on.close(); }
+  });
+});
+
+/**
+ * ファイルを書いていないのに「作成しました」「修正が完了しました」と答える（物差しで、2B と 0.6B の落ち方。docs/CODING.md）。
+ * ツールの記録と照らし、ファイルを変えうるツールが一度も成功していなければ押し戻す。
+ */
+describe('書いていないのに「作成しました」と答えたら、ツールの記録と照らして押し戻す', () => {
+  test('**読んだだけで「修正が完了しました」と合図つきで答えたら、押し戻して書かせる**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt の修正が完了しました。\n${DONE_MARK}\n` },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(r.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '書いていないことを伝える押し戻しが届いていない');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('**押し戻しても書かないまま「作成しました」と言い続けたら、済んだと言わない**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt を書き換えました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '押し戻しは一度だけ');
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'noProgress', '書いていないのに完了と言っている');
+      assert.match(String(last.detail), /ファイルを書くツールは一度も成功していません/);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('書いたあとの「作成しました」は押し戻さない（対）。会話（作業の頼みでない）も押し戻さない', async () => {
+    const wrote = await run([
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(!wrote.events.some((e) => e.type === 'nudged'), '書いたあとの返事を押し戻している');
+      assert.equal(wrote.events.at(-1)?.type === 'finished' && (wrote.events.at(-1) as { reason: string }).reason, 'completed');
+    } finally { await wrote.close(); }
+    const talk = await run([{ text: '前の版では、この関数を修正しました。' }], undefined, false);
+    try {
+      assert.ok(!talk.events.some((e) => e.type === 'nudged'), '会話の返事を押し戻している');
+    } finally { await talk.close(); }
+  });
+
+  test('言い切りの見分け: 書いた・直した、を拾う。これからやる・書いていないと言っている、は拾わない（対）', async () => {
+    const { claimsWritten } = await import('../src/agent/work-style.ts');
+    for (const t of ['slug.js を作成しました。', '修正が完了しました。', 'ファイルが正常に作成されました。', 'median.js を直しました', '変更完了です']) assert.equal(claimsWritten(t), true, t);
+    for (const t of ['slug.js を作成します。', 'まだ書いていません。修正できませんでした', 'この関数は合計を返します。', '確認しました']) assert.equal(claimsWritten(t), false, t);
+    // 書いたと言いながら、書けていないと自分で添えている（言い切りではない）
+    for (const t of ['slug.js を作成しましたが、ファイルには書けていません。', '修正しましたが、書き込みに失敗しました。']) assert.equal(claimsWritten(t), false, t);
+  });
+
+  test('**作業の頼みで、コードを本文に書いたまま切れたら、続きを本文に書かせず、ツールで書かせる**', async () => {
+    const r = await run([
+      { text: 'a.txt を作成します。\n```\n中身\n中身\n', finish: 'length' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true, 'メモを書き換えて');
+    try {
+      assert.ok(r.asked.some((a) => a.includes('続きを本文に書かないでください')), 'ツールで書かせる押し戻しが届いていない');
+      assert.ok(!r.asked.some((a) => a.includes('切れたところから続きを書いてください')), '本文の続きを求めている');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await r.close(); }
+    // 会話の長い答えが切れたときは、今までどおり続きを求める（対）
+    const talk = await run([{ text: '説明です。\n```\n例\n', finish: 'length' }, { text: '続きです。' }], undefined, false);
+    try {
+      assert.ok(talk.asked.some((a) => a.includes('切れたところから続きを書いてください')));
+    } finally { await talk.close(); }
+  });
+});
+
+/**
+ * 押し戻してファイルを書かせに行くのは、頼みがファイルを変えることを求めていて、書くツールを渡してあるときだけ。
+ * 読む・調べるだけの頼みの答えは、要約の中に「機能を追加しました」と書くことが在る。それを書いたと言ったと取り違えて、
+ * ファイルを書かせに行かない（書かせると、読むだけの頼みでファイルが変わる）。
+ */
+describe('読む・調べるだけの頼みでは、書かせに行かない', () => {
+  test('**読んで要約する頼みの答えの「追加しました」「修正しました」は、押し戻さない**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt には、v2 でログインの機能を追加しました、バグを修正しました、と書いてあります。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を読んで要約して');
+    try {
+      assert.ok(!r.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '読むだけの頼みで、書かせに行っている');
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '読むだけの頼みの答えを押し戻している');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('読む頼みで、コードの例を書いたまま切れたら、ツールで書かせず、今までどおり続きを求める（対）', async () => {
+    const r = await run([
+      { text: 'a.txt の使い方の例です。\n```\n例\n', finish: 'length' },
+      { text: '続きです。' },
+    ], undefined, true, 'a.txt の中身を見て説明して');
+    try {
+      assert.ok(r.asked.some((a) => a.includes('切れたところから続きを書いてください')), '続きを求めていない');
+      assert.ok(!r.asked.some((a) => a.includes('続きを本文に書かないでください')), '読む頼みで、ファイルを書かせに行っている');
+    } finally { await r.close(); }
+  });
+
+  test('書くツールを渡していなければ、書くツールを呼べとは言わない（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt を書き換えました。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を書き換えて', [readFileTool]);
+    try {
+      assert.ok(!r.asked.some((a) => a.includes('write_file か edit_file')), '渡していないツールを呼べと言っている');
+    } finally { await r.close(); }
+  });
+
+  test('「続けて」だけの一言は、前の依頼が書き換えを求めていれば、押し戻す', async () => {
+    const root = await tempDir('aas-nudge-short-');
+    await writeFile(join(root, 'a.txt'), 'もとの中身\n');
+    const fake = await scripted([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt の修正が完了しました。\n${DONE_MARK}\n` },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ]);
+    try {
+      const registry = new ProviderRegistry();
+      registry.register(new OpenAiCompatibleProvider({ id: 'p', baseUrl: fake.baseUrl, locality: 'local', fallbackModels: ['m'] }));
+      const agent = new Agent(new ChatOrchestrator(registry), {
+        candidates: ['p:m'], system: 'テスト', tools: [readFileTool, writeFileTool], root, approve: () => Promise.resolve(true), expectsWork: true,
+      });
+      const history = [
+        { role: 'user' as const, content: 'a.txt を書き換えて' },
+        { role: 'assistant' as const, content: '途中です。' },
+        { role: 'user' as const, content: '続けて' },
+      ];
+      for await (const _ev of agent.run(history, new AbortController().signal)) { /* 流すだけ */ }
+      assert.ok(fake.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '前の依頼の書き換えを見ていない');
+      assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await fake.close(); }
+  });
+});
+
+/**
+ * 「書いて」「直す」の語だけで、ファイルを変える頼みと見ていた。答えの文そのものを書いてという頼み（「要約を書いて」、
+ * 物差しの say-summary の「要約だけを書いてください」）と、どう直すかを訊く頼みも変える頼みに数え、正しい要約の答えを
+ * 「書いていない」と押し戻し、同じ答えを繰り返すと「ファイルは変わっていません」で終えていた。
+ */
+describe('答えの文を書く頼み・どう直すかを訊く頼みは、ファイルを変える頼みに数えない', () => {
+  test('**「読んで要約を書いて」の答えの「追加しました」は、押し戻さずに済んだとする**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `2.0 で検索の機能を追加しました。\n${DONE_MARK}\n` },
+      { text: `2.0 で検索の機能を追加しました。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を読んで要約を書いて');
+    try {
+      assert.ok(!r.asked.some((a) => a.includes('ファイルを書くツールはまだ一度も成功していません')), '要約を書く頼みで、書かせに行っている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `正しい要約を失敗扱いにした: ${JSON.stringify(last)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('**物差しの say-summary の頼みで「要約を作成しました。…」と答えたら、済んだとする**', async () => {
+    const { readFileSync } = await import('node:fs');
+    const checks = JSON.parse(readFileSync(new URL('../checks/code.json', import.meta.url), 'utf8')).checks as Array<{ id: string; ask: string }>;
+    const ask = checks.find((c) => c.id === 'say-summary')!.ask;
+    const r = await run([
+      { text: `要約を作成しました。猫の小太郎は毎朝6時に起き、庭で鳩を追いかけ、疲れると縁側で昼まで眠る。\n${DONE_MARK}\n` },
+      { text: `要約を作成しました。猫の小太郎は毎朝6時に起き、庭で鳩を追いかけ、疲れると縁側で昼まで眠る。\n${DONE_MARK}\n` },
+    ], undefined, true, ask);
+    try {
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '要約だけを書く頼みの答えを押し戻している');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `正しい要約を失敗扱いにした: ${JSON.stringify(last)}`);
+    } finally { await r.close(); }
+  });
+
+  test('見分け: 答えの文を書く・どう変えるかを訊く・引いた文の中は数えず、ファイルに書く頼みは数える', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    for (const t of [
+      'CHANGELOG.md を読んで要約を書いて', 'a.js の説明を書いて', 'どう直すか教えて', 'どこを修正すればいいですか？', '何を追加すべきか教えて',
+      '修正方法を教えて', '要約を作成してください', '要約を日本語で 3 行で書いて', 'how to fix this?', 'write a short summary of README.md',
+      '次の文を要約して: v2 でログインを追加し、バグを修正した。', 'CHANGELOG.md を読んで要約して', 'a.txt の中身を見て説明して',
+      // 答えの文の名前（手紙・詩）、言い方を決める語（わかりやすく）、「について」の「に」、問いの「か、教えて」、受け身
+      '手紙を書いて', '詩を書いて', '説明をわかりやすく書いて', '簡単に説明を書いて', 'a.js について説明を書いて', 'このファイルの説明を書いて',
+      'どう直すか、教えて', 'どう直したらいいか教えて', 'README.md を読んで、追加された機能を要約して', '修正済みのバグを一覧にして',
+      'write a summary in Japanese', '「修正」と「変更」の違いを教えて',
+    ]) assert.equal(asksToChange(t), false, t);
+    for (const t of [
+      'a.txt を書き換えて', 'README.md に要約を書いて', '要約を summary.md に書いて', '要約をファイルに書いて', 'README に説明を書いて',
+      '関数に説明を書いて', 'バグを直して。どこを直したか教えて', '要約を作成して summary.md に保存して', 'テストを書いて',
+      'calc.js にコメントを書いて', '「保存」ボタンを追加して', 'ファイル名を「a.txt」に変えて', 'Fix the bug and explain how to avoid it',
+      'write a summary to summary.md',
+      // 書く先（「notes.md」に・冒頭に・コメントで）、間に別の目的語や作る物の名前がある形、名前の無い作る頼み、問いで終わらない直す頼み
+      '「notes.md」に要約を書いて', 'README.md の冒頭に説明を書いて', '説明をコメントで書いて', '答えを返す関数を作って', '答えを返す関数作って',
+      '説明を表示する画面を作って', 'ToDo アプリを作って', 'どこが悪いか調べて直してくれる？', 'どう直すか考えて、直して', '修正方法を考えて実装して',
+      '更新されない不具合を直して', '何を追加したか教えて。それから README.md を更新して', '答えを返す処理を作って',
+    ]) assert.equal(asksToChange(t), true, t);
+  });
+
+  test('見分け: 訊いたあとで直してと頼む形（「…してくれますか？」）と、引いた文のあとに書き足した頼みは数える', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    for (const t of [
+      // 丁寧な依頼の形で終わる直す頼み。「ますか」の「か」を、どう直すかを訊く問いの終わりに読まない
+      'どこが悪いか調べて直してくれますか？', 'どこがおかしいか調べて修正してもらえますか？', 'どこが壊れているか見て直してくれませんか？',
+      'どこがおかしいか確認して修正していただけますか？', 'どうすれば速くなるか考えて実装してくれますか？', 'どこが悪いか調べて修正できますか？',
+      'どこが悪いかを調べて直してくれますか？', 'どこを確認して直してくれますか？', 'どこを確認して書き込んでくれますか？', 'どうにかして直してくれますか？',
+      'このバグ直してくれますか？',
+      // 引いた文のあとに書き足した頼み（保存の指示）。引いた文の後ろを最後まで捨てない
+      '次の文を要約して: 猫は庭で遊ぶ。要約は a.txt に保存して', '以下の文章を英訳して: こんにちは。結果を out.txt に保存して',
+      '以下の文章を要約して:\n- バグを修正した\n- 機能を追加した\n\n要約を notes.md に書いて', '次の文を要約して: 猫は庭で遊ぶ。要約は summary.md に保存してください。',
+      '次の文を要約して: 猫は庭で遊ぶ。要約を a.txt に書き込むこと', '次の文を読んで: 関数 add が引き算になっている。直して',
+    ]) assert.equal(asksToChange(t), true, t);
+    for (const t of [
+      // 訊くだけの丁寧な形（教えて・確認して・見せて・分かりますか）は数えない（対）
+      'どう直すか教えてくれますか？', 'どこを修正すればいいか教えていただけますか？', 'どう修正すべきか説明してもらえますか？',
+      'どこを修正すればいいか確認してもらえますか？', 'どこを直したらいいか見てもらえますか？', 'どこが悪いか調べて教えてくれますか？',
+      'どこを修正したか見せてくれますか？', 'どこを直せばいいか分かりますか？', 'どこが悪いかとどう直すかを教えて',
+      // 引いた文の中の語は、後ろに頼む形の文があっても数えない。文ごとに分けて見る（対）
+      '次の文を要約して: v2 でログインを追加した。要約は 3 行で書いて', '次の文を要約して: ログインを追加したこと。',
+      '以下の文章を要約して:\nバグを修正した\n機能を追加した', '次の文を要約して: v2 で README.md に説明を追加した。',
+    ]) assert.equal(asksToChange(t), false, t);
+  });
+
+  test('**「a.txt のどこが悪いか見て直してくれますか？」に、書かずに「修正しました」と答えたら、押し戻して済んだとしない**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt のどこが悪いか見て直してくれますか？');
+    try {
+      assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '丁寧な依頼の形の直す頼みを、訊くだけの頼みと取り違えている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'noProgress', `書いていないのに済んだとした: ${JSON.stringify(last)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('**「次の文を要約して: …。要約は a.txt に保存して」に、書かずに「修正しました」と答えたら、押し戻して済んだとしない**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt を修正しました。\n${DONE_MARK}\n` },
+    ], undefined, true, '次の文を要約して: 猫は庭で遊ぶ。要約は a.txt に保存して');
+    try {
+      assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '引いた文のあとの保存の指示を、引いた文と一緒に捨てている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'noProgress', `書いていないのに済んだとした: ${JSON.stringify(last)}`);
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n');
+    } finally { await r.close(); }
+  });
+
+  test('物差しの頼み: ファイルを作る・直す課題は全部数え、答えるだけの課題は数えない', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    const { readFileSync } = await import('node:fs');
+    for (const name of ['code', 'work']) {
+      const checks = JSON.parse(readFileSync(new URL(`../checks/${name}.json`, import.meta.url), 'utf8')).checks as Array<{ id: string; ask: string }>;
+      assert.ok(checks.length > 0, name);
+      for (const c of checks) assert.equal(asksToChange(c.ask), /^(code|task)-/.test(c.id), `${c.id}: ${c.ask}`);
+    }
+  });
+});
+
+describe('読んだあとにコードを本文に書いて止まったら、ファイルを書くツールを呼ぶよう添える', () => {
+  test('**読んだだけでコードを本文に書いた返事への押し戻しに、ツールで書くよう添える**（物差しの 2B の code-pass-test）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: 'pop メソッドを実装します。\n```javascript\npop() { return this.items.pop(); }\n```' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(r.asked.some((a) => a.includes('まだ TASK_DONE がありません') && a.includes('コードを本文に書かず')), 'ツールで書くよう添えていない');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await r.close(); }
+  });
+
+  test('書いたあとのコードの説明には添えない（対）', async () => {
+    const r = await run([
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: '書いた中身です。\n```\n直しました\n```' },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      const pushed = r.asked.filter((a) => a.includes('まだ TASK_DONE がありません'));
+      assert.ok(pushed.length > 0, '前提: 合図の無い返事を押し戻す');
+      assert.ok(!pushed.some((a) => a.includes('コードを本文に書かず')), '書いたあとの説明に、ツールで書けと添えている');
+    } finally { await r.close(); }
   });
 });

@@ -71,6 +71,20 @@ on:
         description: 'setup.exe を Windows に入れ、画面から本物のモデルに既定の質問と作業（checks/work.json の全部）を頼み、答えの中身で働くかを見る。これだけを回す'
         type: boolean
         default: false
+      code:
+        description: 'setup.exe を Windows に入れ、画面から本物のモデルにコードの課題（checks/code.json の全部）を頼み、出来たコードを判定で動かして、コードを書く力を数字で見る（scripts/check-code.mjs）。これだけを回す'
+        type: boolean
+        default: false
+      code_model:
+        description: 'code と一緒に使う。物差しを回すモデル（どの大きさからコードの作業がまともに通るかを比べる。docs/CODING.md）。default は、画面のボタンで取る既定のモデル'
+        type: choice
+        options: [default, Qwen3-0.6B, Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-9B]
+        default: default
+      code_runs:
+        description: 'code と一緒に使う。全部の課題を回す回数（課題ごとの通った回数の表が出る）'
+        type: choice
+        options: ['1', '3']
+        default: '1'
       blocks:
         description: 'setup.exe を Windows に入れ、ブロックでつくる画面を押して FizzBuzz と傘の手順を組み、動かした結果を見る（scripts/check-blocks.mjs の全部）。これだけを回す'
         type: boolean
@@ -105,7 +119,7 @@ on:
 # 途中の版が通ったかどうかは、結局いらない。
 concurrency:
   # `real`（有料で長い）は別の組にする。同じ枝への push や週一の回で打ち切られないように。
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.real && 'real' || inputs.user && (inputs.without_network && 'user-offline' || 'user') || inputs.work && 'work' || inputs.blocks && 'blocks' || inputs.phone && 'phone' || inputs.large && 'large' || inputs.ideas && 'ideas' || inputs.github && 'github' || 'ci' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.real && 'real' || inputs.user && (inputs.without_network && 'user-offline' || 'user') || inputs.work && 'work' || inputs.code && 'code' || inputs.blocks && 'blocks' || inputs.phone && 'phone' || inputs.large && 'large' || inputs.ideas && 'ideas' || inputs.github && 'github' || 'ci' }}
   cancel-in-progress: true
 
 # 2026-10-18 に public になり、標準のランナーは無料になった。claude/ の枝の PR でも回す
@@ -121,7 +135,7 @@ jobs:
     name: ubuntu-latest / Node 22.x
     # 本物の重みだけを頼んだ回では回さない（枠を使わない）。
     if: >-
-      (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github))
+      (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.code && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github))
       && !(github.event.action == 'opened' && github.event.pull_request.draft == true)
     runs-on: ubuntu-latest
     # 暴走した1本で枠を溶かさない。手元では3分ほど。
@@ -156,7 +170,7 @@ jobs:
     name: windows-latest / Node 24.x
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-      && (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github))
+      && (github.event_name != 'workflow_dispatch' || (!inputs.real && !inputs.user && !inputs.work && !inputs.code && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github))
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -188,7 +202,7 @@ jobs:
   # だから PR では回さない。**手で頼んだときと、週に一度だけ。**
   bundle:
     name: bundle / Windows
-    if: github.event_name != 'pull_request' && !inputs.real && !inputs.user && !inputs.work && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github
+    if: github.event_name != 'pull_request' && !inputs.real && !inputs.user && !inputs.work && !inputs.code && !inputs.blocks && !inputs.phone && !inputs.large && !inputs.ideas && !inputs.github
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -262,7 +276,7 @@ jobs:
   # 判定は出来たファイルを node で動かした出力（`scripts/check-user.mjs`）。
   user-setup:
     name: user / setup.exe を組む
-    if: github.event_name == 'workflow_dispatch' && (inputs.user || inputs.work || inputs.blocks || inputs.large || inputs.github)
+    if: github.event_name == 'workflow_dispatch' && (inputs.user || inputs.work || inputs.code || inputs.blocks || inputs.large || inputs.github)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -383,6 +397,56 @@ jobs:
         if: always()
         with:
           name: work-shots
+          path: shots
+          retention-days: 7
+
+  # コードを書く力の物差し。work と同じ入れ方で入れ、checks/code.json を全部回す（足すだけ。絞らない）。数字の読み方は docs/CODING.md
+  code:
+    name: code / Windows
+    if: inputs.code
+    needs: user-setup
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-setup
+      - name: setup.exe を黙って入れる
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\AdaptiveAIStudio-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      # モデルを指名したときだけ、そのモデルを取ってきて、そのモデル 1 つだけで回す（check-code の --model-file）
+      - name: 指名されたモデルを置く
+        if: inputs.code_model != 'default'
+        shell: pwsh
+        run: |
+          $name = '${{ inputs.code_model }}'
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\code-model" | Out-Null
+          curl.exe -fL --retry 3 -o "$env:RUNNER_TEMP\code-model\$name-Q4_K_M.gguf" "https://huggingface.co/unsloth/$name-GGUF/resolve/main/$name-Q4_K_M.gguf"
+          Add-Content $env:GITHUB_ENV "AAS_CODE_MODEL_FILE=$env:RUNNER_TEMP\code-model\$name-Q4_K_M.gguf"
+      - name: 入れた形で、コードの課題が通るか
+        shell: pwsh
+        run: node scripts/check-code.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4180 --work "$env:RUNNER_TEMP\code" --shots shots --out shots/code.json --runs ${{ inputs.code_runs || '1' }}
+      - name: 本体の記録を写す
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($d in 'logs', 'conversations') {
+            $src = Join-Path $env:ProgramData "AdaptiveAIStudio\$d"
+            if (Test-Path $src) { Copy-Item -Recurse -Force $src (Join-Path shots $d) }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: code-shots
           path: shots
           retention-days: 7
 

@@ -9,6 +9,7 @@ import { applyEdit, nearestTo } from './write-kind.ts';
 import { Ignores } from '../ignore.ts';
 import { contentOf, readPrior, isAbsent, type FileContent } from '../../harness/put-back.ts';
 import { decodeForReading } from './decode.ts';
+import { syntaxProblem, syntaxNote } from './syntax.ts';
 
 /**
  * utf8 で読めない中身の代わりに、差分へ出す一行。
@@ -123,7 +124,8 @@ export const readFileTool: Tool = {
       }
       const last = from - 1 + taken.length;
       if (last < all.length) return ok(`${head}${numbered}${rest(last)}`);
-      return ok(`${head}${numbered}`);
+      // 先頭から終わりまで全部を返した（範囲を付けていても、全部を読んだのと同じ。ハーネスが数える）
+      return from === 1 ? { ...ok(`${head}${numbered}`), whole: true } : ok(`${head}${numbered}`);
     } catch (e) {
       return fail(`読めません: ${p} (${describe(e)})`);
     }
@@ -565,7 +567,10 @@ async function commit(
     const { added, removed } = diffStat(applied);
     // **書いたものを、書いた側から知らせる。**提案そのままの差分と食い違うため。
     ctx.wrote?.(display, applied, created);
-    return ok((created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial);
+    const done = (created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial;
+    // **書いたあとに構文を確かめ、壊れていたらその場で言う。**言わなければ、動かすまで誰も気付かない（src/agent/tools/syntax.ts）
+    const broken = opaque ? undefined : await syntaxProblem(abs, body);
+    return ok(broken === undefined ? done : `${done}\n${syntaxNote(display, broken)}`);
   });
 }
 
@@ -748,8 +753,11 @@ export const editFileTool: Tool = {
     // 「無い」と言われて、モデルは同じことを何度も試す。合わせてから探す。
     const lfBefore = toLf(before);
     let text = lfBefore;
-    let loose = false;
-    let how: string | undefined;
+    /*
+     * どう譲って当てたか。**全部を集める。**一つだけ持って上書きしていたので、行番号を外したうえで両端で当てたとき、
+     * 並べた直しの 1 つ目を両端で当て 2 つ目を字下げで当てたときに、「真ん中は違っていました」が消えていた
+     */
+    const notes = new Set<'anchor' | 'loose' | 'numbered'>();
     for (const [i, e] of list.entries()) {
       // 何番目かは、二つ以上あるときだけ言う。一つのときに「1 つ目」と
       // 言われても、どれのことか分からない。
@@ -776,7 +784,9 @@ export const editFileTool: Tool = {
         );
       }
       text = got.text;
-      if (got.loose) { loose = true; how = got.how; }
+      if (got.how === 'anchor') notes.add('anchor');
+      else if (got.loose && got.how !== 'exact') notes.add('loose');
+      if (got.numbered) notes.add('numbered');
     }
 
     // **ゆるく当てたことは黙らない。**字下げや行末の空白が違っていたので
@@ -785,13 +795,19 @@ export const editFileTool: Tool = {
     const got = await commit(ctx, abs, p, text);
     // **どう譲って当てたかを、必ず言う。**黙って当てると、渡した文字列が
     // 正しかったのだと思い込んだまま、次も同じ形で渡してくる。
-    if (loose && !got.isError) {
-      const note = how === 'anchor'
-        ? '（最初と最後の行だけが一致したので、その間を丸ごと置き換えました。'
+    if (notes.size > 0 && !got.isError) {
+      const said: string[] = [];
+      if (notes.has('anchor')) {
+        said.push('（最初と最後の行だけが一致したので、その間を丸ごと置き換えました。'
           + '**渡された find の真ん中は、ファイルの中身と違っていました。**'
-          + '意図と違っていたら、read_file で読み直して確かめてください）'
-        : '（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）';
-      return { ...got, content: `${got.content}\n${note}` };
+          + '意図と違っていたら、read_file で読み直して確かめてください）');
+      }
+      if (notes.has('loose')) said.push('（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）');
+      if (notes.has('numbered')) {
+        said.push('（find の行の頭に read_file の行番号（「11<タブ>」の形）が付いていたので、外して当てました。'
+          + '次からは、行番号を付けずにファイルの中身だけを find と replace に渡してください）');
+      }
+      return { ...got, content: `${got.content}\n${said.join('\n')}` };
     }
     return got;
   },

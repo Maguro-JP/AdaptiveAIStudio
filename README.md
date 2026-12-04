@@ -552,6 +552,7 @@ playwright-core と Chromium が要ります（配る物には入りません）
 - [アイデアを出す仕組みの設計](docs/IDEAS-DESIGN.md) — 出し合う・探る・育てる・フィードの扱いの、IDEAMAN と共通の仕様（データの形・段取り・API・確かめ方）
 - [拡張機能](docs/EXTENSIONS.md) — 同梱の機能を設定で入れたり切ったりする入れ物の決まり
 - [働くかの確かめ](docs/USAGE-WORK-CHECK.md) — 本物のモデルに画面から質問と作業を頼んで、中身で判定する
+- [コードの作業と大きいモデル](docs/CODING.md) — コードの作業に使うモデルの選び方と、コードを書く力の測り方（check-code）
 - [動かないとき](docs/TROUBLESHOOTING.md) — LM Studio でも動かない場合を含む
 - [記憶](docs/MEMORY.md) — 覚えていること。同じ失敗を繰り返さないための器（重要）
 - [人員](docs/ROLES.md) — 気質の違うAIを配属する仕組み（重要）
