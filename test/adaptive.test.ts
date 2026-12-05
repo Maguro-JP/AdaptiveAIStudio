@@ -240,33 +240,36 @@ describe('段取りの終わり方', () => {
   });
 });
 
-describe('通った段の次は、待たずに次へ', () => {
-  test('一段ごとに見回りを待たない', async () => {
-    // 一段ごとに30秒待つと、10段の段取りで待ち時間だけ5分になる。
-    // 通った段の次は、そのまま次へ進むこと。
-    const state = await tempDir('aas-chain-');
-    process.env.AAS_STATE_DIR = state;
-    const root = await tempDir('aas-chain-root-');
-    const { Goals } = await import('../src/core/goals.ts');
-    const goals = new Goals(join(state, 'goals.jsonl'));
-    const store = new UnfinishedWork(join(state, 'unfinished.jsonl'));
-    await goals.open('src を直して', ['一段目', '二段目', '三段目']);
-    const item = (await store.add({ request: 'src を直して', why: 'noProgress', note: 'x' }))!;
-    await store.bump(item.id, Date.now() - 60 * 60_000);
+/**
+ * 三段の段取りを、見回り一度で三段目まで進むかを見る。
+ * `slowFirstSaveMs` は一段目の会話の書き込みを遅らせる（遅い機械の後始末）。`slowStepMs` は二段目の返事を遅らせる（二段目が走っている間を長くする）。
+ */
+async function chainToThird(opts: { slowFirstSaveMs?: number; slowStepMs?: number } = {}): Promise<void> {
+  const state = await tempDir('aas-chain-');
+  process.env.AAS_STATE_DIR = state;
+  const root = await tempDir('aas-chain-root-');
+  const { Goals } = await import('../src/core/goals.ts');
+  const goals = new Goals(join(state, 'goals.jsonl'));
+  const store = new UnfinishedWork(join(state, 'unfinished.jsonl'));
+  await goals.open('src を直して', ['一段目', '二段目', '三段目']);
+  const item = (await store.add({ request: 'src を直して', why: 'noProgress', note: 'x' }))!;
+  await store.bump(item.id, Date.now() - 60 * 60_000);
 
-    // 道具を1つ呼んで、合図まで書く＝通る段。
-    const asked: string[] = [];
-    const server = createServer((req, res) => {
-      if (req.url?.endsWith('/models')) {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end('{"data":[{"id":"m"}]}');
-      }
-      let body = '';
-      req.on('data', (c) => { body += c; });
-      req.on('end', () => {
-        const p = JSON.parse(body || '{}') as { messages: { role: string; content: string }[] };
-        const last = p.messages.at(-1)?.content ?? '';
-        asked.push(last);
+  // 道具を1つ呼んで、合図まで書く＝通る段。
+  const asked: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.url?.endsWith('/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end('{"data":[{"id":"m"}]}');
+    }
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const p = JSON.parse(body || '{}') as { messages: { role: string; content: string }[] };
+      const last = p.messages.at(-1)?.content ?? '';
+      asked.push(last);
+      const slow = opts.slowStepMs && last.includes('二段目') ? opts.slowStepMs : 0;
+      const answer = (): void => {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         // 直前が道具の結果なら、合図を書いて終わる。そうでなければ道具を呼ぶ。
         if (p.messages.at(-1)?.role === 'tool') {
@@ -278,53 +281,92 @@ describe('通った段の次は、待たずに次へ', () => {
         }
         res.write('data: [DONE]\n\n');
         res.end();
-      });
+      };
+      // 二段目だけ返事を遅らせる（二段目が走っている間を長くする）
+      setTimeout(answer, slow);
     });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    const { port } = server.address() as AddressInfo;
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address() as AddressInfo;
 
-    const s = new UiServer({
-      config: {
-        ...DEFAULT_CONFIG,
-        providers: [{ id: 'p', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['m'] }],
-        runtime: { kind: 'ollama' }, // 偽の相手（openai 互換）へ繋ぐ。既定（inproc）だと GGUF を探しに行く
-        candidates: ['p:m'],
-        agent: { root, approval: 'auto' },
-      } as typeof DEFAULT_CONFIG,
-      port: 0,
+  const s = new UiServer({
+    config: {
+      ...DEFAULT_CONFIG,
+      providers: [{ id: 'p', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['m'] }],
+      runtime: { kind: 'ollama' }, // 偽の相手（openai 互換）へ繋ぐ。既定（inproc）だと GGUF を探しに行く
+      candidates: ['p:m'],
+      agent: { root, approval: 'auto' },
+    } as typeof DEFAULT_CONFIG,
+    port: 0,
+  });
+  const base = (await s.start()).replace(/\/$/, '');
+  /*
+   * 一段目の会話の書き込み（`#persist` の append）だけを遅らせる。会話の記録は fs/promises の appendFile で書くので、そこをモックにする
+   * （遅さを時計の運に頼らずに作る。読めなさの試験と同じやり方）
+   */
+  const fsp = require('node:fs/promises') as typeof import('node:fs/promises');
+  const realAppend = fsp.appendFile;
+  const restore = () => { (fsp as { appendFile: unknown }).appendFile = realAppend; syncBuiltinESMExports(); };
+  if (opts.slowFirstSaveMs) {
+    let first = true;
+    const convDir = join(state, 'conversations');
+    (fsp as { appendFile: unknown }).appendFile = (async (file: unknown, ...rest: unknown[]) => {
+      if (first && typeof file === 'string' && file.startsWith(convDir)) {
+        first = false;
+        await new Promise((r) => setTimeout(r, opts.slowFirstSaveMs));
+      }
+      return (realAppend as (...a: unknown[]) => Promise<void>)(file, ...rest);
+    }) as never;
+    syncBuiltinESMExports();
+  }
+  try {
+    const session = await s.session();
+    // **見回りは一度だけ。**あとは自分で次へ進むこと。
+    assert.equal(await s.idleTick(session), 'RESUMED');
+    /*
+     * **回数で待たない。**400 回 × 50ms＝20 秒で切っていたので、
+     * この機械では通り、**配る先（Windows）では落ちた**。落ちたのは
+     * 遅かっただけで、待たずに次へ進んでいないことの証拠ではない。
+     * 起きるまで見る／上限で諦める、に直す。
+     */
+    /*
+     * **見たいこと（三段目まで頼んだ）そのものを待つ。**「一覧に段取りが無い＝全部済んで閉じた」で待ちを終えていたので、
+     * 書き直しの途中で一覧が空に見えた一瞬にも終わり、二段目までしか頼んでいない所で確かめて落ちた（全部を回す pre-push で一度）
+     */
+    // 待ち切れなかったときは、どこまで頼んだかを添えて落とす（Windows の CI でだけ 180 秒待っても届かず、どの段で止まったかが見えなかった）
+    await until(
+      () => asked.some((a) => a.includes('ほかの段には手を出さない') && a.includes('三段目')),
+      '三段目まで頼む', { timeoutMs: 180_000, everyMs: 50 },
+    ).catch((e: Error) => {
+      const seen = asked.map((a) => a.replace(/\s+/g, ' ').slice(0, 60));
+      throw new Error(`${e.message}\n頼んだもの（${asked.length} 件）:\n${seen.join('\n')}`);
     });
-    const base = (await s.start()).replace(/\/$/, '');
-    try {
-      const session = await s.session();
-      // **見回りは一度だけ。**あとは自分で次へ進むこと。
-      assert.equal(await s.idleTick(session), 'RESUMED');
-      /*
-       * **回数で待たない。**400 回 × 50ms＝20 秒で切っていたので、
-       * この機械では通り、**配る先（Windows）では落ちた**。落ちたのは
-       * 遅かっただけで、待たずに次へ進んでいないことの証拠ではない。
-       * 起きるまで見る／上限で諦める、に直す。
-       */
-      /*
-       * **見たいこと（三段目まで頼んだ）そのものを待つ。**「一覧に段取りが無い＝全部済んで閉じた」で待ちを終えていたので、
-       * 書き直しの途中で一覧が空に見えた一瞬にも終わり、二段目までしか頼んでいない所で確かめて落ちた（全部を回す pre-push で一度）
-       */
-      // 待ち切れなかったときは、どこまで頼んだかを添えて落とす（Windows の CI でだけ 180 秒待っても届かず、どの段で止まったかが見えなかった）
-      await until(
-        () => asked.some((a) => a.includes('ほかの段には手を出さない') && a.includes('三段目')),
-        '三段目まで頼む', { timeoutMs: 180_000, everyMs: 50 },
-      ).catch((e: Error) => {
-        const seen = asked.map((a) => a.replace(/\s+/g, ' ').slice(0, 60));
-        throw new Error(`${e.message}\n頼んだもの（${asked.length} 件）:\n${seen.join('\n')}`);
-      });
-      const asked3 = asked.filter((a) => a.includes('ほかの段には手を出さない'));
-      assert.ok(
-        asked3.some((a) => a.includes('三段目')),
-        `見回り一度で三段目まで行っていない: ${JSON.stringify(asked3.map((a) => a.slice(0, 40)))}`,
-      );
-    } finally {
-      await s.stop();
-      server.closeAllConnections();
-      await new Promise<void>((r) => { server.close(() => r()); });
-    }
+    const asked3 = asked.filter((a) => a.includes('ほかの段には手を出さない'));
+    assert.ok(
+      asked3.some((a) => a.includes('三段目')),
+      `見回り一度で三段目まで行っていない: ${JSON.stringify(asked3.map((a) => a.slice(0, 40)))}`,
+    );
+  } finally {
+    restore();
+    await s.stop();
+    server.closeAllConnections();
+    await new Promise<void>((r) => { server.close(() => r()); });
+  }
+}
+
+describe('通った段の次は、待たずに次へ', () => {
+  test('一段ごとに見回りを待たない', async () => {
+    // 一段ごとに30秒待つと、10段の段取りで待ち時間だけ5分になる。
+    // 通った段の次は、そのまま次へ進むこと。
+    await chainToThird();
+  });
+
+  test('前の段の後始末が遅くても、次の段の終わりを依頼全体の終わりと取り違えない', async () => {
+    /*
+     * 通った段の次を時計（100ms 後）で始めていたので、前の段の後始末（会話の書き込み）が 100ms を超えると、次の段が走っている間に
+     * 前の段の片づけが次の段の `#step` を消し、二段目の終わりを依頼全体の終わりと読んで、三段目ごとやり残しを閉じた
+     * （Windows の CI で、頼んだのが一段目と二段目だけのまま 180 秒の時間切れ）。一段目の書き込みを 150ms、二段目の返事を 300ms 遅らせて重ねる
+     */
+    await chainToThird({ slowFirstSaveMs: 150, slowStepMs: 300 });
   });
 });

@@ -403,6 +403,18 @@ export class UiServer {
   readonly #stride = new StrideBook(join(stateDir(), 'stride.json'));
   /** いま進めている段。終わったときに結果を書き戻すために持つ。 */
   #step?: { goalId: string; stepId: string; model: string };
+  /**
+   * 通った段の次（`#recordUnfinished` が決め、その回の `#drive` が後始末を終えてから始める）。
+   * 時計（100ms 後）で始めていたので、前の回の後始末（会話の書き込み）が遅い機械では次の段が前の回の終わりと重なり、
+   * 前の回の片づけが次の段の `#step` を消して、次の段の終わりを依頼全体の終わりと読み、残りの段ごとやり残しを閉じていた（Windows の CI）
+   */
+  #nextStep?: { session: Session; item: Unfinished };
+  /** `#nextStep` を取り出して空にする（`#drive` の頭で空にした型の絞り込みを、後始末の所へ持ち込まないため）。 */
+  #takeNextStep(): { session: Session; item: Unfinished } | undefined {
+    const next = this.#nextStep;
+    this.#nextStep = undefined;
+    return next;
+  }
   /** いま続きとして流しているやり残し。片づいたら外すために持つ。 */
   #resuming?: string;
   /** いま支度している・流している続き（`#resuming`）が、どのスマホの頼みの回から出たやり残しか（`#continuingRequest`）。 */
@@ -4896,6 +4908,8 @@ export class UiServer {
      * 次の依頼で**もう選んでいない所**を書き換えることになる。
      */
     this.#editorNow = opts.editor;
+    // 前の回の後始末が途中で落ちて、渡しそびれた「次の段」を持ち越さない（この回の終わりが決め直す。拾い損ねた分は見回りが拾う）
+    this.#nextStep = undefined;
     // 動いている会話。出来事に添えて流す。画面は、見ている会話のものだけを描く。
     const conversationId = this.#loadedId;
     this.#runningId = conversationId;
@@ -4959,6 +4973,12 @@ export class UiServer {
       // 作業で記憶やファイルが動いている。画面の材料を取り直させる。
       this.broadcast({ type: 'stateChanged' });
       await this.#drainQueue(session);
+      /*
+       * 通った段の次は、この回の後始末を全部終えてから始める。始めるのは次の巡り（setTimeout 0）で、呼んだ側の片づけ
+       * （`#driveStep` の finally の `#step`・`#resuming` を外す所）が先に済む。順番待ちを流したなら `#continueStep` が譲る（人の依頼が先）
+       */
+      const next = this.#takeNextStep();
+      if (next) setTimeout(() => { this.#bg(this.#continueStep(next.session, next.item), '次の段が落ちました'); }, 0);
     }
   }
 
@@ -5203,7 +5223,8 @@ export class UiServer {
       type: 'log', level: 'info',
       text: `一歩ずつ進めます（${at}/${p.total}）: ${step.instruction}`,
     });
-    this.#step = { goalId: goal.id, stepId: step.id, model };
+    const mine = { goalId: goal.id, stepId: step.id, model };
+    this.#step = mine;
     this.#bg(
       this.#drive(
         session, stepPrompt(item.request, step.instruction, at, p.total), item.id,
@@ -5213,7 +5234,9 @@ export class UiServer {
           ...(item.requestId ? { request: item.requestId } : {}),
         },
       )
-        .finally(() => { this.#resuming = undefined; this.#step = undefined; }),
+        // 外すのは自分の段のときだけ。次の段が先に始まっていたら、その段の `#step`・`#resuming` を消さない
+        // （消すと、次の段の終わりを依頼全体の終わりと読んで、残りの段ごとやり残しを閉じる）
+        .finally(() => { if (this.#step === mine) { this.#resuming = undefined; this.#step = undefined; } }),
       '一歩ずつの実行が落ちました',
     );
     return 'started';
@@ -5407,11 +5430,9 @@ export class UiServer {
             const session2 = this.#session;
             const item = (await this.#unfinished.list()).find((u) => u.id === resuming);
             if (session2 && item) {
-              // 立て続けに始めない。この回の後始末（順番待ちの掃き出しまで）を
-              // 終えてから。ここで直に呼ぶと、busy を下ろす前に次が立ち上がる。
-              // この回の後始末（順番待ちの掃き出しまで）が終わってから始める。
-              // 0 だと、busy を下ろし切る前に次が立ち上がって弾かれる。
-              setTimeout(() => { this.#bg(this.#continueStep(session2, item), '次の段が落ちました'); }, 100);
+              // 立て続けに始めない。この回の後始末（会話の書き込み・順番待ちの掃き出しまで）を終えてから、`#drive` の終わりが始める。
+              // 時計（100ms 後）で始めていたので、後始末が 100ms を超える機械では前の回の終わりと重なった（`#nextStep`）
+              this.#nextStep = { session: session2, item };
             }
           }
           return;
