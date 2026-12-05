@@ -52,6 +52,8 @@ export function dailyDue(time: string, now?: Date): boolean;
 export function serializeFile(g: Graph, wf: Workflow | undefined, view: string): string;
 export function parseFile(text: string): { graph: Graph; workflow?: Workflow; view: 'graph' | 'flow' | 'text'; problems: string[] };
 export function isDirection(d: unknown): boolean;
+export function fitGraphViewport(graph: Graph, width: number, height: number):
+  { zoom: number; minZoom: number; pan: { x: number; y: number } };
 export function autoLayout(g: Graph, dir?: string, opts?: { width?: number }): Graph;
 export function sampleFizzBuzz(): Graph;
 export function sampleHello(): Graph;

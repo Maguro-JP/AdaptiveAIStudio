@@ -7,7 +7,7 @@ import {
   duplicateNodes, compile, wrapForNode, run, makeHistory, searchBlocks, graphFormatGuide, emptyWorkflow, makeStep,
   walkSteps, nextStepId, availableOutputs, compileWorkflow, runWorkflow, graphToWorkflow, workflowToGraph, dailyDue,
   serializeFile, parseFile, isDirection, autoLayout, sampleFizzBuzz, sampleHello, sampleUmbrella, parseGraph,
-  normalizeDirection, isBranch, WHEN_FIELDS, WHEN_OP, COMPARE_WORDS, VIEWS,
+  normalizeDirection, isBranch, WHEN_FIELDS, WHEN_OP, COMPARE_WORDS, VIEWS, fitGraphViewport,
 } from './blocks-core.js';
 
 const $ = (id) => document.getElementById(id);
@@ -43,6 +43,7 @@ const S = {
   selected: new Set(),
   pan: { x: 0, y: 0 },
   zoom: 1,
+  minZoom: 0.3,
   shown: new Map(),
   /** 動かしたときに各手順が出した値（文章の形で行の横に出す）。id → { count, last, yes, no } */
   seen: new Map(),
@@ -297,16 +298,8 @@ function applyView() {
 
 /** 全部のブロックが見えるように、大きさと位置を合わせる（大きくはしない） */
 function fitView() {
-  if (!S.graph.nodes.length) { S.pan = { x: 0, y: 0 }; S.zoom = 1; return; }
   const r = $('stage').getBoundingClientRect();
-  const xs = S.graph.nodes.map((n) => n.x);
-  const ys = S.graph.nodes.map((n) => n.y);
-  const x0 = Math.min(...xs) - 20;
-  const y0 = Math.min(...ys) - 20;
-  const w = Math.max(...xs) + 240 - x0;
-  const h = Math.max(...ys) + 280 - y0;
-  S.zoom = Math.max(0.3, Math.min(1, r.width / w, r.height / h));
-  S.pan = { x: -x0 * S.zoom, y: -y0 * S.zoom };
+  Object.assign(S, fitGraphViewport(S.graph, r.width, r.height));
 }
 
 function renderGraph() {
@@ -437,7 +430,7 @@ function wireStage() {
     e.preventDefault();
     const r = stage.getBoundingClientRect();
     const before = toWorld(e.clientX, e.clientY);
-    S.zoom = Math.min(2, Math.max(0.3, S.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
+    S.zoom = Math.min(2, Math.max(S.minZoom, S.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
     S.pan.x = e.clientX - r.left - before.x * S.zoom;
     S.pan.y = e.clientY - r.top - before.y * S.zoom;
     applyView();
@@ -983,7 +976,7 @@ for (const b of document.querySelectorAll('[data-dir]')) b.addEventListener('cli
 $('runIt').onclick = () => void runNow();
 $('saveOne').onclick = () => void save();
 $('openOne').onclick = () => void open();
-$('newOne').onclick = () => { S.pan = { x: 0, y: 0 }; S.zoom = 1; S.graph = emptyGraph(); S.workflow = emptyWorkflow(); S.fileName = ''; S.shown.clear(); S.failed = undefined; remember(); renderAll(); armTrigger(); note('空にしました（↶ で戻せます）'); };
+$('newOne').onclick = () => { S.pan = { x: 0, y: 0 }; S.zoom = 1; S.minZoom = 0.3; S.graph = emptyGraph(); S.workflow = emptyWorkflow(); S.fileName = ''; S.shown.clear(); S.failed = undefined; remember(); renderAll(); armTrigger(); note('空にしました（↶ で戻せます）'); };
 $('undo').onclick = doUndo;
 $('redo').onclick = doRedo;
 $('tidy').onclick = () => { autoLayout(S.graph, S.dir, { width: $('stage').clientWidth }); remember(); fitView(); renderGraph(); note(`${DIRECTIONS[S.dir].title}に並べ直しました（中身は同じです）`); };
