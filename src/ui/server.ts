@@ -459,6 +459,10 @@ export class UiServer {
    * 2MB あれば足りる。
    */
   static readonly RESTORE_TAIL = 2 * 1024 * 1024;
+  /** 止めるとき、止めた依頼のやり残しを書き終えるのを待つ上限（ミリ秒）。書き込みが詰まっても、止めるのは止める。 */
+  static readonly STOP_RECORD_WAIT_MS = 10_000;
+  /** 本体で走っている依頼の、やり残しを書き終えるまでの約束（`#drive` が足して、書き終えたら外す）。 */
+  readonly #recording = new Set<Promise<void>>();
   /** 順番待ちの依頼を、始められないまま何回まで戻すか。超えたら外して送り直しを頼む（見回りのたびに同じ失敗を言い続けない）。 */
   static readonly QUEUE_TRIES = 3;
   #idleTimer?: ReturnType<typeof setInterval>;
@@ -1432,6 +1436,16 @@ export class UiServer {
     // 途中の頼みは、止まったと記録してから閉じる（閉じると走っている依頼が止まる。それを「人が止めた」と書かない）
     await timed('頼みの記録を書くの', async () => this.#requests?.shutdown());
     await timed('会話を閉じるの', async () => this.#session?.close());
+    /*
+     * **止めた依頼のやり残しを書き終えてから先へ進む。**close は走っている依頼を止めるだけで、その依頼の終わり（`#drive` の finally）が
+     * やり残しを書くのを待たない。待たずに返ると、書く前にプロセスが終わって続きが消えるか、起こし直した本体が先に読んで
+     * 「やり残しなし」に見える（Windows の CI で、起こし直したあとのやり残しが空になって出た）。待つのは上限まで
+     */
+    await timed('やり残しを書くの', async () => {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<void>((r) => { timer = setTimeout(r, UiServer.STOP_RECORD_WAIT_MS); timer.unref(); });
+      await Promise.race([Promise.allSettled([...this.#recording]), late]).finally(() => clearTimeout(timer));
+    });
     // 自分の中に立てた口（inproc）も閉じる。閉じないと、画面を止めても
     // プロセスが生き続ける（検査が終わらないことで気づいた）。
     const runtime = this.#runtime as { shutdown?: () => Promise<void> } | undefined;
@@ -4895,6 +4909,10 @@ export class UiServer {
     // 道具が実際に動いたか。**一段の合否は、言葉ではなくここで見る。**
     // 「では、このあと直します」と言っただけの回を「済んだ」と数えていた。
     let didSomething = false;
+    // やり残しを書き終えたら解く。止める側（`stop`）が、止めた依頼のやり残しを書き終えるまで待つのに使う
+    let recorded: () => void = () => undefined;
+    const recording = new Promise<void>((r) => { recorded = r; });
+    this.#recording.add(recording);
     try {
       for await (const event of session.send(text, opts)) {
         if (event.type === 'settled') {
@@ -4914,7 +4932,12 @@ export class UiServer {
     } finally {
       this.#inFlight = undefined;
       this.#editorNow = undefined;
-      await this.#recordUnfinished(text, settled, resuming, didSomething, { ...(opts.said ? { said: opts.said } : {}), ...(conversationId ? { ranIn: conversationId } : {}) });
+      try {
+        await this.#recordUnfinished(text, settled, resuming, didSomething, { ...(opts.said ? { said: opts.said } : {}), ...(conversationId ? { ranIn: conversationId } : {}) });
+      } finally {
+        recorded();
+        this.#recording.delete(recording);
+      }
       // 戻り先が増えたことを画面へ。**触ったのに出ていないと、
       // 戻せることに気づけない。**
       this.broadcast({ type: 'undo' });
