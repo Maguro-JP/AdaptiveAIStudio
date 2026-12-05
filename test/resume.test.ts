@@ -101,8 +101,9 @@ describe('やり残しを、こちらから拾う', () => {
       const store = new UnfinishedWork(join(state, 'unfinished.jsonl'));
       await store.bump(mine.id, Date.now() - 60 * 60_000);
 
-      // 今度は素直に終わる形にしておく。
-      fake.setBehavior({ kind: 'stream', text: '直しました。' });
+      // 今度は素直に終わる形にしておく。書いていないのに「直しました」と言う形は、押し戻して済んだとしない
+      // （work-style の claimsWritten）ので、書かずに済む答えで終える
+      fake.setBehavior({ kind: 'stream', text: 'src を見ました。直す所はありませんでした。' });
 
       // **ここが要点。人は何も言っていない。**手が空いたので、こちらから始める。
       assert.equal(await s.idleTick(session), 'RESUMED', 'こちらから続きを始めていない');

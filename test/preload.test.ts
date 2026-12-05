@@ -7,7 +7,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -337,7 +337,8 @@ describe('温めるモデルは、候補で決めたものに合わせる', () =
     await s.start();
     try {
       await s.preload();
-      assert.deepEqual(paths.map((p) => p.split('/').pop()), ['a-7b.gguf'],
+      // 製品は path.join で組んだその OS の区切りのフルパスを渡す（Windows は \）。名前は basename で取る
+      assert.deepEqual(paths.map((p) => basename(p)), ['a-7b.gguf'],
         `候補の a-7b.gguf ではなく ${JSON.stringify(paths)} を読んでいる`);
     } finally {
       await s.stop();

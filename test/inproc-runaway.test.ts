@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
+import { watchParams, PARAMS_RUNAWAY_RUN } from '../src/runtime/runaway.ts';
 
 /** 何文字まで吐こうとしたか。止まっていなければ、ここまで届く。 */
 const WOULD_EMIT = 4000;
@@ -150,5 +151,102 @@ describe('同じ並びを吐き続けたら、切る', () => {
     const { ran, text } = await ask('答えは 2 です。', '', false);
     assert.equal(ran.stopped, false, '切る必要の無い回で止めている');
     assert.equal(text, '答えは 2 です。');
+  });
+});
+
+/**
+ * ツールの呼び出しの引数は、本文に出ない。本文の見張りには掛からないので、引数の中で同じ並びを組み続けると、
+ * 出力の上限まで終わらなかった（物差しで、4B が最初の呼び出しを 9 分組み続けて時間切れ。docs/CODING.md）。
+ */
+function paramsLib(ran: Ran, unit: string) {
+  return async () => ({
+    getLlama: async () => ({
+      loadModel: async () => ({
+        createContext: async () => ({ getSequence: () => ({}), dispose: async () => {} }),
+      }),
+    }),
+    LlamaChatSession: class {
+      chatWrapper = { wrapperName: 'QwenChatWrapper' };
+      setChatHistory(): void { /* 見ない */ }
+      async prompt(_text: string, o: {
+        onFunctionCallParamsChunk?: (c: { callIndex: number; functionName: string; paramsChunk: string; done: boolean }) => void;
+        signal?: AbortSignal;
+      } = {}): Promise<string> {
+        let n = 0;
+        const head = '{"path": "a.js", "content": "';
+        o.onFunctionCallParamsChunk?.({ callIndex: 0, functionName: 'write_file', paramsChunk: head, done: false });
+        for (; n < WOULD_EMIT && !o.signal?.aborted; n += 1) {
+          o.onFunctionCallParamsChunk?.({ callIndex: 0, functionName: 'write_file', paramsChunk: unit || `line ${n};\\n`, done: false });
+        }
+        ran.emitted = n;
+        ran.stopped = Boolean(o.signal?.aborted);
+        return '';
+      }
+    },
+  });
+}
+
+async function askWithTool(unit: string, stream: boolean): Promise<{ ran: Ran; logs: string[]; raw: string }> {
+  const dir = await tempDir('aas-runaway-params-');
+  await writeFile(join(dir, 'm.gguf'), 'GGUF');
+  const ran: Ran = { emitted: 0, stopped: false };
+  const logs: string[] = [];
+  const rt = new InProcRuntime({
+    modelsDir: dir, port: 0, load: paramsLib(ran, unit), onLog: (line: string) => logs.push(line),
+  } as ConstructorParameters<typeof InProcRuntime>[0]);
+  const { baseUrl } = await rt.ensureLoaded('m.gguf');
+  try {
+    const r = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'm.gguf', stream,
+        messages: [{ role: 'user', content: 'a.js を作ってください' }],
+        tools: [{ type: 'function', function: { name: 'write_file', description: '書く', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } } }],
+      }),
+    });
+    return { ran, logs, raw: await r.text() };
+  } finally { await rt.shutdown(); }
+}
+
+describe('ツールの呼び出しの引数の中で同じ並びを組み続けたら、切る', () => {
+  for (const stream of [true, false]) {
+    test(`**引数の中の繰り返しで、止まる**（${stream ? '流して返す道' : 'まとめて返す道'}）。切れたものとして返し、理由を記録に出す`, async () => {
+      const { ran, logs, raw } = await askWithTool('    x += 1;\\n', stream);
+      assert.equal(ran.stopped, true, '止める合図が立っていない');
+      assert.ok(ran.emitted < WOULD_EMIT, `最後まで組んでいる: ${ran.emitted} 切れ`);
+      assert.ok(logs.some((l) => /ツールの呼び出しの引数で、同じ並びを繰り返していたので止めました/.test(l)), JSON.stringify(logs));
+      // 言い終えていない（`length`）。`stop` で返すと、上の層が完了と読む
+      assert.match(raw, /"finish_reason":\s*"length"/);
+    });
+
+    test(`繰り返さない引数は、最後まで組ませる（対。${stream ? '流して返す道' : 'まとめて返す道'}）`, async () => {
+      const { ran, logs } = await askWithTool('', stream);
+      assert.equal(ran.stopped, false, '切る必要の無い回で止めている');
+      assert.equal(ran.emitted, WOULD_EMIT);
+      assert.ok(!logs.some((l) => /繰り返していたので止めました/.test(l)));
+    });
+  }
+});
+
+describe('引数の見張りは、呼び出しごとに数え直す', () => {
+  test('**前の呼び出しの末尾と次の呼び出しの頭が同じ並びでも、つないで暴走と数えない**（それぞれは上限より短い）', () => {
+    const notes: string[] = [];
+    const watch = watchParams((n) => notes.push(n));
+    const half = 'ab'.repeat(Math.ceil(PARAMS_RUNAWAY_RUN * 0.4));
+    // 切れ目で渡る分だけを見る（呼び出しごとの頭の `{"` を付けると、つないでも並びが切れて、数え直しを外しても見分けられない）
+    watch({ callIndex: 0, paramsChunk: half });
+    watch({ callIndex: 1, paramsChunk: half });
+    assert.deepEqual(notes, [], '別の呼び出しをつないで、暴走と数えた');
+  });
+
+  test('同じ呼び出しの中で同じだけ続けば、暴走と数える（対）', () => {
+    const notes: string[] = [];
+    const watch = watchParams((n) => notes.push(n));
+    const half = 'ab'.repeat(Math.ceil(PARAMS_RUNAWAY_RUN * 0.4));
+    watch({ callIndex: 0, paramsChunk: half });
+    watch({ callIndex: 0, paramsChunk: half });
+    assert.equal(notes.length, 1, '同じ呼び出しの中の繰り返しを見逃した');
+    assert.match(notes[0]!, /ツールの呼び出しの引数で、同じ並びを繰り返していたので止めました/);
   });
 });

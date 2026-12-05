@@ -54,6 +54,32 @@ export function findRunaway(text: string, opts: RunawayOptions = {}): number {
 }
 
 /**
+ * ツールの呼び出しの引数の中で、これだけ同じ並びが続いたら暴走とみなす。
+ * 本文（200 文字）より長く取る（書き込む中身には、同じ行が何行か続くことが在る）。私の推測で決めた値。
+ */
+export const PARAMS_RUNAWAY_RUN = 600;
+
+/**
+ * ツールの呼び出しの引数を組んでいる間の暴走を見る（引数は本文に出ないので、本文の見張りには掛からない）。
+ * 物差しで、4B が最初の呼び出しを 9 分組み続けて時間切れになった（本文は 7 トークン。docs/CODING.md）。
+ * 呼び出しごとに、直近だけを持つ。見つけたら一度だけ `onRunaway` を呼ぶ。
+ */
+export function watchParams(onRunaway: (note: string) => void): (c: { callIndex: number; paramsChunk: string }) => void {
+  let index = -1;
+  let tail = '';
+  let found = false;
+  return (c) => {
+    if (found) return;
+    if (c.callIndex !== index) { index = c.callIndex; tail = ''; }
+    tail = (tail + c.paramsChunk).slice(-PARAMS_RUNAWAY_RUN * 2);
+    const at = findRunaway(tail, { minRun: PARAMS_RUNAWAY_RUN });
+    if (at < 0) return;
+    found = true;
+    onRunaway(`ツールの呼び出しの引数で、${runawayNote(tail, at)}`);
+  };
+}
+
+/**
  * 止めた理由を、記録の一行にする。
  *
  * **何が起きたかを、その場で言う。**黙って切ると「途中で終わった」に見える。

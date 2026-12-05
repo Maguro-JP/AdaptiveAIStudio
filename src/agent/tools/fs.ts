@@ -9,6 +9,7 @@ import { applyEdit, nearestTo } from './write-kind.ts';
 import { Ignores } from '../ignore.ts';
 import { contentOf, readPrior, isAbsent, type FileContent } from '../../harness/put-back.ts';
 import { decodeForReading } from './decode.ts';
+import { syntaxProblem, syntaxNote } from './syntax.ts';
 
 /**
  * utf8 で読めない中身の代わりに、差分へ出す一行。
@@ -123,7 +124,8 @@ export const readFileTool: Tool = {
       }
       const last = from - 1 + taken.length;
       if (last < all.length) return ok(`${head}${numbered}${rest(last)}`);
-      return ok(`${head}${numbered}`);
+      // 先頭から終わりまで全部を返した（範囲を付けていても、全部を読んだのと同じ。ハーネスが数える）
+      return from === 1 ? { ...ok(`${head}${numbered}`), whole: true } : ok(`${head}${numbered}`);
     } catch (e) {
       return fail(`読めません: ${p} (${describe(e)})`);
     }
@@ -309,6 +311,46 @@ export async function searchText(
     }
   }
   return out;
+}
+
+/** 作業場の全部のファイルと、見なかった所。 */
+export interface WorkspaceFiles {
+  /** 作業場からの相対パス（`/` 区切り） */
+  files: string[];
+  /** 見て回り切らなかった理由（ファイル数・深さの上限、中を見られないフォルダ）。全部見たなら undefined */
+  incomplete?: string;
+}
+
+/**
+ * 作業場のファイルを一覧する（list_files・search_text と同じ見て回り方で、.gitignore に書かれたものは見ない）。
+ *
+ * 機械が作業場全体を見る所（清掃員の守り・安全担当の見回り）が使う。見て回り方を別に書くと、.gitignore を見る／見ない、
+ * 打ち切りを言う／言わない、で片方だけずれる。**見なかった所は incomplete で言う**（全部見た結果として「無い」と言わない）。
+ *
+ * list_files・search_text が決め打ちで飛ばす所（`.` で始まるもの、`build`・`dist`・`target`・`.next`・`.venv`）も、ここでは降りる。
+ * .gitignore に無いなら作業場の一部で、`build/release.ts` や `.storybook/preview.ts` だけが使っている関数もある
+ * （飛ばしたまま incomplete にも入れずにいたので、清掃員がそれを「使われていない」として消せた）。
+ * 一覧に入れないのは次の三つだけで、どれも作業場のコードではない:
+ *   - `.git`（git の中身）と `node_modules`（入れた依存の中身。依存は安全担当が照会で見る）
+ *   - .gitignore に書かれたもの（そのリポジトリが「見なくていい」と書いたもの）
+ *   - リンク（辿ると作業場の外へ出る。中を指すリンクの先は、元の場所で見ている）
+ */
+export async function workspaceFiles(root: string): Promise<WorkspaceFiles> {
+  const abs = await realSafeResolve(root, '.');
+  if (!abs) return { files: [], incomplete: '作業場を開けません' };
+  const files: string[] = [];
+  const walked: Walked = { capped: false, everywhere: true };
+  try {
+    await walk(abs, root, files, 0, await ignoresFor(root, '.'), walked);
+  } catch (e) {
+    return { files, incomplete: `作業場を一覧できません（${describe(e)}）` };
+  }
+  const why = [
+    walked.capped ? `ファイルが多いので ${WALK_FILES} 個までしか見ていません` : '',
+    walked.deep ? `${WALK_DEPTH} 階より深い所は見ていません` : '',
+    walked.unreadableDirs ? `中を見られないフォルダが ${walked.unreadableDirs} 個あります` : '',
+  ].filter((s) => s !== '');
+  return why.length > 0 ? { files, incomplete: why.join('。') } : { files };
 }
 
 /**
@@ -565,7 +607,10 @@ async function commit(
     const { added, removed } = diffStat(applied);
     // **書いたものを、書いた側から知らせる。**提案そのままの差分と食い違うため。
     ctx.wrote?.(display, applied, created);
-    return ok((created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial);
+    const done = (created ? `作成: ${display}（${added}行）` : `更新: ${display}（+${added} -${removed}）`) + partial;
+    // **書いたあとに構文を確かめ、壊れていたらその場で言う。**言わなければ、動かすまで誰も気付かない（src/agent/tools/syntax.ts）
+    const broken = opaque ? undefined : await syntaxProblem(abs, body);
+    return ok(broken === undefined ? done : `${done}\n${syntaxNote(display, broken)}`);
   });
 }
 
@@ -748,8 +793,11 @@ export const editFileTool: Tool = {
     // 「無い」と言われて、モデルは同じことを何度も試す。合わせてから探す。
     const lfBefore = toLf(before);
     let text = lfBefore;
-    let loose = false;
-    let how: string | undefined;
+    /*
+     * どう譲って当てたか。**全部を集める。**一つだけ持って上書きしていたので、行番号を外したうえで両端で当てたとき、
+     * 並べた直しの 1 つ目を両端で当て 2 つ目を字下げで当てたときに、「真ん中は違っていました」が消えていた
+     */
+    const notes = new Set<'anchor' | 'loose' | 'numbered'>();
     for (const [i, e] of list.entries()) {
       // 何番目かは、二つ以上あるときだけ言う。一つのときに「1 つ目」と
       // 言われても、どれのことか分からない。
@@ -776,7 +824,9 @@ export const editFileTool: Tool = {
         );
       }
       text = got.text;
-      if (got.loose) { loose = true; how = got.how; }
+      if (got.how === 'anchor') notes.add('anchor');
+      else if (got.loose && got.how !== 'exact') notes.add('loose');
+      if (got.numbered) notes.add('numbered');
     }
 
     // **ゆるく当てたことは黙らない。**字下げや行末の空白が違っていたので
@@ -785,13 +835,19 @@ export const editFileTool: Tool = {
     const got = await commit(ctx, abs, p, text);
     // **どう譲って当てたかを、必ず言う。**黙って当てると、渡した文字列が
     // 正しかったのだと思い込んだまま、次も同じ形で渡してくる。
-    if (loose && !got.isError) {
-      const note = how === 'anchor'
-        ? '（最初と最後の行だけが一致したので、その間を丸ごと置き換えました。'
+    if (notes.size > 0 && !got.isError) {
+      const said: string[] = [];
+      if (notes.has('anchor')) {
+        said.push('（最初と最後の行だけが一致したので、その間を丸ごと置き換えました。'
           + '**渡された find の真ん中は、ファイルの中身と違っていました。**'
-          + '意図と違っていたら、read_file で読み直して確かめてください）'
-        : '（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）';
-      return { ...got, content: `${got.content}\n${note}` };
+          + '意図と違っていたら、read_file で読み直して確かめてください）');
+      }
+      if (notes.has('loose')) said.push('（字下げか行末の空白が違っていたので、ファイルの側に合わせて当てました）');
+      if (notes.has('numbered')) {
+        said.push('（find の行の頭に read_file の行番号（「11<タブ>」の形）が付いていたので、外して当てました。'
+          + '次からは、行番号を付けずにファイルの中身だけを find と replace に渡してください）');
+      }
+      return { ...got, content: `${got.content}\n${said.join('\n')}` };
     }
     return got;
   },
@@ -823,6 +879,11 @@ interface Walked {
   skipped?: string[];
   /** 辿らなかったリンクの数 */
   links?: number;
+  /**
+   * 決め打ちで飛ばす所（`.` で始まるもの、`dist`・`build` などの名前）も降りる。機械が作業場全体を確かめる所（`workspaceFiles`）が立てる。
+   * それでも `.git` と `node_modules` は降りない（作業場のコードではない）。.gitignore に書かれたものも見ない
+   */
+  everywhere?: boolean;
 }
 
 /**
@@ -858,8 +919,9 @@ async function walk(
     if (!isAbsent(e) && capped) capped.unreadableDirs = (capped.unreadableDirs ?? 0) + 1;
     return;
   }
+  const everywhere = capped?.everywhere === true;
   for (const e of entries) {
-    if (e.name.startsWith('.') && e.name !== '.github') {
+    if (e.name === '.git' || (!everywhere && e.name.startsWith('.') && e.name !== '.github')) {
       if (capped && e.name !== '.git') capped.dots = (capped.dots ?? 0) + 1;
       continue;
     }
@@ -869,7 +931,7 @@ async function walk(
     if (ign?.ignores(rel, e.isDirectory())) continue;
     // 決め打ちで飛ばす名前（`dist`・`build` など）は、.gitignore に無くても見ない（大きい）。ただし黙って落とさず、飛ばした所を数える
     // （`node_modules` と `.git` は説明に書いてあるので数えない）
-    if (SKIP_DIRS.has(e.name)) {
+    if (SKIP_DIRS.has(e.name) && (!everywhere || e.name === 'node_modules')) {
       if (capped && e.isDirectory() && e.name !== 'node_modules' && e.name !== '.git') (capped.skipped ??= []).push(rel);
       continue;
     }

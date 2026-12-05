@@ -33,7 +33,7 @@ import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
-import { findRunaway, runawayNote } from './runaway.ts';
+import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
 import {
   DEFAULT_KV_CACHE_TYPE, KV_CACHE_RATIO, kvCacheTypeFor, describePlacement, isMemoryFailure, optionWant, pickOption, placementOptions, planPlacement, reportedRam, retryLadder, runLadder,
@@ -1849,6 +1849,7 @@ export class InProcRuntime implements LocalRuntime {
        */
       let saw = '';
       let cutAt = -1;
+      let paramsRunaway = false;
       try {
         ({ text, cutOff } = await askLane(lane, asked, {
           ...opts,
@@ -1861,6 +1862,8 @@ export class InProcRuntime implements LocalRuntime {
             this.#opts.onLog?.(runawayNote(saw, at));
             stop.abort();
           },
+          // ツールの呼び出しの引数の中の暴走も切る（本文に出ないので、上の見張りには掛からない）
+          onFunctionCallParamsChunk: watchParams((note) => { paramsRunaway = true; this.#opts.onLog?.(note); stop.abort(); }),
         }));
       } catch (e) {
         if (calls.length === 0) throw e;
@@ -1868,7 +1871,7 @@ export class InProcRuntime implements LocalRuntime {
       // 切ったなら、こちらが見ていた分だけを返す（返り値は切った後を含みうる）。
       if (cutAt >= 0) text = saw.slice(0, cutAt);
       // 繰り返しで切った答えは、言い終えていない（`length` で終える。`stop` で返すと上の層が完了と読んでいた）
-      if (cutAt >= 0) cutOff = true;
+      if (cutAt >= 0 || paramsRunaway) cutOff = true;
       // 本文で渡したときは、本文から拾う。
       if (asText) {
         const salvaged = extractToolCalls(text, knownTool);
@@ -2003,6 +2006,8 @@ export class InProcRuntime implements LocalRuntime {
           this.#opts.onLog?.(runawayNote(all, at));
           stop.abort();
         },
+        // ツールの呼び出しの引数の中の暴走も切る（本文に出ないので、上の見張りには掛からない）
+        onFunctionCallParamsChunk: watchParams((note) => { runaway = true; this.#opts.onLog?.(note); stop.abort(); }),
       }));
       // 返り値は上限で切れたかしか知らない。繰り返しで切ったことは、こちらで立て直す
       if (runaway) cutOff = true;
@@ -2078,6 +2083,8 @@ interface PromptOptions {
   onTextChunk?: (text: string) => void;
   /** 本文でも考えごとでも、出た端から来る。最初の 1 トークンの時間と tok/s はこちらで測る。 */
   onResponseChunk?: (chunk: { type?: string; segmentType?: string; text: string; tokens?: unknown[] }) => void;
+  /** ツールの呼び出しの引数が、組まれた端から来る（本文には出ない）。暴走を見るために受ける。 */
+  onFunctionCallParamsChunk?: (chunk: { callIndex: number; functionName?: string; paramsChunk: string; done?: boolean }) => void;
   /** 考えごと（<think>）などに使ってよいトークン数。0 で書かせない。 */
   budgets?: { thoughtTokens?: number };
   /** 画面が「やめる」を押したら、生成そのものを止める。 */

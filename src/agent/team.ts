@@ -125,6 +125,8 @@ export class Team {
     const assigned = item.roleId ? this.#opts.assign?.(item.roleId, item) : undefined;
     const agent = new Agent(this.#orchestrator, {
       candidates,
+      // 段取りの担当の 1 件は、狭く切った 1 つの仕事（測って「サブエージェントなら使える」段のモデルに任せられる。docs/CODING.md）
+      narrow: true,
       system: assigned?.system ?? this.#opts.system,
       tools: assigned?.tools ?? this.#opts.toolsFor?.(item) ?? this.#opts.tools,
       root: this.#opts.root,

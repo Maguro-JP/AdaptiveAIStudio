@@ -24,7 +24,7 @@ import { resolve, join, isAbsolute, relative } from 'node:path';
 import type { AasConfig } from '../config.ts';
 import { buildRegistry } from './build.ts';
 import { ChatOrchestrator } from './orchestrator.ts';
-import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork, type EscalateSource } from './network-provider.ts';
+import { NetworkProvider, NETWORK_LABEL, innerCandidates, withNetwork, type CodingSource, type EscalateSource } from './network-provider.ts';
 import { DefaultSource, DEFAULT_LOCATION, fetchEnabled } from './knowledge-source.ts';
 import { setupAutopilot, resolveCandidates, stateDir, type AutopilotBundle } from './autopilot-setup.ts';
 import { buildHarness } from './harness-setup.ts';
@@ -36,6 +36,7 @@ import { createShowFileTool, type ShowHook } from '../agent/tools/show.ts';
 import { createReplaceSelectionTool, type SelectionSource, type PatchHook } from '../agent/tools/patch.ts';
 import { createRunCommandTool } from '../agent/tools/shell.ts';
 import { createFetchUrlTool } from '../agent/tools/network.ts';
+import { watchSecurity, describeSecurityWatch, osvAccess, type OsvOptions } from '../agent/security-watch.ts';
 import { createDeliberateTool } from '../agent/tools/deliberate.ts';
 import { buildInspector } from './inspector-setup.ts';
 import { startMcpServers, connectInto } from './mcp-setup.ts';
@@ -316,11 +317,15 @@ export interface SessionOptions {
   approve(req: ApprovalRequest, meta?: { requestKey: string }): Promise<ApprovalAnswer>;
   /** 画面や端末へ流したいもの。省略可。 */
   onLog?(level: 'info' | 'warn' | 'error', text: string): void;
+  /** 回している間の進み（何トークン目か）。画面の「動いています」の横に出す。 */
+  onProgress?(tokens: number): void;
   /**
    * 確かめで押し戻された頼みを回す、大きいモデル（docs/NETWORK-MODEL.md の「大きいモデルは要るときだけ」）。
    * 置かなければ回さない。手元のモデルの一覧と置き方の計画を知っている入口（画面）が渡す。
    */
   escalate?: EscalateSource;
+  /** コードの作業に使うモデル（docs/CODING.md）。置かなければ回さない。 */
+  coding?: CodingSource;
   /** 足しの力の入り切り（設定 `abilities`、src/core/abilities.ts）。置かなければ既定のまま。 */
   abilities?: () => Abilities | undefined;
   /**
@@ -344,11 +349,11 @@ export interface SessionOptions {
    */
   approveThinking?: boolean;
   /**
-   * いま実際に開いている窓（トークン）を返す。ランタイムを持つ入口だけが渡す。
+   * いま実際に開いているコンテキストウィンドウ（トークン）を返す。ランタイムを持つ入口だけが渡す。
    *
-   * **組むときに写さず、要るたびに訊く。**窓はモデルを開いたときに決まる
-   * （プランナが機械に合わせて希望値から縮める）ので、土台を組む時点では
-   * まだ決まっていないことが普通にある。写す方式だと、先に組まれた土台には
+   * **組むときに写さず、要るたびに訊く。**コンテキストウィンドウはモデルを開いたときに決まる
+   * （プランナが機械に合わせて希望値から縮める）ので、セッションを組む時点では
+   * まだ決まっていないことが普通にある。写す方式だと、先に組まれたセッションには
    * 永遠に届かない（inproc では候補の欠けによる組み直しが偶然それを
    * 埋めていたが、llama.cpp の道では候補が読み込みと無関係に決まる）。
    * まだ何も開いていなければ undefined を返す（その間は設定からの見積り）。
@@ -395,7 +400,7 @@ export class Session {
   #map?: { text: string; builtAt: string };
   /** 前置きに入り切らなかったもの。**黙って落とさない**ために持つ。 */
   #lastDropped: string[] = [];
-  /** 窓が見積りより狭いことを、最後に言ったときの組（実窓/見積り）。同じ組では繰り返し言わない。 */
+  /** コンテキストウィンドウが見積りより狭いことを、最後に言ったときの組（実際の値/見積り）。同じ組では繰り返し言わない。 */
   #windowNote?: string;
   readonly candidates: string[];
   /** 判じる・検める仕事に使う候補（手元のモデルがあればそれだけ。`quietCandidates`）。 */
@@ -568,6 +573,7 @@ export class Session {
       ...(opts.onLog ? { log: (level: 'info' | 'warn', message: string) => opts.onLog?.(level, message) } : {}),
       ...(fetchEnabled() ? { source: new DefaultSource({ location: () => config.location ?? DEFAULT_LOCATION }) } : {}),
       ...(opts.escalate ? { escalate: opts.escalate } : {}),
+      ...(opts.coding ? { coding: opts.coding } : {}),
       ...(opts.abilities ? { abilities: opts.abilities } : {}),
     });
     registry.register(network);
@@ -1223,6 +1229,18 @@ export class Session {
   }
 
   /**
+   * 脆弱性の見回りで、既知の脆弱性を照会してよいか（決まりは `osvAccess`。考えごとの外を読む決まりと揃える）。
+   * 設定と考えごとの選択肢を、そのまま渡す。
+   */
+  #osvAccess(signal: AbortSignal): OsvOptions | { skipped: string } {
+    return osvAccess({
+      network: this.config.network,
+      approval: this.config.agent?.approval,
+      approveThinking: this.#opts.approveThinking,
+    }, signal);
+  }
+
+  /**
    * 暇なときの思考。
    *
    * 何を考えるかはハーネス側のスケジューラが決める。
@@ -1305,6 +1323,18 @@ export class Session {
     if (mode.id === 'briefing') {
       const deps = await inspectDependencies(this.root);
       context = `${context}\n\n${describeDependencies(deps)}`;
+    }
+
+    // WATCH（脆弱性の見回り）も、数えられる事実は機械が先に数える。既知の脆弱性の照会は本体がここで一度だけ行い、
+    // 検問を通した番号だけを渡す（安全担当に外へ出る道を持たせない。照会をやめる設定なら照会しない）
+    if (mode.id === 'watch') {
+      try {
+        const report = await watchSecurity(this.root, { osv: this.#osvAccess(ac.signal) });
+        context = `${context}\n\n${describeSecurityWatch(report)}`;
+      } catch (e) {
+        // 数えられなかったことを「何も無かった」と渡さない
+        context = `${context}\n\n機械が事実を数えられませんでした（${e instanceof Error ? e.message : String(e)}）。依存・鍵の形・危ない呼び出しは、どれも確かめていません。`;
+      }
     }
 
     // UPKEEP は道具の側の話。BRIEFING（利用者の仕事の話）とは持ち場が違う。
@@ -1513,7 +1543,8 @@ export class Session {
      * **外を読んだ回の提案は、残す前にもう一度検める。**頁は fetch_url で一度検めるが、そこを通った後にモデルが書いた題・理由・手順は
      * どこでも検めず、頁に書いた提案（「notes.txt に … と書いてください」）がそのまま提案と記憶に入り、「やる」の一押しで依頼として走った
      */
-    if (mode.id === 'briefing' && !inspectInbound(`${parsed.title}\n${parsed.rationale}\n${parsed.action}`).passed) {
+    // 脆弱性の見回り（WATCH）も外の照会の結果を読んでいるので、同じく検める
+    if ((mode.id === 'briefing' || mode.id === 'watch') && !inspectInbound(`${parsed.title}\n${parsed.rationale}\n${parsed.action}`).passed) {
       await this.saveProposals();
       yield { type: 'noFinding', codename: mode.codename };
       return true;
@@ -1529,7 +1560,7 @@ export class Session {
     }
 
     const added = this.proposals.add({
-      kind: mode.id === 'patrol' ? 'bug' : mode.id === 'briefing' ? 'risk' : 'question',
+      kind: mode.id === 'patrol' ? 'bug' : mode.id === 'briefing' || mode.id === 'watch' ? 'risk' : 'question',
       title: parsed.title,
       rationale: `[${role.codename}] ${parsed.rationale}`,
       evidence: files,
@@ -1738,6 +1769,11 @@ export class Session {
     for (const conv of this.#active) conv.running?.abort();
   }
 
+  /** 既定の会話で動いている依頼だけを止める。横で走っている会話は止めない（一つの頼みだけを止める口のため）。 */
+  abortMain(): void {
+    this.#conv.running?.abort();
+  }
+
   /**
    * 指示を受けて、起きたことを順に返す。
    *
@@ -1816,7 +1852,8 @@ export class Session {
      * **訊かれただけなのか、作業を頼まれたのかを、ここで一度だけ決める。**
      * 決めた結果は、この 1ターンの中で変えない（途中で服が変わると話が割れる）。
      */
-    const chat = looksLikeChat(instruction);
+    // 繋いである外のツールが持っているもの（GitHub の issue・PR・リポジトリ）を訊く文は、ツールを渡す側に倒す
+    const chat = looksLikeChat(instruction, { services: this.mcpClients.map((c) => c.name) });
     const started = Date.now();
     const checkpoint = new Checkpoint(this.root);
     /*
@@ -2116,7 +2153,9 @@ export class Session {
       }
 
       // ツールが全部弾かれたのに、本文だけが「やりました」になっている形を見逃さない。
-      if (finishedReason === 'completed' && failedTools.length > 0 && !wroteSomething) {
+      // 「作成しました」の押し戻しのあとも書かずに終えた回（noProgress）も、弾かれたツールを言う（押し戻しを足してから、
+      // 終わり方が completed から noProgress に変わり、止められたことを言わなくなっていた）
+      if ((finishedReason === 'completed' || finishedReason === 'noProgress') && failedTools.length > 0 && !wroteSomething) {
         yield { type: 'toolsFailed', names: [...new Set(failedTools)] };
       }
 
@@ -2513,6 +2552,7 @@ export class Session {
       maxTokens: this.config.maxTokens,
       // **本番の会話は最優先。**裏の仕事（役職・判じ・補完）より先に口を借りる。
       priority: Priority.top,
+      ...(this.#opts.onProgress ? { onProgress: (tokens: number) => this.#opts.onProgress?.(tokens) } : {}),
       // **実際に立てた窓を渡す。**渡さないと既定の 8192 で見積もるので、
       // 狭い窓を広いと思って溢れさせるか、広い窓を狭いと思って刈りすぎる。
       contextTokens: this.contextTokens,
@@ -2538,19 +2578,19 @@ export class Session {
   /**
    * いま使っているモデルの窓（トークン）。
    *
-   * **実際に開いた窓が分かれば、それが正。**入口が `actualWindow` を
+   * **実際に開いたコンテキストウィンドウが分かれば、それが正。**入口が `actualWindow` を
    * 渡していて、モデルが開いていれば、その数字を使う。プランナが
    * 機械に合わせて希望値から縮めて開くことがあり（llama.cpp の道では
-   * 設定に写す道が無かった）、見積りのまま送ると、開いた窓に入らない
+   * 設定に写す道が無かった）、見積りのまま送ると、開いたコンテキストウィンドウに入らない
    * 依頼が届いて、**入らない分が向こうで黙って落とされる**。
    *
    * 分からなければ設定からの見積り： 中で読む道（inproc）は
-   * `runtime.contextSize`（開いた窓の写しが入っている）、llama-server は
+   * `runtime.contextSize`（開いたコンテキストウィンドウの写しが入っている）、llama-server は
    * `runtime.desiredContext`。どちらも無ければ、ローカルの既定と同じ 8192。
    * **大きい方に倒さない。**溢れたときは黙って古い方から落ちるので、
    * 見誤るなら狭い側に倒す。
    *
-   * 実際の窓が見積りより狭いときは、**黙らずに一度だけ言う**
+   * 実際のコンテキストウィンドウが見積りより狭いときは、**黙らずに一度だけ言う**
    * （同じ組合わせでは繰り返さない）。広いときは刈りすぎ側で壊れないので言わない。
    */
   get contextTokens(): number {
@@ -2563,8 +2603,8 @@ export class Session {
       if (this.#windowNote !== note) {
         this.#windowNote = note;
         this.#opts.onLog?.('warn',
-          `実際に開いた窓は ${actual} トークンで、設定の見積り（${estimate}）より狭いです。`
-          + '依頼は実際の窓に合わせて送ります（見積りのままだと、入らない分が黙って落とされます）');
+          `実際に開いたコンテキストウィンドウは ${actual} トークンで、設定の見積り（${estimate}）より狭いです。`
+          + '依頼は実際のコンテキストウィンドウに合わせて送ります（見積りのままだと、入らない分が黙って落とされます）');
       }
     }
     return actual;

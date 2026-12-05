@@ -105,6 +105,22 @@ const check = async (name, fn) => {
   }
 };
 
+/*
+ * **--no-model で回すなら、モデルが無いことを先に（と最後に）確かめる。**
+ *
+ * 本体はモデルが一つも無いと、起こしたときに推奨のモデルを自分から取りに行く。配布元へ繋がる機械では
+ * 押している途中に取り終わり、「送ると断る」「まだ話せません」の確かめが、モデルの在る画面を押して落ちた
+ * （2026-12-02。落ちた理由の文からは、前提が崩れたことが読めなかった）。前提が崩れたら、そう言う。
+ * 起こす側は設定 `runtime.autoFetch: false` で起こす（`scripts/sweep-home.mjs`）。
+ */
+const noModelHolds = (when) => check(`モデルを置いていない前提（${when}）`, async () => {
+  const m = await p.evaluate(() => fetch('/api/models').then((r) => r.json()));
+  const have = (m.installed ?? []).map((x) => x.ref);
+  if (have.length > 0) throw new Error(`モデルが在る: ${have.join(', ')}（保存先 ${m.modelsDir}）`);
+  if (m.fetching) throw new Error(`モデルを取りに行っている（${m.fetching.id}・${m.fetching.state}）。起こす側で runtime.autoFetch を false にする`);
+});
+if (noModel) await noModelHolds('はじめ');
+
 // 横の板：畳んで、開き直せるか
 await check('板を畳む', async () => {
   await p.locator('#sideToggle').click();
@@ -702,9 +718,17 @@ await check('見本帳から GitHub を繋ぐ', async () => {
     const field = card.locator('input[type="password"]').first();
     await field.fill('ghp_sweep_dummy');
     await card.locator('button.primary').click();
-    await p.waitForTimeout(1800);
+    // 押した答えは、繋いで確かめてから出る。出るまで待つ（途中の「確かめています…」で判じない）。
+    // 起こす側（check.mjs・check-bundle.mjs）は、本体を AAS_GITHUB_MCP_URL で手元の偽の GitHub に向けている。
+    // 向けていない本体に対して回すと、本物の繋ぎ先へ、この偽のトークンで名乗りに行く（断られるだけで、何も起きない）
+    await p.waitForFunction(() => {
+      const t = document.getElementById('ghNote')?.textContent ?? '';
+      return t !== '' && !/確かめています…$/.test(t);
+    }, null, { timeout: 40000 });
     const note = await p.locator('#ghNote').innerText();
     if (!note.includes('設定に書きました')) throw new Error(`繋げていない: ${note.slice(0, 100)}`);
+    // 繋がったか・なぜ駄目かを、押した答えで言うこと（「次の依頼のときから使えます」とだけ言う形に戻さない）
+    if (!/つながりました|つながりませんでした/.test(note)) throw new Error(`繋がったかどうかを言っていない: ${note.slice(0, 100)}`);
     // **入れた値を画面に残さない。**
     const left = await card.locator('input[type="password"]').first().inputValue();
     if (left !== '') throw new Error('合言葉が入力欄に残っている');
@@ -2158,6 +2182,7 @@ await check('状態が読めなくても、画面は止まらない', async () =
   if ((await notes()).includes('状態を読めませんでした')) throw new Error('読めるようになっても、読めなかった知らせが残っている');
 });
 
+if (noModel) await noModelHolds('おわり');
 if (shot) await p.screenshot({ path: shot, fullPage: false });
 await b.close();
 console.log(bad.length === 0 ? '見つかった不具合: なし' : `見つかった不具合 ${bad.length} 件:\n- ${bad.join('\n- ')}`);

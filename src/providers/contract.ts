@@ -112,8 +112,18 @@ export interface ProviderRequest {
   tools?: ToolSchema[];
   /** 優先度。無ければ既定（中）。inproc の口の貸し出し順に効く。外の相手（雲）は見ない。 */
   priority?: Priority;
+  /**
+   * 回している間の進み（何トークン目か）を受け取る。本文が出ない間（入力を読む間・ツールの呼び出しを組む間）も呼ばれる。
+   * 中で読む口の合図（`: working <数>`）から取る。数を言わない相手では呼ばれない。
+   */
+  onProgress?: (tokens: number) => void;
   /** 補助の呼び出し（会話の続きではない）。inproc は補助用の口で回し、会話の続きを壊さない。外の相手は見ない。 */
   aux?: boolean;
+  /**
+   * 狭く切った 1 つの仕事（段取りの担当の 1 件）。ネットワークの送り口が、コードの作業に使うモデルを選ぶときに見る
+   * （測って「サブエージェントなら使える」段の今のモデルを、置き換えない。docs/CODING.md）。ほかの相手は見ない。
+   */
+  narrow?: boolean;
   /**
    * 答えの形（JSON Schema）。置くと、受ける側が文法で縛る（inproc は node-llama-cpp の JSON Schema の文法、
    * OpenAI 互換の相手は `response_format`）。小さいモデルでも形が崩れない。ツールを渡すときは使わない。

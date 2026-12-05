@@ -138,6 +138,11 @@ function jobRow(j, elapsed) {
   return row;
 }
 
+/** ロールの権限を、画面で読める言葉にする（中の語は read・write のまま。src/roles/role.ts の ToolAccess） */
+export const ACCESS_WORDS = {
+  read: '読む', write: '書く', execute: '実行', network: '外を読む', mcp: '外のツール',
+};
+
 export const PANELS = {
   /**
    * 会話。
@@ -1292,11 +1297,14 @@ export const PANELS = {
       const live = s.roles.filter((r) => !r.retired);
       body.append(rows(live, (r) => {
         const row = el('div', 'row');
-        const access = el('span', 'dim', r.access.join('/'));
+        // 権限は語（read/write）のままでは読めない。普通の言葉にして並べる。知らない語はそのまま出す
+        const words = r.access.map((a) => ACCESS_WORDS[a] ?? a);
+        const access = el('span', 'dim', words.join('・') || '権限なし');
         // 狭いと末尾が切れる。**何を許してあるかは、切れて困る。**指せば全部出す。
-        access.title = r.access.join('/');
+        access.title = words.join('・') || '権限なし';
         row.append(el('span', 'key mono', r.codename), el('span', '', r.name), access);
-        row.title = r.disposition;
+        // 何をする人かを先に、どう臨むかを後に（指せば出す。前は気質だけで、何をする人かが分からなかった）
+        row.title = [r.responsibility, r.disposition].filter(Boolean).join('\n');
         return row;
       }));
       const gone = s.roles.filter((r) => r.retired);

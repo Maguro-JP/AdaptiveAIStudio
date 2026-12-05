@@ -17,6 +17,7 @@ AI が読んだファイル・書いたファイルは、その場でカード�
 
 コードを書かずに、ブロックをつないでプログラムを組むこともできます（左上の ▦。[ブロックでつくる](docs/BLOCKS.md)）。
 同じ Wi-Fi のスマホからも頼めます（設定 → スマホ。[スマホから使う](docs/PHONE.md)）。
+GitHub に繋ぐと、会話から issue や PR を読み、PR を作れます（設定 → 外の道具。[GitHub に繋ぐ](docs/GITHUB.md)）。
 行き詰まったら、パネル「アイデア」が、今の作業の語と外の世界の仕組みを掛け合わせた札を出します（⊞ 表示 → アイデア。[アイデア](docs/IDEAS.md)）。
 
 ## はじめに（ここから）
@@ -307,16 +308,16 @@ setup.exe で入れたあと、スタートメニューかデスクトップの�
 モデルにお願いするのではなく、実行の手前で止める。
 詳細は [ハーネス設計](docs/HARNESS.md)。
 
-| 規則 | 止めるもの |
+| 止めるもの | 規則 |
 |---|---|
-| `workspace-boundary` | 作業ディレクトリの外の読み書き |
-| `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み |
-| `test-protection` | テストの削除・skip 化 |
-| `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` |
-| `read-before-write` | 既存ファイルを読まずに全文上書き |
-| `no-repeated-writes` | 同一内容の再書き込み |
-| `blast-radius` | 一度の依頼で上限を超える書き換え |
-| `requires-deliberation` | 守りの仕掛けそのものへの変更、広がりすぎた書き換え（協議を通さない限り） |
+| 作業ディレクトリの外の読み書き | `workspace-boundary` |
+| `.env` / lockfile / `.git` / 鍵への書き込み | `protected-paths` |
+| テストの削除・skip 化 | `test-protection` |
+| `git reset --hard`、再帰削除、`curl \| sh` | `dangerous-commands` |
+| 既存ファイルを読まずに全文上書き | `read-before-write` |
+| 同一内容の再書き込み | `no-repeated-writes` |
+| 一度の依頼で上限を超える書き換え | `blast-radius` |
+| 守りの仕掛けそのものへの変更、広がりすぎた書き換え（協議を通さない限り） | `requires-deliberation` |
 
 #### 検問所（出入りの検査）
 
@@ -471,9 +472,11 @@ playwright-core と Chromium が要ります（配る物には入りません）
 | 監査ログ・チェックポイント | 動作 |
 | ハーネス計測（規則の効き具合を数字で見る） | 動作 |
 | 自発的な調査と提案（待機中に自分で考える） | 動作 |
-| 役職と気質（9名を配属、設定で追加可能） | 動作 |
+| 役職と気質（気質の違う担当を配属、設定で追加可能） | 動作 |
+| 清掃員（汚いコードを片付ける。使われている物を消す書き込みは、書く前に断る） | 動作 |
 | 合議（気質の違う担当を同時に当てる） | 動作 |
-| 思考モード8種（巡回・見回り・振り返り・先読み・外部情報・別案・通し確認・段取り） | 動作 |
+| 思考モード（巡回・見回り・振り返り・先読み・外部情報・別案・通し確認・段取り・整備・発想・脆弱性の見回り） | 動作 |
+| 週に一度の脆弱性の見回り（依存の既知の脆弱性・秘密の混入・危ない呼び出し・作業場の外への書き出し） | 動作 |
 | 日課（今日まだやっていないことを時間で起こす） | 動作 |
 | 思考の予算配分と実績評価 | 動作 |
 | 指揮AI（依頼を分解して割り振る）・サブエージェント | 動作 |
@@ -545,11 +548,13 @@ playwright-core と Chromium が要ります（配る物には入りません）
 - [対話の核](docs/CORE.md) — 入口（CLI・画面）から切り離した本体（重要）
 - [手元のモデルを使う](docs/LOCAL-MODEL.md) — GGUF を置くだけ。実行ファイルを増やさない道（重要）
 - [ブロックでつくる](docs/BLOCKS.md) — 積み木のようにブロックをつないでプログラムを組む画面。手順を上から並べる形も選べる
-- [スマホから使う](docs/PHONE.md) — 同じ Wi-Fi のスマホから、合言葉で PC の本体に繋いで頼む
+- [スマホから使う](docs/PHONE.md) — 同じ Wi-Fi のスマホから、合言葉で PC の本体に繋いで頼む。作業を頼んで、スマホを閉じ、あとで結果を見られる
+- [GitHub に繋ぐ](docs/GITHUB.md) — トークンの作り方と権限、繋ぎ方、うまくいかないときの手、入れた形での確かめ
 - [アイデア](docs/IDEAS.md) — 今の作業の語と外の世界の仕組みを掛け合わせて、アイデアの札を出すパネル（IDEAMAN から移したもの。同梱のデータのライセンスもここ）
 - [アイデアを出す仕組みの設計](docs/IDEAS-DESIGN.md) — 出し合う・探る・育てる・フィードの扱いの、IDEAMAN と共通の仕様（データの形・段取り・API・確かめ方）
 - [拡張機能](docs/EXTENSIONS.md) — 同梱の機能を設定で入れたり切ったりする入れ物の決まり
 - [働くかの確かめ](docs/USAGE-WORK-CHECK.md) — 本物のモデルに画面から質問と作業を頼んで、中身で判定する
+- [コードの作業と大きいモデル](docs/CODING.md) — コードの作業に使うモデルの選び方と、コードを書く力の測り方（check-code）
 - [動かないとき](docs/TROUBLESHOOTING.md) — LM Studio でも動かない場合を含む
 - [記憶](docs/MEMORY.md) — 覚えていること。同じ失敗を繰り返さないための器（重要）
 - [人員](docs/ROLES.md) — 気質の違うAIを配属する仕組み（重要）
@@ -565,6 +570,62 @@ playwright-core と Chromium が要ります（配る物には入りません）
 - [自前化とクラウド解禁の条件](docs/INDEPENDENCE.md) — 脱Ollama依存の段階計画と、クラウドを有効化する基準
 - [段階的劣化](docs/DEGRADATION.md) — 遅くても動かすための設計（実行可能性プランナ・編成スタイル）
 - [アーキテクチャ設計](docs/ARCHITECTURE.md) — 全体設計・Provider設計・保存データ設計・リスク
+- [決めたこと](docs/DECISIONS.md) — 利用者が決めたことと理由。作業の前提（最初に読む）
+- [公開の準備](docs/PUBLISHING.md) — 公開してよいかの条件と、書かないものの一覧
+- [考え直す](docs/RETHINK.md) — 押しても何も起こらない状態が続いたときに、何を作っているのかから考え直した記録
+- [実際に開いたコンテキストウィンドウを Session へ届ける配線](docs/WINDOW-WIRING.md) — windowOf を上の層へ届ける設計と直し方の記録
+
+## 開発に使うスキル
+
+このリポジトリで作業する Claude が使うスキル（`.claude/skills/`。中身は Ciel から配られる）。決まりの全部は [CLAUDE.md](CLAUDE.md)。
+
+| スキル | 中身 |
+|---|---|
+| [`actions-watch`](.claude/skills/actions-watch/SKILL.md) | GitHub Actions の通知を受け取る |
+| [`auto-dev`](.claude/skills/auto-dev/SKILL.md) | Auto Dev |
+| [`background-first`](.claude/skills/background-first/SKILL.md) | ユーザーが優先。長い処理は裏で動かし、ターンを短く終える |
+| [`bug-first`](.claude/skills/bug-first/SKILL.md) | 何よりもバグ修正を優先する |
+| [`bug-squad`](.claude/skills/bug-squad/SKILL.md) | 1 件のバグに 1 本の担当を着けて直す |
+| [`ci-triage`](.claude/skills/ci-triage/SKILL.md) | CI Triage |
+| [`code-check`](.claude/skills/code-check/SKILL.md) | 作った物をちゃんと確認する |
+| [`common-sense`](.claude/skills/common-sense/SKILL.md) | 当たり前をやる・おかしいと思う・疑問は調べる・知識は古い |
+| [`content-audit`](.claude/skills/content-audit/SKILL.md) | 中身の精査 |
+| [`desktop-app`](.claude/skills/desktop-app/SKILL.md) | アプリはウィンドウで開き、機能は画面に置く |
+| [`dev-report`](.claude/skills/dev-report/SKILL.md) | 日報・週報・月報 |
+| [`docs-upkeep`](.claude/skills/docs-upkeep/SKILL.md) | README と docs を今のリポジトリに合わせる |
+| [`feedback-session`](.claude/skills/feedback-session/SKILL.md) | フィードバックのセッション |
+| [`finish-first`](.claude/skills/finish-first/SKILL.md) | 1つを完成させてから次へ |
+| [`follow-instructions`](.claude/skills/follow-instructions/SKILL.md) | 指示に従う |
+| [`ja-proofread`](.claude/skills/ja-proofread/SKILL.md) | 日本語の精度 |
+| [`lessons`](.claude/skills/lessons/SKILL.md) | 失敗の記録 |
+| [`long-dev`](.claude/skills/long-dev/SKILL.md) | 長期開発 |
+| [`no-fake`](.claude/skills/no-fake/SKILL.md) | 見せかけを作らない・動かして見せる・壊さない |
+| [`patrol`](.claude/skills/patrol/SKILL.md) | 見回り |
+| [`pending`](.claude/skills/pending/SKILL.md) | 判断待ち |
+| [`prompt-from-context`](.claude/skills/prompt-from-context/SKILL.md) | 短い一言を全文のプロンプトにする |
+| [`readme-showcase`](.claude/skills/readme-showcase/SKILL.md) | 魅せる README |
+| [`repo-bootstrap`](.claude/skills/repo-bootstrap/SKILL.md) | リポジトリ初期設定 |
+| [`repo-management`](.claude/skills/repo-management/SKILL.md) | リポジトリを正しく管理する |
+| [`research-to-tech`](.claude/skills/research-to-tech/SKILL.md) | 調べ物を技術にする |
+| [`scheduler`](.claude/skills/scheduler/SKILL.md) | スケジューリング |
+| [`secret-leak-check`](.claude/skills/secret-leak-check/SKILL.md) | Secret Leak Check |
+| [`self-learn`](.claude/skills/self-learn/SKILL.md) | 自律的に学ぶ |
+| [`session-watch`](.claude/skills/session-watch/SKILL.md) | セッションの見張り |
+| [`shared-models`](.claude/skills/shared-models/SKILL.md) | 模型は C:\LLM で共有する |
+| [`skill-audit`](.claude/skills/skill-audit/SKILL.md) | Skill Audit |
+| [`skill-request`](.claude/skills/skill-request/SKILL.md) | スキルの要請 |
+| [`skill-sync`](.claude/skills/skill-sync/SKILL.md) | Skill Sync |
+| [`skill-upkeep`](.claude/skills/skill-upkeep/SKILL.md) | スキルの手入れ |
+| [`solo-pr-flow`](.claude/skills/solo-pr-flow/SKILL.md) | Solo PR Flow |
+| [`tidy`](.claude/skills/tidy/SKILL.md) | 掃除 |
+| [`token-efficiency`](.claude/skills/token-efficiency/SKILL.md) | トークン節約 |
+| [`ui-design`](.claude/skills/ui-design/SKILL.md) | インテュイティブ、ユーザーフレンドリー、ストレスフリーな UI |
+| [`user-emotion`](.claude/skills/user-emotion/SKILL.md) | ユーザーの感情を読み取る |
+| [`user-terms`](.claude/skills/user-terms/SKILL.md) | ユーザーの語に合わせる |
+| [`verify-before-done`](.claude/skills/verify-before-done/SKILL.md) | 完了前の検証 |
+| [`vuln-watch`](.claude/skills/vuln-watch/SKILL.md) | 脆弱性の見張り |
+| [`work-style`](.claude/skills/work-style/SKILL.md) | 仕事の進め方 |
+| [`workspace-policy`](.claude/skills/workspace-policy/SKILL.md) | Workspace Policy |
 
 ## 同梱しているデータのライセンス
 

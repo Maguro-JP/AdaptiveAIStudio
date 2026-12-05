@@ -562,7 +562,7 @@ MVPの目標規模は 2〜3週間(平日夜+週末)。ここを膨らませな�
 | 汎用/日本語 | Qwen2.5-14B-Instruct | Q4_K_M | ~9GB(一部CPU) |
 | 軽量・高速 | Gemma-2-9B / Llama-3.1-8B | Q4_K_M | ~6GB |
 
-いずれも `config/models.default.yaml` の記述に過ぎず、コードには一切現れない。
+いずれも設計の時の案で、設定のファイル（models.default.yaml）に書く形にしていた。このファイルは作っていない。今の推奨のモデルの一覧は `src/runtime/model-catalog.ts` に在る。
 
 ---
 
@@ -592,7 +592,7 @@ R4とR5が実際に最も高い。「モデル依存禁止」の原則は、
 
 | 拡張 | 追加作業 |
 |---|---|
-| 新モデル追加(既存Provider) | `config/models.default.yaml` に1エントリ。コード変更なし |
+| 新モデル追加(既存Provider) | `src/runtime/model-catalog.ts` の一覧に足す（設計の時は、設定のファイル models.default.yaml に1エントリ足す案だった） |
 | 新サービス(OpenAI互換) | 設定にbaseURL追加。コード変更なし |
 | 新サービス(独自API) | `packages/providers/<name>/` を1つ追加し契約テストを通す |
 | 新ローカルランタイム | `LocalRuntime` 実装を1つ追加 |

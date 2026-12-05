@@ -169,8 +169,30 @@ export const idea: IdleMode = {
   basePriority: 2,
 };
 
+/**
+ * WATCH — 脆弱性の見回り。SENTINEL（安全担当）の担当。
+ *
+ * 依存の棚卸しと既知の脆弱性の照会、秘密の混入・危ない呼び出し・作業場の外への書き出しを、
+ * 機械が先に数えて渡す（`src/agent/security-watch.ts`）。照会は本体が一度だけ行い、役職は外へ出ない。
+ *
+ * **毎日は見ない。**新しく出た脆弱性の知らせを日ごとに追っても、見るたびに照会と読む手間がかかるだけで、
+ * 手を打つ速さはほとんど変わらない。週に一度の日課（VULN WATCH）からだけ起きる。
+ */
+export const watch: IdleMode = {
+  id: 'watch',
+  triggeredBy: 'time',
+  codename: 'WATCH',
+  name: '脆弱性の見回り',
+  purpose: '依存の既知の脆弱性と、秘密の混入・危ない呼び出し・作業場の外への書き出しを見張る。',
+  precondition: () => true, // 日課として時間で起きるので、変化は前提にしない
+  cooldownMs: 60 * MINUTE,
+  cost: 2,
+  basePriority: 5,
+  dutyOnly: true,
+};
+
 export const BUILTIN_IDLE_MODES: IdleMode[] = [
-  patrol, recon, retrospect, forecast, briefing, whatif, digest, agenda, upkeep, idea,
+  patrol, recon, retrospect, forecast, briefing, whatif, digest, agenda, upkeep, idea, watch,
 ];
 
 /** モードごとの依頼文。誰に何を考えさせるかがここで決まる。 */
@@ -185,6 +207,7 @@ export const MODE_ROLE: Record<string, string> = {
   digest: 'reviewer',
   agenda: 'planner',
   idea: 'planner',
+  watch: 'security',
 };
 
 export function promptFor(mode: IdleMode, context: string): string {
@@ -202,6 +225,12 @@ export function promptFor(mode: IdleMode, context: string): string {
     digest: '前回の確認以降に入った変更を通しで見て、見落としがあれば1つ挙げてください。',
     agenda: '未処理の提案と残作業を見て、次に何から手を付けるべきかを理由とともに1つ示してください。',
     idea: 'いまの材料と普段結びつかない語を衝突させ、試す価値のあるアイデアを1つ示してください。',
+    watch:
+      '上の事実（依存の既知の脆弱性・秘密の形・危ない呼び出し・作業場の外への書き出し）から、いちばん重いものを1つだけ選び、'
+      + '実際にそのファイルや依存の使われ方を読んで確かめてから報告してください。'
+      + '既知の脆弱性なら、番号と、この場所がその依存のどこを使っているかを書いてください。'
+      + '鍵の形に当たった所は、鍵そのものを書き写さず、ファイルと行だけを書いてください。'
+      + '照会できなかった・見ていない所は、確かめていないと明記してください。',
     upkeep:
       'いま使っているモデルより良いものが出ていれば、1つだけ報告してください。'
       + '大きさと活性パラメータから、この機械で動くかどうかを必ず併せて述べてください。'

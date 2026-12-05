@@ -109,6 +109,12 @@ export interface ToolResult {
   /** モデルへ返す文字列。失敗も文字列で返し、例外は投げない。 */
   content: string;
   isError?: boolean;
+  /**
+   * read_file が、ファイルの先頭から終わりまで全部を返した（範囲を付けて読んでも、範囲がファイル全体に届いた）。
+   * ハーネスが「全部を読んだ」と数えるのに使う（`offset: 1, limit: 100` で 16 行のファイルを読むモデルが多く、
+   * 全文を書く前の確かめで「一部しか読んでいません」と止めていた）。モデルには渡らない。
+   */
+  whole?: boolean;
 }
 
 export interface Tool {

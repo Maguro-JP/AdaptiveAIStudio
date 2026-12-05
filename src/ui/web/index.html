@@ -230,6 +230,16 @@
           <span>確かめで押し戻された頼みを、大きいモデルに回す</span>
         </label>
         <p id="escalateStatus" class="dim" role="status"></p>
+        <h3>コードの作業に使うモデル</h3>
+        <p class="hint">
+          ファイルを書く・直す頼みは、ここで選んだモデルで行います。会話（問いかけ）は、今までどおり選んだモデルで答えます。
+          おまかせは、置いてある中で今のモデルより大きく、この PC で動くものを使います。選ぶとその場で保存し、次の頼みから効きます。
+        </p>
+        <label class="field-row" for="codingChoice">
+          <span>コードの作業に使うモデル</span>
+          <select id="codingChoice"></select>
+        </label>
+        <p id="codingStatus" class="dim" role="status"></p>
         <h3>足しの力</h3>
         <p class="hint">
           小さいモデルでも崩れにくくする仕組みです。押すとその場で保存し、次の頼みから効きます。もう一度押すと戻ります。
@@ -269,7 +279,7 @@
 
       <section data-sec="mcp" hidden>
         <p class="hint">
-          外の道具（MCP）。合言葉は、置き場の .env に入ります。
+          外の道具（MCP）。トークンや API キーは、保存先の .env に入ります。
           設定ファイルには名前しか書きません。画面にも値は出しません。
         </p>
         <!--

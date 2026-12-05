@@ -6,6 +6,7 @@
 考え方は Strata（モデルを VRAM・RAM・SSD に分けて置き、置き方の計画を見せるツール）を見習いました。コードは写していません。
 この中で読む道（inproc、`runtime.kind: "inproc"`）の GGUF が対象です。Ollama は置き方を自分で決めるので、計画は出しません。
 llama-server を起こす道の計算は [32B級を動かすには](RUNNING-LARGE-MODELS.md) にあります。
+コードの作業（ファイルを書く・直す頼み）に大きいモデルを使う設定は [コードの作業と大きいモデル](CODING.md) にあります。
 
 ## 使い方
 
