@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import {
   BLOCKS, canConnect, connect, makeNode, emptyGraph, compile, run, serialize, parseGraph, removeNodes, duplicateNodes,
   makeHistory, searchBlocks, exportScript, sampleFizzBuzz, sampleHello, sampleUmbrella, runWorkflow, compileWorkflow,
-  graphToWorkflow, workflowToGraph, availableOutputs, makeStep, emptyWorkflow, serializeFile, parseFile, autoLayout,
+  graphToWorkflow, workflowToGraph, availableOutputs, makeStep, emptyWorkflow, serializeFile, parseFile, autoLayout, fitGraphViewport,
   dailyDue, graphFormatGuide, normalizeDirection, readingOrder, COMPARE_WORDS, WRAP_STEP, type Graph, type Workflow,
 } from '../src/ui/web/blocks-core.js';
 
@@ -243,6 +243,31 @@ describe('向き（表示だけ。中身は変えない）', () => {
   test('向きを変えても、作る JavaScript は同じ', () => {
     const base = compile(sampleFizzBuzz()).code;
     for (const dir of ['ltr', 'ttb', 'wrap']) assert.equal(compile(autoLayout(sampleFizzBuzz(), dir)).code, base, dir);
+  });
+});
+
+describe('ブロックを全体表示', () => {
+  test('縦長・横長の図を小さな画面に収め、手動ズームでも全体表示の倍率に戻れる', () => {
+    for (const [x, y] of [[40, 5840], [5840, 40]] as const) {
+      const g = emptyGraph();
+      g.nodes.push(makeNode('text', 'n1', 40, 40), makeNode('show', 'n2', x, y));
+      const { zoom, minZoom, pan } = fitGraphViewport(g, 400, 300);
+      assert.ok(zoom > 0 && zoom < 0.3);
+      assert.equal(minZoom, zoom);
+      for (const n of g.nodes) {
+        assert.ok((n.x - 20) * zoom + pan.x >= -1e-9);
+        assert.ok((n.y - 20) * zoom + pan.y >= -1e-9);
+        assert.ok((n.x + 240) * zoom + pan.x <= 400 + 1e-9);
+        assert.ok((n.y + 280) * zoom + pan.y <= 300 + 1e-9);
+      }
+    }
+  });
+
+  test('空の図・非表示の画面は既定の倍率、小さな図は拡大しない', () => {
+    assert.deepEqual(fitGraphViewport(emptyGraph(), 400, 300), { zoom: 1, minZoom: 0.3, pan: { x: 0, y: 0 } });
+    const g = sampleHello();
+    assert.equal(fitGraphViewport(g, 2000, 1200).zoom, 1);
+    assert.equal(fitGraphViewport(g, 0, 0).zoom, 1);
   });
 });
 
