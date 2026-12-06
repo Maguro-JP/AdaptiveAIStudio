@@ -6,8 +6,8 @@ import {
   BLOCKS, TYPES, TRIGGERS, DIRECTIONS, canConnect, portOf, makeNode, emptyGraph, nextId, connect, removeNodes,
   duplicateNodes, compile, wrapForNode, run, makeHistory, searchBlocks, graphFormatGuide, emptyWorkflow, makeStep,
   walkSteps, nextStepId, availableOutputs, compileWorkflow, runWorkflow, graphToWorkflow, workflowToGraph, dailyDue,
-  serializeFile, parseFile, isDirection, autoLayout, sampleFizzBuzz, sampleHello, sampleUmbrella, parseGraph,
-  normalizeDirection, isBranch, WHEN_FIELDS, WHEN_OP, COMPARE_WORDS, VIEWS,
+  serializeFile, parseFile, isDirection, autoLayout, sampleFizzBuzz, sampleHello, sampleUmbrella, sampleCount, parseGraph,
+  normalizeDirection, isBranch, WHEN_FIELDS, WHEN_OP, COMPARE_WORDS, VIEWS, workflowFormatGuide, parseWorkflow,
 } from './blocks-core.js';
 
 const $ = (id) => document.getElementById(id);
@@ -47,6 +47,8 @@ const S = {
   /** 動かしたときに各手順が出した値（文章の形で行の横に出す）。id → { count, last, yes, no } */
   seen: new Map(),
   failed: undefined,
+  /** ブロックの形で選んでいる手順の id */
+  puzzleSel: undefined,
 };
 const history = makeHistory();
 const snapshot = () => serializeFile(S.graph, S.workflow, S.view);
@@ -101,11 +103,14 @@ function startPaletteDrag(e, kind) {
       document.body.append(ghost);
     }
     if (ghost) { ghost.style.left = `${ev.clientX - 20}px`; ghost.style.top = `${ev.clientY - 12}px`; }
+    if (ghost && S.view === 'blocks') hotGap(ev.clientX, ev.clientY);
   };
   const up = (ev) => {
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
     ghost?.remove();
+    clearHotGap();
+    if (S.view === 'blocks') { puzzlePaletteUp(kind, ev, !!ghost); return; }
     if (S.view !== 'graph') { addStepAtEnd(kind); return; }
     const r = $('stage').getBoundingClientRect();
     const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
@@ -518,7 +523,7 @@ function fieldRow(step, p, wfList) {
   if (v && typeof v === 'object' && v.ref) {
     const src = availableOutputs(S.workflow, step.id).find((o) => o.node === v.ref && o.port === v.port);
     row.append(el('span', { class: 'bk-chip', title: '前の手順の出力' }, src?.label ?? `${v.ref} の ${v.port}（見つかりません）`,
-      el('button', { type: 'button', title: 'はずす', onclick: () => { step.values[p.name] = p.default ?? ''; remember(); renderFlow(); changed(); } }, '×')));
+      el('button', { type: 'button', title: 'はずす', onclick: () => { step.values[p.name] = p.default ?? ''; remember(); renderBody(); changed(); } }, '×')));
   } else {
     const kindLike = p.kind ?? (p.type === 'any' ? 'text' : p.type);
     row.append(editorFor(kindLike, v, (nv) => { step.values[p.name] = nv; remember(); changed(); }, p.choices));
@@ -527,7 +532,7 @@ function fieldRow(step, p, wfList) {
     row.append(el('button', { type: 'button', class: 'ghost', title: '前の手順の出力を使う', onclick: (e) => {
       const outs = availableOutputs(S.workflow, step.id).filter((o) => canConnect(o.type, p.type).ok);
       if (!outs.length) { note('使える前の出力がありません（前に手順を置くと選べます）'); return; }
-      menu(e.currentTarget, outs.map((o) => [o.label, () => { step.values[p.name] = { ref: o.node, port: o.port }; remember(); renderFlow(); changed(); }]));
+      menu(e.currentTarget, outs.map((o) => [o.label, () => { step.values[p.name] = { ref: o.node, port: o.port }; remember(); renderBody(); changed(); }]));
     } }, '＋ 前の出力'));
   } else row.append(el('span'));
   return row;
@@ -595,6 +600,202 @@ function renderFlow() {
   f.append(trig, el('div', { class: 'bk-join' }));
   renderSteps(S.workflow.steps, f);
   f.append(el('button', { type: 'button', class: 'ghost bk-add', id: 'addStep', onclick: (e) => addMenu(e.currentTarget, S.workflow.steps) }, '＋ 手順を足す'));
+}
+
+/* ---------- ブロックの形（手順の形と同じ中身を、パズルの形で上から下へつなぐ） ---------- */
+/** 落とし場所の path（「steps」「steps.s1.body」の形）→ 手順の列。描くたびに作り直す。 */
+let puzzleLists = new Map();
+let puzzleHot;
+
+function puzzleGroupOf(s) {
+  if (isBranch(s.kind) || s.kind === 'repeat') return '流れ';
+  return BLOCKS[s.kind]?.group ?? '値';
+}
+
+function renderPuzzle() {
+  const host = $('puzzle');
+  host.textContent = '';
+  puzzleLists = new Map();
+  host.append(puzzleTrigger(), puzzleSteps(S.workflow.steps, 'steps'));
+  if (!S.workflow.steps.length) host.append(el('p', { class: 'dim bk-puzzle-hint' }, '左の一覧からブロックを引いて、ブロックの間へ重ねると入ります。押しただけなら一番下に足します。'));
+}
+
+/** きっかけを帽子の形で出す。手で動かす = 実行ボタンが押されたとき。 */
+function puzzleTrigger() {
+  const t = S.workflow.trigger;
+  const hat = el('div', { class: 'bk-block hat', dataset: { step: 'trigger' } });
+  const title = t.kind === 'daily' ? '毎日、決まった時刻になったとき' : t.kind === 'newFile' ? 'フォルダにファイルが増えたら' : '実行ボタンが押されたとき';
+  const head = el('div', { class: 'bk-block-head' }, el('span', { class: 'grow' }, title));
+  const body = el('div', { class: 'bk-block-body' });
+  const kindSel = editorFor('choice', TRIGGERS[t.kind] ? TRIGGERS[t.kind].title : TRIGGERS.manual.title, (v) => {
+    t.kind = Object.entries(TRIGGERS).find(([, d]) => d.title === v)?.[0] ?? 'manual';
+    remember(); renderPuzzle(); changed(); armTrigger();
+  }, Object.values(TRIGGERS).map((d) => d.title));
+  kindSel.id = 'triggerKindPuzzle';
+  body.append(el('div', { class: 'bk-field' }, el('span', {}, 'いつ'), kindSel, el('span')));
+  if (t.kind === 'daily') body.append(el('div', { class: 'bk-field' }, el('span', {}, '時刻'), editorFor('text', t.time ?? '08:00', (v) => { t.time = v; remember(); armTrigger(); }), el('span')));
+  if (t.kind === 'newFile') body.append(el('div', { class: 'bk-field' }, el('span', {}, 'フォルダ'), editorFor('text', t.folder ?? '.', (v) => { t.folder = v; remember(); armTrigger(); }), el('span')));
+  if (t.kind !== 'manual') body.append(el('p', { class: 'dim' }, 'この画面を開いている間だけ見張ります（閉じると止まります）。▶ 動かす でいつでも試せます'));
+  hat.append(head, body);
+  return hat;
+}
+
+function puzzleGap(path, index) {
+  return el('div', { class: 'bk-gap', dataset: { list: path, index: String(index) }, title: 'ここへ重ねると入ります' });
+}
+
+/** 手順の列を、間に落とし場所を挟んで縦に積む。 */
+function puzzleSteps(list, path) {
+  puzzleLists.set(path, list);
+  const box = el('div', { class: 'bk-stack' });
+  list.forEach((s, i) => {
+    box.append(puzzleGap(path, i), puzzleBlock(s, list, path, i));
+  });
+  box.append(puzzleGap(path, list.length));
+  box.append(el('button', { type: 'button', class: 'ghost bk-add', onclick: (e) => addMenu(e.currentTarget, list) }, '＋ 手順を足す'));
+  return box;
+}
+
+function puzzleBlock(s, list, path, index) {
+  const box = el('div', { class: `bk-block${S.puzzleSel === s.id ? ' selected' : ''}${S.failed?.node === s.id ? ' failed' : ''}`, dataset: { step: s.id, kind: s.kind, group: puzzleGroupOf(s) } });
+  const head = el('div', { class: 'bk-block-head', title: '引くと、このブロックを中身ごと移せます' },
+    el('span', { class: 'grow' }, stepTitle(s)),
+    el('button', { type: 'button', class: 'ghost icon', title: '前へ', onclick: () => { if (index > 0) { list.splice(index - 1, 0, list.splice(index, 1)[0]); remember(); renderPuzzle(); changed(); } } }, '↑'),
+    el('button', { type: 'button', class: 'ghost icon', title: '後ろへ', onclick: () => { if (index < list.length - 1) { list.splice(index + 1, 0, list.splice(index, 1)[0]); remember(); renderPuzzle(); changed(); } } }, '↓'),
+    el('button', { type: 'button', class: 'ghost icon', title: 'このブロックを消す (Delete)', onclick: () => { list.splice(index, 1); if (S.puzzleSel === s.id) S.puzzleSel = undefined; remember(); renderPuzzle(); changed(); } }, '×'));
+  head.addEventListener('pointerdown', (e) => startBlockDrag(e, s, list, path, index));
+  box.append(head);
+  const body = el('div', { class: 'bk-block-body' });
+  if (s.kind === 'cond') body.append(fieldRow(s, { name: 'cond', label: 'もし', type: 'bool', default: false }));
+  else if (s.kind === 'when') body.append(fieldRow(s, WHEN_FIELDS[0]), fieldRow(s, WHEN_FIELDS[1]), fieldRow(s, WHEN_OP));
+  else {
+    const def = BLOCKS[s.kind];
+    for (const f of def.fields) body.append(fieldRow(s, { ...f, kind: f.kind }));
+    for (const p of def.inputs) body.append(fieldRow(s, p));
+  }
+  if (S.shown.has(s.id)) body.append(el('div', { class: 'bk-shown' }, S.shown.get(s.id).join('\n')));
+  if (S.failed?.node === s.id) body.append(el('div', { class: 'bk-fail' }, `ここで止まりました: ${S.failed.message}`));
+  box.append(body);
+  box.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('input,select,button,.bk-gap')) return;
+    selectPuzzle(s.id);
+  });
+  if (s.kind === 'repeat') {
+    box.append(el('div', { class: 'bk-mouth' }, el('h5', {}, '中身'), puzzleSteps(s.body, `${path}.${s.id}.body`)));
+    box.append(el('div', { class: 'bk-block-cap' }, 'くり返しはここまで'));
+  }
+  if (isBranch(s.kind)) {
+    for (const [key, label] of [['yes', 'はいのとき'], ['no', 'いいえのとき']]) {
+      box.append(el('div', { class: 'bk-mouth' }, el('h5', {}, label), puzzleSteps(s[key], `${path}.${s.id}.${key}`)));
+    }
+    box.append(el('div', { class: 'bk-block-cap' }, '分かれるはここまで'));
+  }
+  return box;
+}
+
+function selectPuzzle(id) {
+  S.puzzleSel = id;
+  for (const x of document.querySelectorAll('.bk-block')) x.classList.toggle('selected', x.dataset.step === id);
+}
+
+/* 落とし場所（マグネットの吸着） */
+function gapAt(cx, cy) {
+  return document.elementFromPoint(cx, cy)?.closest('.bk-gap') ?? undefined;
+}
+function hotGap(cx, cy) {
+  const g = gapAt(cx, cy);
+  if (puzzleHot && puzzleHot !== g) puzzleHot.classList.remove('hot', 'ng');
+  puzzleHot = g;
+  puzzleHot?.classList.add('hot');
+  return g;
+}
+function clearHotGap() { puzzleHot?.classList.remove('hot', 'ng'); puzzleHot = undefined; }
+function gapTarget(g) {
+  const list = puzzleLists.get(g.dataset.list);
+  return list ? { list, index: Number(g.dataset.index) } : undefined;
+}
+
+function insertStepAt(list, index, kind) {
+  const s = makeStep(kind, nextStepId(S.workflow));
+  list.splice(Math.max(0, Math.min(index, list.length)), 0, s);
+  if (kind === 'when') {
+    // くり返しの中なら、A は「今の数」から始める（手順の形の insertStep と同じ）
+    const each = availableOutputs(S.workflow, s.id).filter((o) => o.port === 'each').pop();
+    if (each) s.values.a = { ref: each.node, port: each.port };
+  }
+  remember();
+  renderPuzzle();
+  changed();
+}
+
+/** 左の一覧から引いて離したとき。落とし場所の上ならそこへ、そうでなければ末尾へ。 */
+function puzzlePaletteUp(kind, ev, dragged) {
+  const g = gapAt(ev.clientX, ev.clientY);
+  const t = g ? gapTarget(g) : undefined;
+  if (t) { insertStepAt(t.list, t.index, kind); note(`「${BLOCKS[kind].title}」を入れました`); return; }
+  if (!dragged) { addStepAtEnd(kind); return; }
+  const r = $('puzzle').getBoundingClientRect();
+  if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) addStepAtEnd(kind);
+  else note('ブロックの間へ重ねると入ります');
+}
+
+/** ブロックの頭を引いて、中身ごと別の場所へ移す。自分の子孫の中へは落とせない。 */
+function startBlockDrag(e, s, list, path, index) {
+  if (e.target.closest('button,input,select')) return;
+  e.preventDefault();
+  selectPuzzle(s.id);
+  const selfPrefix = `${path}.${s.id}.`;
+  const sx = e.clientX;
+  const sy = e.clientY;
+  let ghost;
+  let target;
+  const move = (ev) => {
+    if (!ghost && Math.hypot(ev.clientX - sx, ev.clientY - sy) > 4) {
+      ghost = el('div', { class: 'bk-block ghost', style: 'pointer-events:none;opacity:.85;position:fixed;z-index:30;min-width:180px' }, el('div', { class: 'bk-block-head' }, stepTitle(s)));
+      document.body.append(ghost);
+    }
+    if (ghost) { ghost.style.left = `${ev.clientX - 20}px`; ghost.style.top = `${ev.clientY - 12}px`; }
+    const g = hotGap(ev.clientX, ev.clientY);
+    target = undefined;
+    if (g) {
+      if (g.dataset.list.startsWith(selfPrefix)) g.classList.add('ng');
+      else { g.classList.remove('ng'); target = gapTarget(g); }
+    }
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    ghost?.remove();
+    clearHotGap();
+    if (!target) return;
+    const [moved] = list.splice(index, 1);
+    let at = target.index;
+    if (target.list === list && at > index) at -= 1;
+    target.list.splice(at, 0, moved);
+    remember();
+    renderPuzzle();
+    changed();
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+}
+
+/** 選んでいるブロックを消す（Delete キー）。中身ごと消える。 */
+function deletePuzzleSelection() {
+  if (!S.puzzleSel) return;
+  const find = (list) => {
+    const i = list.findIndex((x) => x.id === S.puzzleSel);
+    if (i >= 0) { list.splice(i, 1); return true; }
+    for (const x of list) for (const key of ['body', 'yes', 'no']) if (Array.isArray(x[key]) && find(x[key])) return true;
+    return false;
+  };
+  if (find(S.workflow.steps)) {
+    S.puzzleSel = undefined;
+    remember();
+    renderPuzzle();
+    changed();
+    note('ブロックを消しました（↶ で戻せます）');
+  }
 }
 
 /* ---------- 文章の形（手順の形と同じ中身を、日本語の文で読む） ---------- */
@@ -896,7 +1097,7 @@ async function open() {
 }
 
 /* ---------- 見方と向き ---------- */
-const VIEW_NOTES = { graph: 'つなぐ形にしました。中身は同じです', flow: '手順の形にしました。中身は同じです', text: '文章の形にしました。中身は同じです。上から順に読めます' };
+const VIEW_NOTES = { graph: 'つなぐ形にしました。中身は同じです', blocks: 'ブロックの形にしました。中身は同じです。ブロックを上から下へつなげます', flow: '手順の形にしました。中身は同じです', text: '文章の形にしました。中身は同じです。上から順に読めます' };
 function setView(v) {
   if (v === S.view || !VIEWS.includes(v)) return;
   if (v !== 'graph' && S.view !== 'graph') {
@@ -930,7 +1131,8 @@ async function setDir(d, save = true) {
 }
 
 function renderBody() {
-  if (S.view === 'flow') renderFlow();
+  if (S.view === 'blocks') renderPuzzle();
+  else if (S.view === 'flow') renderFlow();
   else if (S.view === 'text') renderText();
   else renderGraph();
 }
@@ -939,9 +1141,11 @@ function renderAll() {
   for (const b of document.querySelectorAll('[data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === S.view));
   for (const b of document.querySelectorAll('[data-dir]')) b.setAttribute('aria-pressed', String(b.dataset.dir === S.dir));
   $('stage').hidden = S.view !== 'graph';
+  $('puzzle').hidden = S.view !== 'blocks';
   $('flow').hidden = S.view !== 'flow';
   $('text').hidden = S.view !== 'text';
   // 見えていない形の中身は空にする（同じ id が二つ出来ないように）
+  if (S.view !== 'blocks') $('puzzle').textContent = '';
   if (S.view !== 'flow') $('flow').textContent = '';
   if (S.view !== 'text') $('text').textContent = '';
   $('tidy').disabled = S.view !== 'graph';
@@ -963,6 +1167,20 @@ async function aiBuild() {
   const want = await askFor('AI に組んでもらう', 'やりたいことを書いてください（例: 1 から 10 まで数えて、偶数だけ表示）。返ってきた形をそのまま置きます。', '');
   if (!want) return;
   note('AI に頼んでいます…');
+  if (S.view !== 'graph') {
+    // 手順の中身で組んでもらう。今の見方（ブロックの形・手順の形・文章の形）のまま置く
+    const r = await api('/api/blocks/ask', { method: 'POST', body: JSON.stringify({ prompt: want, system: workflowFormatGuide() }) });
+    if (r.body.error) { note(`組めませんでした: ${r.body.error}`); return; }
+    const json = /\{[\s\S]*\}/.exec(r.body.text ?? '')?.[0] ?? '';
+    const got = parseWorkflow(json);
+    if (!got.workflow) { note(`組めませんでした（返ってきた形を読めません）: ${got.problems[0] ?? ''}`); return; }
+    S.workflow = got.workflow;
+    remember();
+    renderAll();
+    armTrigger();
+    note(got.problems.length ? `組みました（${got.problems.join('、')}）。▶ 動かす で試せます` : '組みました。▶ 動かす で試せます');
+    return;
+  }
   const r = await api('/api/blocks/ask', { method: 'POST', body: JSON.stringify({ prompt: want, system: graphFormatGuide() }) });
   if (r.body.error) { note(`組めませんでした: ${r.body.error}`); return; }
   const json = /\{[\s\S]*\}/.exec(r.body.text ?? '')?.[0] ?? '';
@@ -1006,7 +1224,9 @@ $('sample').onchange = () => {
   S.shown.clear();
   S.seen.clear();
   S.failed = undefined;
-  if (v === 'umbrella') { S.workflow = sampleUmbrella(); S.view = 'flow'; } else { S.graph = autoLayout(v === 'fizz' ? sampleFizzBuzz() : sampleHello(), S.dir, { width: $('stage').clientWidth || 1600 }); S.view = 'graph'; }
+  if (v === 'umbrella') { S.workflow = sampleUmbrella(); S.view = 'flow'; }
+  else if (v === 'count') { S.workflow = sampleCount(); S.view = 'blocks'; }
+  else { S.graph = autoLayout(v === 'fizz' ? sampleFizzBuzz() : sampleHello(), S.dir, { width: $('stage').clientWidth || 1600 }); S.view = 'graph'; }
   remember();
   renderAll();
   if (S.view === 'graph') { fitView(); applyView(); }
@@ -1025,6 +1245,7 @@ document.addEventListener('keydown', (e) => {
     S.selected = new Set(made);
     remember(); renderGraph(); changed();
   } else if ((e.key === 'Delete' || e.key === 'Backspace') && S.view === 'graph') deleteNodes([...S.selected]);
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && S.view === 'blocks') deletePuzzleSelection();
 });
 
 (async () => {

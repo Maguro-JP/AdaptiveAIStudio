@@ -258,6 +258,30 @@ const CHECKS = [
       return { ok, why: `出た: ${got.lines.join(',')}（${got.state}）。s2 の文「${sentence.replace(/\s+/g, ' ')}」、横の結果「${live}」。押した数 ${clicks}` };
     },
   },
+  {
+    id: 'blocks-puzzle-count',
+    what: 'ブロックの形で、見本「1 から 5 まで数えて表示」を開くと帽子・くり返す・表示の 3 つのブロックが出て、▶ 動かす で 1〜5 が出て、右の JavaScript に for が出る。左の一覧から「表示」を引いて一番下の間へ落とすと、その場所に入る',
+    async run() {
+      await page.click('#newOne');
+      await page.selectOption('#sample', 'count');
+      await page.waitForSelector('#puzzle .bk-block[data-kind="repeat"]');
+      const all = await page.locator('#puzzle .bk-block').count();
+      if (all !== 3) return { ok: false, why: `ブロックが ${all} 個（帽子・くり返す・表示の 3 個のはず）` };
+      const code = await page.locator('#code').innerText();
+      if (!/for \(let v_s1_each = 1; v_s1_each <= 5;/.test(code)) return { ok: false, why: `JavaScript の欄: ${code.slice(0, 120)}` };
+      const got = await runAndRead();
+      await shot('blocks-puzzle-count.png');
+      if (!same(got.lines, ['1', '2', '3', '4', '5'])) return { ok: false, why: `出た: ${got.lines.join(',')}（${got.state}）` };
+      // 左の一覧から「表示」を引いて、一番下の落とし場所へ落とす
+      const gap = page.locator('#puzzle > .bk-stack > .bk-gap').last();
+      const gb = await gap.boundingBox();
+      if (!gb) return { ok: false, why: '一番下の落とし場所が見えません' };
+      await drag(page.locator('.bk-pal-item[data-kind="show"]'), gb.x + gb.width / 2, gb.y + gb.height / 2);
+      const top = await page.locator('#puzzle > .bk-stack > .bk-block').count();
+      if (top !== 2) return { ok: false, why: `落としたあとの一番上の階のブロックが ${top} 個（くり返すと表示の 2 個のはず）` };
+      return { ok: true, why: `出た: ${got.lines.join(',')}。引いて落とした「表示」が一番下に入った` };
+    },
+  },
 ];
 
 const results = [];
