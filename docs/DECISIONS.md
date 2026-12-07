@@ -163,6 +163,7 @@
 - llamacpp も、実際に開いたコンテキストウィンドウを返す
 - 221 回目（IDEAMAN のアイデア生成を、自発性の発想モードとして取り込む）
 - ブロックでつくるに「ブロックの形」を足し、AI に組んでもらうを手順の形でも出来るようにする
+- v0.14.1 は目次修正のみの保守版として出す
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14507,3 +14508,11 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 理由: 利用者の指示（代表的なビジュアルプログラミングの手法として、ブロック型とノード・フロー型の両方を対等に使えるようにする。仕様・指示を渡すとロジックが出来上がる開発も出来るようにする）。ブロック型を workflow の見方として足すのが、中身を共有する既存の作り（手順の形・文章の形）に沿い、両方の形で配置・編集・接続・コード生成・実行が一通りそろう
 - 触る場所: src/ui/web/blocks-core.js（VIEWS、sampleCount、workflowFormatGuide、parseWorkflow。parseFile の、知らない手順を外す掃除を parseWorkflow と共有）、blocks.js（ブロックの形の描画とドラッグ、aiBuild の手順の道）、blocks.html、blocks.css、blocks-core.d.ts、test/blocks-core.test.ts、scripts/check-blocks.mjs と checks/blocks.ids（blocks-puzzle-count）、docs/BLOCKS.md、package.json（0.13.0 から 0.14.0）
 - 確かめていないこと: 画面を押す確かめ blocks-puzzle-count は、この環境にブラウザ（playwright-core と Chromium）が無いため未実行。CI の blocks（手で回す）で回す。本物のモデルが workflowFormatGuide の形どおりに返すかは未確認
+
+## 2026-12-07 v0.14.1 は目次修正のみの保守版として出す
+
+- 決めたこと: v0.14.1 を、目次修正のみの保守版として出す。機能の変更は入れない。中身は v0.14.0 に、このファイルの目次への 1 行追加（14eedd43）だけが乗る
+- 理由: Release v0.14.0 には setup.exe が付かなかった。組み立ての回（build #50）が、このファイルの目次に新しい節が載っていないことで試験に落ち、インストーラの段が飛ばされたため。直しは main に入れたが、Release 用のワークフロー（build）はタグ v* と release/v* の名前の push と毎月の回でしか動かず、main への push では再実行されなかった。v0.14.0 のタグは直す前のコミット（591e164）を指したままなので、直した中身で setup.exe を組むには新しい版が要る
+- 出し方: release/v0.14.1 の名前で push すると、タグ v0.14.1 を付けたのと同じに扱われ、setup.exe が付いた Release v0.14.1 が作られる（.github/workflows/release.yml の決まり。この作業場からはタグを push できないため、こちらが正規の道）
+- 触る場所: package.json（0.14.0 から 0.14.1）、このファイル（この節と目次）。コードは変えない
+- 確かめていないこと: release/v0.14.1 を push した後のワークフローの成否と、setup.exe が Release に付くこと。push と実行の確認は統括側で行う
