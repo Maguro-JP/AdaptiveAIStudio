@@ -1167,7 +1167,7 @@ dialog.wide { width: min(46rem, 92vw); }
 /* 札は折り返す（上の .tabs > header）。横に流すと 5 枚目から見えず、開いたのに無いように見えた。 */
 .panel.tabs > header { overflow: visible; }
 
-/* 束ねた見出しの中の × は、名前の隣に置く。下へ回ると二行になって汚い。 */
+/* 束ねた見出しの中の × は、名前の隣に置く。下へ回ると二行になって見栄えが悪い。 */
 .panel.tabs > header > button {
   display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
 }
