@@ -44,7 +44,7 @@ test('清掃員が一覧に並び、権限は普通の言葉で、指せば何�
   const texts = row.children.map((c) => c.textContent);
   assert.ok(texts.includes('清掃員'), texts.join(' | '));
   assert.ok(texts.includes('読む・書く・実行'), texts.join(' | '));
-  assert.match(row.title, /汚いコードを、振る舞いを変えずに片付ける/);
+  assert.match(row.title, /整理が必要なコードを、振る舞いを変えずに片付ける/);
 });
 
 test('安全担当は「読む」だけで、指せば脆弱性を見張ることが出る', () => {
