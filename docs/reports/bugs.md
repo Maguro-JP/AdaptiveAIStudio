@@ -96,15 +96,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-007 git stash・git apply を通した守っているファイルの書き換えが protected-paths を素通りする
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-12-0720
 - Issue:
-- 症状: commandWriteTargets は stash と apply の行き先を取り出さない。apply はパッチの中身を読む必要がある。動かしての再現はまだ
-- 再現の手順:
-- 直したコミット:
+- 症状: commandWriteTargets は stash と apply の行き先を取り出さず、git stash pop や .env を書き換えるパッチの git apply が protected-paths を素通りする
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git stash pop' か、.env を書き換えるパッチの 'git apply env.patch' を渡すと allow（test/guard-bypass-gaps.test.ts の最後の節）
+- 直したコミット: bcda17e
 - 修正版:
 - 直した日:
+- 担当: Agent（B-007 の担当）（2026-12-12 09:12）
 
 ## B-008 zip の展開に、展開後の合計の大きさの上限が無く全部をメモリに展開する
 - 重さ: 重い
