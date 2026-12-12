@@ -130,3 +130,34 @@ export function countFocus(text: string): number {
   for (const p of FOCUS_PATTERNS) n += code.match(p)?.length ?? 0;
   return n;
 }
+
+/** テストの名前（最初の引数の文字列か、Python の `def test_…` の名前）。 */
+const NAME_PATTERNS = [
+  /(?<![.\w$:])(?:test|it|describe|suite|xit|xtest|xdescribe)\s*(?:\.\s*\w+\s*)?\(\s*(['"`])((?:(?!\1)[^\n])*)\1/g,
+  /^\s*(?:async\s+)?def\s+(test_\w+)/gm,
+];
+
+/** skip・todo の形で書かれたテストの名前。名前の無い形（`this.skip()`・`t.Skip()`・`#[ignore]` など）は拾わない。 */
+const SKIPPED_NAME_PATTERNS = [
+  /\b(?:test|it|describe|suite)\s*\.\s*(?:skip|todo|fixme)\s*\(\s*(['"`])((?:(?!\1)[^\n])*)\1/g,
+  /(?<![.\w$])(?:xit|xtest|xdescribe)\s*\(\s*(['"`])((?:(?!\1)[^\n])*)\1/g,
+  /\b(?:test|it|describe|suite)\s*\(\s*(['"`])((?:(?!\1)[^\n])*)\1\s*,\s*\{[^{}\n]*?\b(?:skip|todo)\s*:/g,
+  /@(?:pytest\.mark\.|unittest\.)?skip[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async\s+)?def\s+(test_\w+)/g,
+];
+
+function names(text: string, patterns: RegExp[]): string[] {
+  const code = withoutComments(text);
+  const out: string[] = [];
+  for (const p of patterns) for (const m of code.matchAll(p)) out.push(m[2] ?? m[1]!);
+  return out;
+}
+
+/**
+ * skip・todo の形で新しく足したテストの数（前に無かった名前のものだけ）。
+ * 書く前の規則が、増えた skip から差し引いてよいのはこの数だけ。テストが増えた数で差し引いていたので、
+ * テストを 1 件足して今あるテストを 1 件 skip にすると差し引き 0 になり、止まらなかった（B-006）
+ */
+export function countNewSkipped(before: string, after: string): number {
+  const known = new Set(names(before, NAME_PATTERNS));
+  return names(after, SKIPPED_NAME_PATTERNS).filter((n) => !known.has(n)).length;
+}

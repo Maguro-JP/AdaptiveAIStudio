@@ -12,7 +12,7 @@ import { minimatch } from './glob.ts';
 import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
-import { isTestFile, countCases, countSkips, countFocus } from '../agent/test-patterns.ts';
+import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from '../agent/test-patterns.ts';
 import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from './rules.ts';
 import type { ToolCall } from '../providers/contract.ts';
 
@@ -225,8 +225,9 @@ export const testProtection: Rule = {
         'テストを消して通すことはできません。実装側を直してください。',
       );
     }
-    // 新しく足したテストの分までは skip・todo を許す（`test.todo('…')` を足すのは、今あるテストを無効にしない）
-    const skipsAdded = countSkips(content) - countSkips(before) - (now - was);
+    // skip・todo の形で新しく足したテストの分までは許す（`test.todo('…')` を足すのは、今あるテストを無効にしない）。
+    // テストが増えた数で差し引くと、1 件足して今ある 1 件を skip にしたのを通す（B-006）
+    const skipsAdded = countSkips(content) - countSkips(before) - Math.min(now - was, countNewSkipped(before, content));
     if (skipsAdded > 0) {
       return deny(
         `${path} に skip が ${skipsAdded} 件増えています。` +
