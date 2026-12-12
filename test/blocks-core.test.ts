@@ -54,6 +54,23 @@ describe('JavaScript を作って動かす', () => {
     assert.equal(got.ok, false);
     assert.match(String(got.message), /1000 回を超えた/);
   });
+  test('中身の無いくり返しも上限で止める（B-004、ブロックの形と手順の形）', async () => {
+    const g = emptyGraph();
+    const r = makeNode('repeat', 'r');
+    r.values.to = 1e9;
+    g.nodes.push(r);
+    const got = await run(g, { show: () => undefined }, { limit: 1000 });
+    assert.equal(got.ok, false);
+    assert.equal(got.node, 'r');
+    assert.match(String(got.message), /1000 回を超えた/);
+    const wf = emptyWorkflow();
+    const s = makeStep('repeat', 's1');
+    s.values.to = 1e9;
+    wf.steps.push(s);
+    const wgot = await runWorkflow(wf, { show: () => undefined }, { limit: 1000 });
+    assert.equal(wgot.ok, false);
+    assert.match(String(wgot.message), /1000 回を超えた/);
+  });
   test('ファイル・天気・AI は rt を通る（await で待つ）', async () => {
     const g = emptyGraph();
     g.nodes.push(makeNode('readFile', 'r', 0, 0), makeNode('writeFile', 'w', 0, 100));

@@ -290,6 +290,8 @@ export function compile(graph, opts = {}) {
     if (n.kind === 'repeat') {
       const v = out('each');
       say(`for (let ${v} = ${ins.from}; ${v} <= ${ins.to}; ${v} += 1) {`);
+      // 回るたびに数える（中身が空でも歩数の上限に掛かるように。B-004）
+      if (trace) say(`  rt.at(${JSON.stringify(n.id)});`);
       for (const m of order) if (parent.get(m.id) === n.id) emit(m, `${pad}  `);
       say('}');
       return;
@@ -517,6 +519,8 @@ export function compileWorkflow(wf, opts = {}) {
       if (s.kind === 'repeat') {
         const v = varName(s.id, 'each');
         say(`for (let ${v} = ${ins.from}; ${v} <= ${ins.to}; ${v} += 1) {`);
+        // 回るたびに数える（中身が空でも歩数の上限に掛かるように。B-004）
+        if (trace) say(`  rt.at(${JSON.stringify(s.id)});`);
         emit(s.body ?? [], `${pad}  `);
         say('}');
         continue;
