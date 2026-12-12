@@ -58,15 +58,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-004 ブロックの空のくり返しが歩数の上限に掛からず、大きな回数でタブが固まる
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-08-1620
 - Issue:
-- 症状: src/ui/web/blocks-core.js の runCode は rt.at の呼び出しを数えるが、くり返しの中に rt.at が無いと数えない。読んで確かめただけで、動かしての再現はまだ
-- 再現の手順:
-- 直したコミット:
+- 症状: src/ui/web/blocks-core.js の runCode は rt.at の呼び出しを数えるが、compile と compileWorkflow はくり返しの for の中にブロックの rt.at しか置かないので、中身の無いくり返しは一度も数えられず、大きな回数で止まらない。直し: trace のとき、くり返しの for の頭で毎回 rt.at を呼ぶ
+- 再現の手順: 中身の無い repeat の to を 1e9 にして run / runWorkflow を limit: 1000 で動かすと、直す前は ok: true で最後まで回った（test/blocks-core.test.ts の「中身の無いくり返しも上限で止める」）
+- 直したコミット: f1074d9
 - 修正版:
 - 直した日:
+- 担当: B-004 担当エージェント（worktree agent-aa796a39e7bf1cd3e、ブランチ claude/fix-b004）（2026-12-12 09:12）
 
 ## B-005 parseGraph が values に物でない値を持つブロックで TypeError を投げる
 - 重さ: 軽い
