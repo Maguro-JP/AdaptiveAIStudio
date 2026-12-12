@@ -82,15 +82,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-006 テストの守りの skip の数え方が、足したテストの数で既存のテストの skip を相殺する
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
+- 担当: Agent のエージェント（B-006 担当、worktree-agent-a66a8edbf16d58155）
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-07-0220
 - Issue:
 - 症状: src/harness/builtin-rules.ts の skipsAdded = skip の増分 - テストの増分。テストを 1 件足して既存の 1 件を skip にすると 0 になり通る。読んで確かめただけ
-- 再現の手順:
-- 直したコミット:
+- 再現の手順: test/guard-gaps.test.ts の「テストを 1 件足して今あるテストを skip にするのを止める（B-006）」。直す前は落ちた（pass 24 / fail 1）
+- 直したコミット: fb0f1ae（builtin-rules.ts の差し引きを、skip の形で新しく足した名前の数に限る）
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-12
 
 ## B-007 git stash・git apply を通した守っているファイルの書き換えが protected-paths を素通りする
 - 重さ: 重い
