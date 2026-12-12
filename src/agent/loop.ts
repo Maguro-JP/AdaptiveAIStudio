@@ -486,7 +486,6 @@ export class Agent {
           for (const left of calls.slice(at)) { history.push({ role: 'tool', toolCallId: left.id, content: 'ERROR: 中断されました（実行していません）' }); answered.add(left.id); }
           yield { type: 'finished', reason: 'aborted' }; return;
         }
-        executed.add(`${call.name}:${JSON.stringify(call.args)}`);
         if (call.id.startsWith('salvaged-')) yield { type: 'salvaged', name: call.name };
         yield { type: 'toolStart', call };
 
@@ -521,7 +520,7 @@ export class Agent {
             const r = await tool.run(call.args, ctx);
             result = r.content;
             isError = r.isError === true;
-            if (call.name === 'run_command' && typeof call.args.command === 'string' && result.includes('利用者がコマンド実行を拒否しました')) {
+            if (call.name === 'run_command' && typeof call.args.command === 'string' && isError && result.startsWith('ERROR: 利用者がコマンド実行を拒否しました')) {
               deniedCommands.add(call.args.command.trim());
             }
           } catch (e) {
@@ -530,6 +529,8 @@ export class Agent {
           }
         }
 
+        // 済んだ物だけを実行済みにする。断られた・失敗した書き込みを実行済みにすると、合図の行を付けた出し直しを捨て、書けていないのに終えていた
+        if (!isError) executed.add(`${call.name}:${JSON.stringify(call.args)}`);
         // 結果を先に積む（受け手が toolEnd で投げても、走ったツールの結果を落とさない）
         history.push({ role: 'tool', toolCallId: call.id, content: result });
         answered.add(call.id);
