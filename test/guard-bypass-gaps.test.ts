@@ -99,3 +99,24 @@ describe('命令を通した書き込み（DECISIONS 10-11、117 回目）', () 
     }
   });
 });
+
+describe('git を通した、守っているファイルの書き換え（Issue #261 の 2026-12-12-0820）', () => {
+  const ask = async (command: string) => {
+    const root = await tempDir('aas-guard-git-');
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
+      { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  };
+  test('**git rm・git mv・git restore・git checkout -- で守っているファイルを消す・動かす・戻す形も止める**', async () => {
+    for (const command of [
+      'git rm .env', 'git rm -f --cached server.key', 'git mv .env renamed.env', 'git mv -f other .env',
+      'git restore .env', 'git restore --source=HEAD .env', 'git checkout -- .env', 'git checkout HEAD -- .env',
+      'git -C . rm .env',
+    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+  });
+  test('守っていないファイルの git rm・git mv と、ブランチを移るだけの checkout は止めない（対）', async () => {
+    for (const command of [
+      'git rm out.txt', 'git mv a b', 'git restore src/a.ts', 'git checkout main', 'git checkout -b topic', 'git status',
+    ]) assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
+  });
+});

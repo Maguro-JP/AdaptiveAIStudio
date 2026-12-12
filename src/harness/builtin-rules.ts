@@ -522,6 +522,8 @@ export function commandWriteTargets(command: string): string[] {
     const plain = args.filter((w) => !w.startsWith('-'));
     // `-t X`・`--target-directory=X`（書き込み先が最後の語でない形）
     const targetDir = args.flatMap((w, i) => (w === '-t' ? [args[i + 1] ?? ''] : w.startsWith('--target-directory=') ? [w.slice(19)] : []));
+    // git で作業ツリーのファイルを消す・動かす・戻す形（`git rm .env`・`git mv .env x`・`git checkout -- .env`）。`rm`・`mv` だけ見ていたので素通りした
+    if (head === 'git') { out.push(...gitWriteTargets(args)); continue; }
     if (head === 'tee') out.push(...plain);
     else if (['cp', 'install', 'ln', 'copy', 'xcopy'].includes(head)) {
       if (targetDir.length > 0) for (const t of targetDir) out.push(...into(t));
@@ -542,6 +544,22 @@ export function commandWriteTargets(command: string): string[] {
     }
   }
   return out.filter((t) => t.length > 0);
+}
+
+/** git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ二つ目の語から。一つ目はブランチか版）。 */
+function gitWriteTargets(args: readonly string[]): string[] {
+  let i = 0;
+  // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす
+  while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+  const sub = (args[i] ?? '').toLowerCase();
+  const rest = args.slice(i + 1);
+  const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
+  if (sub === 'rm' || sub === 'mv' || sub === 'restore') return plain;
+  if (sub === 'checkout') {
+    const dash = rest.indexOf('--');
+    return dash >= 0 ? rest.slice(dash + 1) : plain.slice(1);
+  }
+  return [];
 }
 
 /** git を動かした所で命令を走らせる設定の鍵。 */
