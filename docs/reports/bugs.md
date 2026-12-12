@@ -106,15 +106,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-008 zip の展開に、展開後の合計の大きさの上限が無く全部をメモリに展開する
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-12-0420
 - Issue:
-- 症状: src/runtime の unzip.ts。読んでも動かしてもいない（報告のまま）
-- 再現の手順:
-- 直したコミット:
+- 症状: src/runtime/unzip.ts の unzip が、各項目を inflateRawSync で上限なしに全部メモリへ展開し、合計の大きさを見ていない。圧縮率の高い小さな zip でメモリを使い切りうる（本物と判定）
+- 再現の手順: 1 MiB のゼロを deflate した 4 KB 未満の zip を unzip(buf, { maxTotalBytes: 64 KiB }) に渡すと、直す前は止まらずに全部を返す（test/unzip.test.ts の「展開後の合計の上限」）
+- 直したコミット: a2e161b
 - 修正版:
 - 直した日:
+- 担当: Agent agent-afd08989e57d99650（2026-12-12 09:11）
 
 ## B-009 cli/models.ts だけ loadConfig の ConfigBroken を受けず、設定が壊れているとスタックで落ちる
 - 重さ: 軽い
