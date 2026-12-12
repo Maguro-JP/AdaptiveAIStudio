@@ -370,6 +370,26 @@ export function graphFormatGuide() {
   ].join('\n');
 }
 
+/** AI に手順の形で組ませるときに渡す説明。返ってきた JSON は parseWorkflow で読む。 */
+export function workflowFormatGuide() {
+  const kinds = Object.entries(BLOCKS).map(([k, d]) => {
+    const fields = [...d.inputs.map((p) => `${p.name}:${p.type}`), ...d.fields.map((f) => `${f.name}${f.choices ? `(${f.choices.join('|')})` : ''}`)];
+    const outs = d.outputs.map((p) => `${p.name}:${p.type}`).join(', ') || 'なし';
+    return `- ${k}（${d.title}）欄: ${fields.join(', ') || 'なし'} ／ 出力: ${outs}`;
+  });
+  return [
+    '手順の組み方を JSON だけで返してください。説明の文は書かないでください。',
+    '形: {"version":1,"trigger":{"kind":"manual"},"steps":[{"id":"s1","kind":"…","values":{…}}]}',
+    'trigger.kind は manual（手で動かす）/ daily（毎日。time に "HH:MM"）/ newFile（フォルダにファイルが増えたら。folder に道）から選びます。',
+    '手順は上から順に動きます。欄の値には、前の手順の出力を {"ref":"手順の id","port":"出力の名前"} の形でも書けます（前にある手順の出力だけ使えます）。',
+    'くり返す（repeat）は "body":[手順…] を持ちます。中では出力 each（今の数）が使えます。',
+    '手順の種類:',
+    ...kinds,
+    '- cond（条件）欄: cond:bool ／ 出力: なし。"yes":[手順…] と "no":[手順…] を持ちます',
+    '- when（比べて分かれる）欄: a:num, op(=/≠/</≦/>/≧/割り切れる), b:num ／ 出力: なし。"yes":[手順…] と "no":[手順…] を持ちます',
+  ].join('\n');
+}
+
 /* ---------- 手順の形（上から下へ並べる形） ---------- */
 
 /** きっかけ。手で・毎日（日本時間）・フォルダにファイルが増えたら。 */
@@ -601,13 +621,24 @@ export function dailyDue(time, now = new Date()) {
   return hm === String(time ?? '').trim();
 }
 
-/** 見方。つなぐ形・手順の形・文章の形。手順の形と文章の形は同じ中身（workflow）を別の見せ方で出す。 */
-export const VIEWS = ['graph', 'flow', 'text'];
+/** 見方。つなぐ形・ブロックの形・手順の形・文章の形。ブロックの形と手順の形と文章の形は同じ中身（workflow）を別の見せ方で出す。 */
+export const VIEWS = ['graph', 'blocks', 'flow', 'text'];
 
 /** 保存の形（両方の形を一つのファイルに）。 */
 export function serializeFile(graph, workflow, view) {
   const g = JSON.parse(serialize(graph));
   return `${JSON.stringify({ ...g, view: VIEWS.includes(view) ? view : 'graph', ...(workflow ? { workflow } : {}) }, null, 2)}\n`;
+}
+
+/** 知らない手順を外す（中身も見る）。外した分は problems に言う。parseFile と parseWorkflow で同じ掃除を使う。 */
+function dropUnknownSteps(steps, problems) {
+  const drop = (list) => list.filter((s) => {
+    const known = s && typeof s.id === 'string' && (isBranch(s.kind) || BLOCKS[s.kind]);
+    if (!known) { problems.push(`知らない手順を外しました: ${s?.kind}`); return false; }
+    for (const key of ['body', 'yes', 'no']) if (Array.isArray(s[key])) s[key] = drop(s[key]);
+    return true;
+  });
+  return drop(steps);
 }
 
 /** ファイルを読む。手順の形は、在ればその形のまま（中の手順の種類だけ確かめる）。 */
@@ -619,15 +650,26 @@ export function parseFile(text) {
   if (raw?.workflow && Array.isArray(raw.workflow.steps)) {
     workflow = { ...emptyWorkflow(), ...structuredClone(raw.workflow) };
     if (!TRIGGERS[workflow.trigger?.kind]) workflow.trigger = emptyWorkflow().trigger;
-    const drop = (steps) => steps.filter((s) => {
-      const known = s && typeof s.id === 'string' && (isBranch(s.kind) || BLOCKS[s.kind]);
-      if (!known) { problems.push(`知らない手順を外しました: ${s?.kind}`); return false; }
-      for (const key of ['body', 'yes', 'no']) if (Array.isArray(s[key])) s[key] = drop(s[key]);
-      return true;
-    });
-    workflow.steps = drop(workflow.steps);
+    workflow.steps = dropUnknownSteps(workflow.steps, problems);
   }
   return { graph, workflow, view: VIEWS.includes(raw?.view) ? raw.view : 'graph', problems };
+}
+
+/**
+ * AI が返した手順の形の JSON を読む。{"workflow": {...}} でも、手順そのもの（{trigger, steps}）でも読む。
+ * 読んだ中身は、手で組んだ手順とまったく同じ形なので、そのまま編集・変換・実行に乗る。
+ */
+export function parseWorkflow(text) {
+  let raw;
+  try { raw = JSON.parse(text); } catch (e) { return { problems: [`読めませんでした（JSON の形ではありません: ${e.message}）`] }; }
+  const wraw = raw?.workflow && typeof raw.workflow === 'object' ? raw.workflow : raw;
+  if (!wraw || !Array.isArray(wraw.steps)) return { problems: ['手順の並び（steps）がありません'] };
+  const problems = [];
+  const workflow = { ...emptyWorkflow(), ...structuredClone(wraw) };
+  if (!TRIGGERS[workflow.trigger?.kind]) workflow.trigger = emptyWorkflow().trigger;
+  workflow.steps = dropUnknownSteps(workflow.steps, problems);
+  if (!workflow.steps.length) problems.push('手順が一つも残りませんでした');
+  return { workflow, problems };
 }
 
 export { findStep };
@@ -765,5 +807,18 @@ export function sampleUmbrella() {
   const no = makeStep('show', 's4'); no.values.value = '傘はいらない';
   c.yes.push(yes); c.no.push(no);
   wf.steps.push(w, c);
+  return wf;
+}
+
+/** 1 から 5 まで数えて表示する（手順の形）。ブロックの形の見本。 */
+export function sampleCount() {
+  const wf = emptyWorkflow();
+  const r = makeStep('repeat', 's1');
+  r.values.from = 1;
+  r.values.to = 5;
+  const show = makeStep('show', 's2');
+  show.values.value = { ref: 's1', port: 'each' };
+  r.body.push(show);
+  wf.steps.push(r);
   return wf;
 }

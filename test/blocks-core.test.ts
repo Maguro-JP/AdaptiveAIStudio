@@ -8,7 +8,8 @@ import {
   BLOCKS, canConnect, connect, makeNode, emptyGraph, compile, run, serialize, parseGraph, removeNodes, duplicateNodes,
   makeHistory, searchBlocks, exportScript, sampleFizzBuzz, sampleHello, sampleUmbrella, runWorkflow, compileWorkflow,
   graphToWorkflow, workflowToGraph, availableOutputs, makeStep, emptyWorkflow, serializeFile, parseFile, autoLayout,
-  dailyDue, graphFormatGuide, normalizeDirection, readingOrder, COMPARE_WORDS, WRAP_STEP, type Graph, type Workflow,
+  dailyDue, graphFormatGuide, workflowFormatGuide, parseWorkflow, sampleCount, normalizeDirection, readingOrder,
+  COMPARE_WORDS, WRAP_STEP, type Graph, type Workflow,
 } from '../src/ui/web/blocks-core.js';
 
 const FIZZ = '1,2,Fizz,4,Buzz,Fizz,7,8,Fizz,Buzz,11,Fizz,13,14,FizzBuzz';
@@ -317,5 +318,60 @@ describe('文章の形（手順の形と同じ中身）', () => {
     const got = await run(g, { show: (v) => out.push(v) });
     assert.equal(got.ok, true, got.message);
     assert.deepEqual(out, [['りんご', 'みかん']]);
+  });
+});
+
+describe('ブロックの形（手順の形と同じ中身）と、AI に手順で組んでもらう', () => {
+  test('見本「1 から 5 まで数えて表示」が、そのまま動く', async () => {
+    const out: unknown[] = [];
+    const got = await runWorkflow(sampleCount(), { show: (v) => out.push(v) });
+    assert.equal(got.ok, true, got.message);
+    assert.deepEqual(out, [1, 2, 3, 4, 5]);
+  });
+  test('見本は、つなぐ形にしても同じ結果（両方の形で同じロジックを扱える）', async () => {
+    const g = workflowToGraph(sampleCount()).graph!;
+    assert.ok(g);
+    assert.equal(await outputOf(g), '1,2,3,4,5');
+  });
+  test('ブロックの形で保存して読み直しても、見方が blocks のままで中身も同じ', async () => {
+    const text = serializeFile(emptyGraph(), sampleCount(), 'blocks');
+    const got = parseFile(text);
+    assert.equal(got.view, 'blocks');
+    assert.deepEqual(got.workflow, sampleCount());
+    const out: unknown[] = [];
+    await runWorkflow(got.workflow!, { show: (v) => out.push(v) });
+    assert.deepEqual(out, [1, 2, 3, 4, 5]);
+  });
+  test('AI に渡す手順の説明に、手順の種類が全部入っている', () => {
+    const g = workflowFormatGuide();
+    for (const k of Object.keys(BLOCKS)) assert.ok(g.includes(`- ${k}（`), k);
+    assert.ok(g.includes('- cond（条件）'));
+    assert.ok(g.includes('- when（比べて分かれる）'));
+    assert.ok(g.includes('"steps"'));
+  });
+  test('AI が返した手順の JSON を読んで、そのまま動かせる', async () => {
+    const text = JSON.stringify({
+      version: 1, trigger: { kind: 'manual' }, steps: [
+        {
+          id: 's1', kind: 'repeat', values: { from: 1, to: 3 }, body: [
+            { id: 's2', kind: 'show', values: { value: { ref: 's1', port: 'each' } } },
+          ],
+        },
+      ],
+    });
+    const got = parseWorkflow(text);
+    assert.deepEqual(got.problems, []);
+    const out: unknown[] = [];
+    const ran = await runWorkflow(got.workflow!, { show: (v) => out.push(v) });
+    assert.equal(ran.ok, true, ran.message);
+    assert.deepEqual(out, [1, 2, 3]);
+  });
+  test('AI の返事に知らない手順が混ざっていたら、外して言う。手順が無ければ workflow を返さない', () => {
+    const got = parseWorkflow(JSON.stringify({ steps: [{ id: 's1', kind: 'rocket', values: {} }, { id: 's2', kind: 'show', values: { value: 'x' } }] }));
+    assert.equal(got.workflow?.steps.length, 1);
+    assert.equal(got.workflow?.steps[0]?.kind, 'show');
+    assert.ok(got.problems.some((p) => /知らない手順/.test(p)));
+    assert.equal(parseWorkflow('{"nodes":[]}').workflow, undefined);
+    assert.match(parseWorkflow('{').problems[0]!, /読めませんでした/);
   });
 });

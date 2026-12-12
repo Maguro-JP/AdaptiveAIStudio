@@ -118,3 +118,35 @@ input.bk-slot { min-width: 3em; text-align: center; }
 .bk-live { font-family: var(--font-mono); font-size: 12px; color: var(--good); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bk-line .bk-fail { grid-column: 1 / -1; }
 .bk-line-add { display: block; margin: 0 0 4px calc(8px + var(--depth, 0) * 28px); font-size: 13px; color: var(--dim); }
+
+/* ブロックの形: パズルの歯で上から下へつなぐ。色はまとまり別（型の色の変数から作る） */
+.bk-puzzle { flex: 1; overflow: auto; padding: var(--s4); background: var(--bg); }
+.bk-puzzle-hint { max-width: 520px; }
+.bk-stack { display: flex; flex-direction: column; align-items: stretch; max-width: 560px; }
+.bk-gap { height: 9px; margin: -2px 0; border-radius: 5px; }
+.bk-gap.hot { background: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.bk-gap.hot.ng { background: var(--bad); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 45%, transparent); }
+.bk-block { --cat: var(--port-any); position: relative; background: var(--surface); border: 1px solid var(--line); border-left: 6px solid var(--cat); border-radius: 8px; box-shadow: var(--shadow); }
+.bk-block[data-group="値"] { --cat: var(--port-any); }
+.bk-block[data-group="出す"] { --cat: var(--port-text); }
+.bk-block[data-group="数"] { --cat: var(--port-num); }
+.bk-block[data-group="流れ"] { --cat: var(--port-bool); }
+.bk-block[data-group="文字"] { --cat: var(--port-list); }
+.bk-block[data-group="ファイル"] { --cat: var(--port-num); }
+.bk-block[data-group="外から"] { --cat: var(--port-bool); }
+.bk-block.selected { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
+.bk-block.failed { border-color: var(--bad); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 40%, transparent); }
+.bk-block.hat { --cat: var(--accent); border-top: 6px solid var(--accent); margin-bottom: 12px; max-width: 560px; }
+.bk-block-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; font-weight: 600; cursor: grab; user-select: none; touch-action: none; background: color-mix(in srgb, var(--cat) 18%, var(--surface2)); border-radius: 8px 8px 0 0; }
+.bk-block.hat .bk-block-head { cursor: default; }
+.bk-block-head .grow { flex: 1; }
+/* パズルの歯: 上の凹みと下の出っ張り */
+.bk-block::before { content: ''; position: absolute; left: 22px; top: -1px; width: 26px; height: 6px; background: var(--bg); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 6px 6px; }
+.bk-block::after { content: ''; position: absolute; left: 22px; bottom: -6px; width: 26px; height: 6px; background: var(--surface); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 6px 6px; z-index: 1; }
+.bk-block.hat::before { display: none; }
+.bk-block-body { padding: 8px 10px; display: grid; gap: 6px; }
+.bk-mouth { margin: 0 10px 10px 22px; padding: 8px 8px 2px; border-left: 6px solid var(--cat); border-bottom: 1px solid var(--line); border-radius: 0 0 0 8px; background: color-mix(in srgb, var(--cat) 7%, transparent); }
+.bk-mouth h5 { margin: 0 0 4px; font-size: 12px; color: var(--dim); font-weight: 500; }
+.bk-mouth .bk-stack { max-width: none; }
+.bk-block-cap { margin: 0 10px 10px 22px; font-size: 12px; color: var(--dim); }
+.bk-block.ghost { z-index: 30; }

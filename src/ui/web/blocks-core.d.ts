@@ -38,6 +38,8 @@ export function run(g: Graph, rt: Runtime, opts?: { limit?: number }): Promise<R
 export function makeHistory(limit?: number): { push(t: string): void; undo(now: string): string | undefined; redo(now: string): string | undefined; readonly canUndo: boolean; readonly canRedo: boolean };
 export function searchBlocks(q: string): { kind: string; title: string; group: string }[];
 export function graphFormatGuide(): string;
+export function workflowFormatGuide(): string;
+export function parseWorkflow(text: string): { workflow?: Workflow; problems: string[] };
 export function emptyWorkflow(): Workflow;
 export function makeStep(kind: string, id: string): Step;
 export function walkSteps(steps: Step[], fn: (s: Step, parents: Step[]) => void): void;
@@ -50,9 +52,10 @@ export function graphToWorkflow(g: Graph, trigger?: Workflow['trigger']): { work
 export function workflowToGraph(wf: Workflow): { graph?: Graph; why?: string; node?: string };
 export function dailyDue(time: string, now?: Date): boolean;
 export function serializeFile(g: Graph, wf: Workflow | undefined, view: string): string;
-export function parseFile(text: string): { graph: Graph; workflow?: Workflow; view: 'graph' | 'flow' | 'text'; problems: string[] };
+export function parseFile(text: string): { graph: Graph; workflow?: Workflow; view: 'graph' | 'blocks' | 'flow' | 'text'; problems: string[] };
 export function isDirection(d: unknown): boolean;
 export function autoLayout(g: Graph, dir?: string, opts?: { width?: number }): Graph;
 export function sampleFizzBuzz(): Graph;
 export function sampleHello(): Graph;
 export function sampleUmbrella(): Workflow;
+export function sampleCount(): Workflow;
