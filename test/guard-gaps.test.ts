@@ -147,7 +147,7 @@ describe('テストの守り: 数えていなかった形', () => {
   });
   test('新しく足すテストを skip の形で足すのは止めない（対）', async () => {
     assert.doesNotMatch(await tryWrite("test('a', () => {});\n", "test('a', () => {});\ntest.skip('b', () => {});\n"), /BLOCKED/);
-    assert.doesNotMatch(await tryWrite('def test_a():\n    pass\n', 'def test_a():\n    pass\n\n@pytest.mark.skip\ndef test_b():\n    pass\n', 'tests/test_x.py'), /BLOCKED/);
+    assert.doesNotMatch(await tryWrite('def test_a():\n    pass\n', 'def test_a():\n    pass\n\n' + '@pytest.mark.skip\ndef test_b():\n    pass\n', 'tests/test_x.py'), /BLOCKED/);
   });
   test('jest の __tests__/ と pytest の *_test.py もテストのファイル', () => {
     assert.equal(isTestFile('src/__tests__/math.js'), true);
