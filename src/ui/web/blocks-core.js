@@ -157,7 +157,8 @@ export function parseGraph(text) {
     if (!n || typeof n.id !== 'string' || !BLOCKS[n.kind]) { problems.push(`知らないブロックを外しました: ${n?.kind}`); continue; }
     if (graph.nodes.some((m) => m.id === n.id)) { problems.push(`同じ名前のブロックを外しました: ${n.id}`); continue; }
     const node = makeNode(n.kind, n.id, Number(n.x) || 0, Number(n.y) || 0);
-    for (const k of Object.keys(node.values)) if (n.values && k in n.values) node.values[k] = n.values[k];
+    const vals = n.values && typeof n.values === 'object' ? n.values : {};
+    for (const k of Object.keys(node.values)) if (k in vals) node.values[k] = vals[k];
     graph.nodes.push(node);
   }
   for (const l of Array.isArray(raw.links) ? raw.links : []) {

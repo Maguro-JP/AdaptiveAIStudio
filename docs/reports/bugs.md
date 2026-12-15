@@ -71,12 +71,13 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-005 parseGraph が values に物でない値を持つブロックで TypeError を投げる
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 確認待ち
+- 担当: Agent（B-005 担当）
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-07-0120
 - Issue:
 - 症状: blocks-core.js:160 の k in n.values が文字列や数で投げる。AI に組ませた JSON も通る。読んで確かめただけで、動かしての再現はまだ
-- 再現の手順:
+- 再現の手順: test/blocks-core.test.ts の「values が物でないブロックは既定の値で読む（B-005）」
 - 直したコミット:
 - 修正版:
 - 直した日:
