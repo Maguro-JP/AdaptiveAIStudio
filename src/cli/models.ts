@@ -3,7 +3,7 @@
  *
  * 「このモデルはこのPCでどう動くのか」を、起動前に見せるための入口。
  */
-import { loadConfig } from '../config.ts';
+import { loadConfig, ConfigBroken } from '../config.ts';
 import { buildRuntime } from '../core/runtime-setup.ts';
 import { MachineCache, describeMachine } from '../runtime/machine.ts';
 import { estimateDuration } from '../runtime/planner.ts';
@@ -27,7 +27,16 @@ const c = {
   green: (s: string) => `\x1b[32m${s}\x1b[0m`,
 };
 
-const { config } = loadConfig();
+// 設定が壊れていると、スタックだけで落ちていた（B-009）。doctor と同じく、理由を一行出して止める
+let loaded: ReturnType<typeof loadConfig>;
+try {
+  loaded = loadConfig();
+} catch (e) {
+  if (!(e instanceof ConfigBroken)) throw e;
+  console.log(e.message);
+  process.exit(1);
+}
+const { config } = loaded;
 const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
 const runtime = await buildRuntime(config, machine);
 

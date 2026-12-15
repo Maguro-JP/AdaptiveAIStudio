@@ -123,15 +123,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-009 cli/models.ts だけ loadConfig の ConfigBroken を受けず、設定が壊れているとスタックで落ちる
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-12 09:09
 - 知った所: Issue #261 の 2026-12-08-1520
 - Issue:
 - 症状: src/cli/models.ts:30 の loadConfig に try が無い（doctor・selftest・ui は受ける）。読んで確かめただけ
-- 再現の手順:
-- 直したコミット:
+- 再現の手順: 壊れた aas.config.json の AAS_HOME で src/cli/models.ts を動かすと、直す前はスタックで落ちる（test/config-broken.test.ts の「models も、スタックではなく理由を出して終わる」）
+- 直したコミット: このコミット（B-009 を確認待ちにしたコミット）
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-15
+- 担当: Agent（B-009 担当、2026-12-15）
 
 ## B-010 VERSION の中身が $Format:%H$ のままで版になっていない
 - 重さ: 軽い
