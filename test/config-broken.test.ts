@@ -66,6 +66,27 @@ describe('壊れた設定', () => {
     // **スタックを見せない。**読む人には何も分からず、次の一手も出てこない。
     assert.ok(!/at JSON\.parse|node:internal/.test(got.out), `スタックが出ている: ${got.out.slice(0, 400)}`);
   });
+
+  // models だけ受けていなかった（B-009）。doctor と同じ形で、理由を一行出して 1 で終わる
+  test('models も、スタックではなく理由を出して終わる', async () => {
+    const home = await tempDir('aas-broken-models-');
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, 'aas.config.json'), '{ "runtime": { "kind": "inproc", }, }');
+    const got = await new Promise<{ code: number | null; out: string }>((ok) => {
+      execFile(
+        process.execPath,
+        ['--experimental-strip-types', '--no-warnings', join(root, 'src', 'cli', 'models.ts')],
+        { env: cleanAasEnv({ AAS_HOME: home, AAS_REPORT_DIR: home }), encoding: 'utf8' },
+        (err, stdout, stderr) => ok({
+          code: (err as { code?: number } | null)?.code ?? 0,
+          out: `${stdout}${stderr}`,
+        }),
+      );
+    });
+    assert.equal(got.code, 1, `終了コードが違う: ${got.out.slice(0, 300)}`);
+    assert.match(got.out, /設定を読めません/, `理由が出ていない: ${got.out.slice(0, 300)}`);
+    assert.ok(!/at JSON\.parse|node:internal|ConfigBroken/.test(got.out), `スタックが出ている: ${got.out.slice(0, 400)}`);
+  });
 });
 
 describe('動かし方を書いていないとき', () => {

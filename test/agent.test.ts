@@ -238,3 +238,29 @@ describe('エージェントループ', () => {
     assert.ok(history.some((m) => m.role === 'tool'));
   });
 });
+
+describe('断った命令と、書けなかった書き込みの出し直し（Issue #261 の 2026-12-07-0120）', () => {
+  test('出力に断りの文言を含むだけの成功した命令は、断った命令として数えない', async () => {
+    let asked = 0;
+    const command = 'echo 利用者がコマンド実行を拒否しました';
+    const { events } = await runAgent([
+      { tool: 'run_command', args: { command } },
+      { tool: 'run_command', args: { command } },
+      { text: '終わりました。' },
+    ], { approve: async () => { asked += 1; return true; } });
+    assert.equal(asked, 2, `成功した命令を断った命令として扱い、二度目を聞かずに終えた: ${asked} 回`);
+    const last = events.at(-1);
+    assert.equal(last?.type, 'finished');
+    assert.doesNotMatch(last.detail ?? '', /断った命令/);
+  });
+
+  test('断られて書けなかった書き込みを、合図の行を付けて出し直したら、もう一度書きに行く', async () => {
+    let asked = 0;
+    const { root } = await runAgent([
+      { tool: 'write_file', args: { path: 'app.ts', content: 'export const answer = 42;\n' } },
+      { tool: 'write_file', args: { path: 'app.ts', content: 'export const answer = 42;\n// TASK_DONE\n' } },
+      { text: '直しました。' },
+    ], { approve: async () => { asked += 1; return asked > 1; } });
+    assert.equal(await readFile(join(root, 'app.ts'), 'utf8'), 'export const answer = 42;\n', '書けなかった書き込みを実行済みとして捨てた');
+  });
+});

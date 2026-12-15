@@ -7,12 +7,12 @@
 import { isWriteTool, isExternalTool, mayWriteFiles, plannedContent } from '../agent/tools/write-kind.ts';
 import { lstat } from 'node:fs/promises';
 import { relative, isAbsolute, dirname, join, sep } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { minimatch } from './glob.ts';
 import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
-import { isTestFile, countCases, countSkips, countFocus } from '../agent/test-patterns.ts';
+import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from '../agent/test-patterns.ts';
 import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from './rules.ts';
 import type { ToolCall } from '../providers/contract.ts';
 
@@ -77,7 +77,13 @@ export function protectedPaths(given: string[], opts: { nocase?: boolean; window
       // 書くツールの名前しか見ていなかったので、命令を通せば守っているファイルを書き換えられた（hooks に置いたものは次の git で走る）
       if (call.name === 'run_command') {
         const command = argString(call, 'command') ?? '';
-        for (const target of commandWriteTargets(command)) {
+        for (const target of commandWriteTargets(command, ctx.root)) {
+          // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
+          if (target === UNKNOWN_WRITE) {
+            if (patterns.length === 0) continue;
+            return deny('git stash の書き換え（pop・apply・drop など）や中身を読めない git apply は、守っているファイルに触れないかを確かめられません。'
+              + '`git stash show --name-only` で中身を見て `git checkout stash@{0} -- <道>` で一つずつ戻すか、パッチをファイルにして `git apply <ファイル>` で当ててください。');
+          }
           const hit = await matchProtected(ctx.root, target, patterns, opts);
           if (hit) return deny(`${normalize(ctx.root, target)} は保護されています（${hit}）。命令を通しても書き換えられません。`);
         }
@@ -225,8 +231,9 @@ export const testProtection: Rule = {
         'テストを消して通すことはできません。実装側を直してください。',
       );
     }
-    // 新しく足したテストの分までは skip・todo を許す（`test.todo('…')` を足すのは、今あるテストを無効にしない）
-    const skipsAdded = countSkips(content) - countSkips(before) - (now - was);
+    // skip・todo の形で新しく足したテストの分までは許す（`test.todo('…')` を足すのは、今あるテストを無効にしない）。
+    // テストが増えた数で差し引くと、1 件足して今ある 1 件を skip にしたのを通す（B-006）
+    const skipsAdded = countSkips(content) - countSkips(before) - Math.min(now - was, countNewSkipped(before, content));
     if (skipsAdded > 0) {
       return deny(
         `${path} に skip が ${skipsAdded} 件増えています。` +
@@ -504,7 +511,7 @@ export function unshell(command: string): string {
  * `cp`・`mv`・`install`・`ln` の行き先（`-t` を含む。フォルダならその中）、`mv`・`rm` の元、`sed -i`・`truncate` の対象、`dd of=` の行き先、
  * PowerShell の `Set-Content`・`Add-Content`・`Out-File` の行き先。変数・`python -c` などの中の書き込みは拾わない。
  */
-export function commandWriteTargets(command: string): string[] {
+export function commandWriteTargets(command: string, root?: string): string[] {
   const out: string[] = [];
   const unq = (w: string) => w.replace(/^["']|["']$/g, '');
   // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）
@@ -522,6 +529,9 @@ export function commandWriteTargets(command: string): string[] {
     const plain = args.filter((w) => !w.startsWith('-'));
     // `-t X`・`--target-directory=X`（書き込み先が最後の語でない形）
     const targetDir = args.flatMap((w, i) => (w === '-t' ? [args[i + 1] ?? ''] : w.startsWith('--target-directory=') ? [w.slice(19)] : []));
+    // git で作業ツリーのファイルを消す・動かす・戻す形（`git rm .env`・`git mv .env x`・`git checkout -- .env`）。`rm`・`mv` だけ見ていたので素通りした
+    // `git stash pop`・`git apply x.patch` も書き換える。行き先が道の語に出ないので素通りした（帳簿の B-007）
+    if (head === 'git') { out.push(...gitWriteTargets(args, root)); continue; }
     if (head === 'tee') out.push(...plain);
     else if (['cp', 'install', 'ln', 'copy', 'xcopy'].includes(head)) {
       if (targetDir.length > 0) for (const t of targetDir) out.push(...into(t));
@@ -542,6 +552,87 @@ export function commandWriteTargets(command: string): string[] {
     }
   }
   return out.filter((t) => t.length > 0);
+}
+
+/** 書き換える先を読めない形を表す値（`git stash pop`・中身を読めないパッチ）。守りはこれを見たら断る。 */
+export const UNKNOWN_WRITE = '<書き換える先を確かめられない git の命令>';
+
+/**
+ * git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ二つ目の語から。一つ目はブランチか版）。
+ * stash は list・show・create・store だけが読むだけで、push は道を付けたときだけ道、ほか（pop・apply・drop・clear・save・branch・道の無い push）は
+ * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`root` が無い・読めないときは UNKNOWN_WRITE）。
+ */
+function gitWriteTargets(args: readonly string[], root?: string): string[] {
+  let i = 0;
+  // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす
+  while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+  const sub = (args[i] ?? '').toLowerCase();
+  const rest = args.slice(i + 1);
+  const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
+  if (sub === 'rm' || sub === 'mv' || sub === 'restore') return plain;
+  if (sub === 'checkout') {
+    const dash = rest.indexOf('--');
+    return dash >= 0 ? rest.slice(dash + 1) : plain.slice(1);
+  }
+  if (sub === 'stash') return stashWriteTargets(rest);
+  if (sub === 'apply') return applyWriteTargets(rest, root);
+  return [];
+}
+
+function stashWriteTargets(rest: readonly string[]): string[] {
+  const action = rest[0] !== undefined && !rest[0].startsWith('-') ? rest[0].toLowerCase() : 'push';
+  if (['list', 'show', 'create', 'store'].includes(action)) return [];
+  if (action !== 'push') return [UNKNOWN_WRITE];
+  const args = rest[0]?.toLowerCase() === 'push' ? rest.slice(1) : rest;
+  if (args.some((w) => w.startsWith('--pathspec-from-file'))) return [UNKNOWN_WRITE];
+  const dash = args.indexOf('--');
+  const paths = dash >= 0
+    ? args.slice(dash + 1)
+    : args.filter((w, j) => !w.startsWith('-') && !['-m', '--message'].includes(args[j - 1] ?? ''));
+  return paths.length > 0 ? paths : [UNKNOWN_WRITE];
+}
+
+function applyWriteTargets(rest: readonly string[], root?: string): string[] {
+  // 当てずに見るだけの形（`--check`・`--stat`・`--numstat`・`--summary`。`--apply` を足すと当てる）
+  if (rest.some((w) => ['--check', '--stat', '--numstat', '--summary'].includes(w)) && !rest.includes('--apply')) return [];
+  let strip = 1;
+  let directory = '';
+  const patches: string[] = [];
+  for (let j = 0; j < rest.length; j += 1) {
+    const w = rest[j]!;
+    if (w === '<' || w === '-') return [UNKNOWN_WRITE];
+    if (/^-p\d+$/.test(w)) strip = Number(w.slice(2));
+    else if (w === '-p') strip = Number(rest[++j] ?? '1');
+    else if (w.startsWith('--directory=')) directory = w.slice(12);
+    else if (w === '--directory') directory = rest[++j] ?? '';
+    else if (/^--(exclude|include|whitespace)$/.test(w) || w === '-C') j += 1;
+    else if (!w.startsWith('-')) patches.push(w);
+  }
+  if (patches.length === 0 || root === undefined) return [UNKNOWN_WRITE];
+  const out: string[] = [];
+  const add = (raw: string) => {
+    const p = raw.replace(/\t.*$/, '').replace(/^"|"$/g, '').trim();
+    if (p === '' || p === '/dev/null') return;
+    const parts = p.split('/').slice(strip);
+    if (parts.length === 0) return;
+    out.push(directory ? `${directory.replace(/\/+$/, '')}/${parts.join('/')}` : parts.join('/'));
+  };
+  for (const patch of patches) {
+    let text: string;
+    try { text = readFileSync(isAbsolute(patch) ? patch : join(root, patch), 'utf8'); } catch { return [UNKNOWN_WRITE]; }
+    const before = out.length;
+    for (const line of text.split(/\r?\n/)) {
+      const git = /^diff --git (\S+) (\S+)$/.exec(line);
+      if (git) { add(git[1]!); add(git[2]!); continue; }
+      const m = /^(?:---|\+\+\+) (.+)$/.exec(line);
+      if (m) { add(m[1]!); continue; }
+      // rename・copy の行は前の段を落とさない（`rename to .env`）
+      const r = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+      if (r) out.push(directory ? `${directory.replace(/\/+$/, '')}/${r[1]!}` : r[1]!);
+    }
+    if (out.length === before) return [UNKNOWN_WRITE];
+  }
+  return out;
 }
 
 /** git を動かした所で命令を走らせる設定の鍵。 */

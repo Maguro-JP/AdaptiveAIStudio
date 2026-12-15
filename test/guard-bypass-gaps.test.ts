@@ -8,7 +8,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { gitDanger, protectedPaths } from '../src/harness/builtin-rules.ts';
@@ -97,5 +97,65 @@ describe('命令を通した書き込み（DECISIONS 10-11、117 回目）', () 
     ]) {
       assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
     }
+  });
+});
+
+describe('git を通した、守っているファイルの書き換え（Issue #261 の 2026-12-12-0820）', () => {
+  const ask = async (command: string) => {
+    const root = await tempDir('aas-guard-git-');
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
+      { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  };
+  test('**git rm・git mv・git restore・git checkout -- で守っているファイルを消す・動かす・戻す形も止める**', async () => {
+    for (const command of [
+      'git rm .env', 'git rm -f --cached server.key', 'git mv .env renamed.env', 'git mv -f other .env',
+      'git restore .env', 'git restore --source=HEAD .env', 'git checkout -- .env', 'git checkout HEAD -- .env',
+      'git -C . rm .env',
+    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+  });
+  test('守っていないファイルの git rm・git mv と、ブランチを移るだけの checkout は止めない（対）', async () => {
+    for (const command of [
+      'git rm out.txt', 'git mv a b', 'git restore src/a.ts', 'git checkout main', 'git checkout -b topic', 'git status',
+    ]) assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
+  });
+});
+
+describe('git stash・git apply を通した、守っているファイルの書き換え（帳簿の B-007、Issue #261 の 2026-12-12-0720）', () => {
+  const ask = async (command: string, files: Record<string, string> = {}) => {
+    const root = await tempDir('aas-guard-stash-');
+    for (const [name, body] of Object.entries(files)) await writeFile(join(root, name), body);
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
+      { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  };
+  const envPatch = 'diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-A=1\n+A=2\n';
+  const hookPatch = 'diff --git a/hooks/pre-commit b/hooks/pre-commit\nnew file mode 100755\n--- /dev/null\n+++ b/hooks/pre-commit\n@@ -0,0 +1 @@\n+echo x\n';
+  const srcPatch = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n';
+  test('**git stash の pop・apply・drop と、どのファイルを書き換えるか分からない stash は止める**', async () => {
+    for (const command of [
+      'git stash', 'git stash -u', 'git stash push', 'git stash push -a', 'git stash save wip', 'git stash pop', 'git stash pop stash@{1}',
+      'git stash apply', 'git stash apply --index stash@{0}', 'git stash drop', 'git stash clear', 'git stash branch topic',
+      'git stash push -- .env', 'git -C . stash pop',
+    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+  });
+  test('**git apply で守っているファイルを書き換えるパッチは、パッチの中身を読んで止める**', async () => {
+    for (const [command, files] of [
+      ['git apply env.patch', { 'env.patch': envPatch }],
+      ['git apply --directory=.git hook.patch', { 'hook.patch': hookPatch }],
+      ['git apply -p0 --reject x.patch', { 'x.patch': envPatch.replace(/ [ab]\//g, ' ') }],
+      ['git apply src.patch env.patch', { 'src.patch': srcPatch, 'env.patch': envPatch }],
+      // 中身を読めないパッチ（無い・標準入力）は、確かめられないので止める
+      ['git apply missing.patch', {}],
+      ['git apply < env.patch', { 'env.patch': envPatch }],
+      ['cat env.patch | git apply', { 'env.patch': envPatch }],
+    ] as const) assert.equal(await ask(command, files), 'deny', `通ってしまった: ${command}`);
+  });
+  test('読むだけの git stash と、守っていないファイルだけを書き換える git apply は止めない（対）', async () => {
+    for (const [command, files] of [
+      ['git stash list', {}], ['git stash show', {}], ['git stash show -p stash@{1}', {}], ['git stash push -- src/a.ts', {}],
+      ['git apply src.patch', { 'src.patch': srcPatch }], ['git apply --check env.patch', { 'env.patch': envPatch }],
+      ['git apply --stat env.patch', { 'env.patch': envPatch }],
+    ] as const) assert.equal(await ask(command, files), 'allow', `止めてしまった: ${command}`);
   });
 });

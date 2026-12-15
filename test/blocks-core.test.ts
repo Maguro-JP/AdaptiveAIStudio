@@ -54,6 +54,23 @@ describe('JavaScript を作って動かす', () => {
     assert.equal(got.ok, false);
     assert.match(String(got.message), /1000 回を超えた/);
   });
+  test('中身の無いくり返しも上限で止める（B-004、ブロックの形と手順の形）', async () => {
+    const g = emptyGraph();
+    const r = makeNode('repeat', 'r');
+    r.values.to = 1e9;
+    g.nodes.push(r);
+    const got = await run(g, { show: () => undefined }, { limit: 1000 });
+    assert.equal(got.ok, false);
+    assert.equal(got.node, 'r');
+    assert.match(String(got.message), /1000 回を超えた/);
+    const wf = emptyWorkflow();
+    const s = makeStep('repeat', 's1');
+    s.values.to = 1e9;
+    wf.steps.push(s);
+    const wgot = await runWorkflow(wf, { show: () => undefined }, { limit: 1000 });
+    assert.equal(wgot.ok, false);
+    assert.match(String(wgot.message), /1000 回を超えた/);
+  });
   test('ファイル・天気・AI は rt を通る（await で待つ）', async () => {
     const g = emptyGraph();
     g.nodes.push(makeNode('readFile', 'r', 0, 0), makeNode('writeFile', 'w', 0, 100));
@@ -117,6 +134,13 @@ describe('保存・読み直し・編集', () => {
   });
   test('壊れた JSON は読めないと言う', () => {
     assert.match(parseGraph('{').problems[0]!, /読めませんでした/);
+  });
+  test('values が物でないブロックは既定の値で読む（B-005）', () => {
+    for (const values of ['abc', 5, true, null]) {
+      const { graph } = parseGraph(JSON.stringify({ version: 1, nodes: [{ id: 'a', kind: 'text', values }], links: [] }));
+      assert.equal(graph.nodes.length, 1);
+      assert.deepEqual(graph.nodes[0]!.values, makeNode('text', 'a', 0, 0).values);
+    }
   });
   test('消すと線も消え、写すと中の線も写る', () => {
     const g = sampleHello();

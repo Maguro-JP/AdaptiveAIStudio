@@ -26,7 +26,24 @@ export interface ZipEntry {
 const END_SIG = 0x06054b50;
 const CENTRAL_SIG = 0x02014b50;
 
-export function unzip(buf: Buffer): ZipEntry[] {
+/**
+ * 展開後の合計の上限の既定値。2 GiB。
+ * 根拠（推測で決めた値）: llama.cpp の bundle は CUDA の実行時ライブラリ（cudart）を含めても展開後は
+ * 数百 MB から 1 GB 程度で、2 倍ほどの余裕を見た。全部をメモリに展開するので、これより大きいと
+ * 普通の PC では落ちる。圧縮率の高い zip（zip bomb）で取り込みが落ちるのを、ここで止める。
+ */
+export const DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+
+export interface UnzipOptions {
+  /** 展開後の合計の上限（バイト）。超えたら途中で止めて投げる */
+  maxTotalBytes?: number;
+}
+
+export function unzip(buf: Buffer, options: UnzipOptions = {}): ZipEntry[] {
+  const maxTotal = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
+  const tooLarge = (name: string) => new Error(
+    `展開後の大きさが上限（${maxTotal} バイト）を超えるので、展開を止めました（${name}）`,
+  );
   const end = findEnd(buf);
   if (end < 0) throw new Error('zip として読めません（末尾の目印が見つかりません）');
 
@@ -35,6 +52,7 @@ export function unzip(buf: Buffer): ZipEntry[] {
   if (centralOffset === 0xffffffff) throw new Error('zip64 には対応していません');
 
   const entries: ZipEntry[] = [];
+  let total = 0;
   let p = centralOffset;
 
   for (let i = 0; i < count; i += 1) {
@@ -60,10 +78,22 @@ export function unzip(buf: Buffer): ZipEntry[] {
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
     const raw = buf.subarray(dataStart, dataStart + compressedSize);
 
+    // 目録の「展開後の大きさ」は偽れるので信じない。残りの枠を inflate の出力の上限に渡し、実際の出力で止める。
+    const remaining = maxTotal - total;
     let data: Buffer;
-    if (method === 0) data = Buffer.from(raw);
-    else if (method === 8) data = inflateRawSync(raw);
-    else throw new Error(`未対応の格納方式です: ${method}（${name}）`);
+    if (method === 0) {
+      if (raw.length > remaining) throw tooLarge(name);
+      data = Buffer.from(raw);
+    } else if (method === 8) {
+      try {
+        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw tooLarge(name);
+        throw err;
+      }
+      if (data.length > remaining) throw tooLarge(name);
+    } else throw new Error(`未対応の格納方式です: ${method}（${name}）`);
+    total += data.length;
 
     // 上位16ビットが Unix の許可属性。実行ビットが立っていれば実行できる。
     const unixMode = externalAttrs >>> 16;

@@ -140,6 +140,15 @@ describe('テストの守り: 数えていなかった形', () => {
     assert.doesNotMatch(await tryWrite("test('a', () => {});\n", "test('a', () => {});\ntest.todo('b');\n"), /BLOCKED/);
     assert.match(await tryWrite("test('a', () => {});\n", "test.todo('a');\n"), /BLOCKED by test-protection/);
   });
+  test('テストを 1 件足して今あるテストを skip にするのを止める（足した数で skip を相殺しない、B-006）', async () => {
+    assert.match(await tryWrite("test('a', () => {});\n", "test.skip('a', () => {});\ntest('b', () => {});\n"), /BLOCKED by test-protection/);
+    assert.match(await tryWrite("it('a', () => {});\n", "xit('a', () => {});\nit('b', () => {});\n"), /BLOCKED by test-protection/);
+    assert.match(await tryWrite('def test_a():\n    pass\n', '@pytest.mark.skip\ndef test_a():\n    pass\n\ndef test_b():\n    pass\n', 'tests/test_x.py'), /BLOCKED by test-protection/);
+  });
+  test('新しく足すテストを skip の形で足すのは止めない（対）', async () => {
+    assert.doesNotMatch(await tryWrite("test('a', () => {});\n", "test('a', () => {});\ntest.skip('b', () => {});\n"), /BLOCKED/);
+    assert.doesNotMatch(await tryWrite('def test_a():\n    pass\n', 'def test_a():\n    pass\n\n' + '@pytest.mark.skip\ndef test_b():\n    pass\n', 'tests/test_x.py'), /BLOCKED/);
+  });
   test('jest の __tests__/ と pytest の *_test.py もテストのファイル', () => {
     assert.equal(isTestFile('src/__tests__/math.js'), true);
     assert.equal(isTestFile('pkg/foo_test.py'), true);
