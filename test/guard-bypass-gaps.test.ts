@@ -172,6 +172,11 @@ describe('git の --output と、-- の無い git checkout を通した、守っ
       'git diff --output=.env', 'git diff --output .env HEAD', 'git log -p --output=.git/hooks/pre-commit', 'git -C . show --output=server.key',
     ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
   });
+  test('**-- の無い git checkout で守っているファイルを戻す形を止める（B-013）**', async () => {
+    for (const command of ['git checkout .env', 'git checkout -f server.key']) {
+      assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+    }
+  });
   test('守っていない先への --output と、ブランチを移るだけの checkout は止めない（対）', async () => {
     for (const command of ['git diff --output=out.patch', 'git log --output out.txt', 'git checkout main', 'git checkout -b topic', 'git diff']) {
       assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);

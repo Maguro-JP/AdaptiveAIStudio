@@ -171,3 +171,15 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット: このコミット（B-012 を確認待ちにしたコミット）
 - 修正版:
 - 直した日: 2026-12-19
+
+## B-013 -- の無い git checkout で、守っているファイル（.env など）を戻す形が protected-paths を素通りする
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-19 12:00
+- 知った所: Issue #261 の 2026-12-15-0920
+- Issue:
+- 症状: gitWriteTargets が -- の無い checkout の一つ目の語をブランチか版と決めて照らさず、'git checkout .env' で守っているファイルを索引の中身に戻せる。git 2.43.0 で -- 無しの git checkout <道> が作業ツリーのファイルを戻すことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git checkout .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「-- の無い git checkout」）
+- 直したコミット: このコミット（B-013 を確認待ちにしたコミット）
+- 修正版:
+- 直した日: 2026-12-19
