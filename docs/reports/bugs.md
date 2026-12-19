@@ -159,3 +159,15 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 根拠: node v22.23.5 で fetch('https://u:p@127.0.0.1:1/') は 'Request cannot be constructed from a URL that includes credentials' で拒まれ、資格情報は送られない。誤報（守りの文と実装の書き方のずれだけ）
+
+## B-012 git diff・git log などの --output で、守っているファイル（.env など）へ書く形が protected-paths を素通りする
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-19 12:00
+- 知った所: Issue #261 の 2026-12-12-0920
+- Issue:
+- 症状: commandWriteTargets の git の扱い（gitWriteTargets）が --output を見ず、'git diff --output=.env' や 'git log -p --output .env' で守っているファイルを上書きできる。git 2.43.0 で git diff --output=out.txt がその道へ書くことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git diff --output=.env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「git の --output と、-- の無い git checkout」の節）
+- 直したコミット: このコミット（B-012 を確認待ちにしたコミット）
+- 修正版:
+- 直した日: 2026-12-19

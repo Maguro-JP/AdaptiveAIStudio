@@ -569,6 +569,9 @@ function gitWriteTargets(args: readonly string[], root?: string): string[] {
   const sub = (args[i] ?? '').toLowerCase();
   const rest = args.slice(i + 1);
   const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
+  // `git diff --output=.env`・`git log -p --output .env` は、出力をその道へ書く（どのサブコマンドでも書き込み。帳簿の B-012）
+  const output = rest.flatMap((w, j) => (w.startsWith('--output=') ? [w.slice(9)] : w === '--output' ? [rest[j + 1] ?? ''] : []));
+  if (output.length > 0) return [...output, ...gitWriteTargets([sub, ...rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output')], root)];
   if (sub === 'rm' || sub === 'mv' || sub === 'restore') return plain;
   if (sub === 'checkout') {
     const dash = rest.indexOf('--');
