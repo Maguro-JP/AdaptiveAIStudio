@@ -133,6 +133,17 @@ export function stateFrom(raw: unknown): IdeasState {
       createdAt: typeof t.createdAt === 'number' ? t.createdAt : 0, updatedAt: typeof t.updatedAt === 'number' ? t.updatedAt : 0,
     }];
   }).slice(-MAX_THREADS);
+  // 残した札は、出した札の一覧や筋にも同じ札として入っている（書く前は同じ物）。読むと別々の写しになり、残すのをやめても
+  // 写しの星が残って、開き直すと残したままに戻っていた（B-014）。同じ id の札は、残した側の 1 つに揃える。残した側に無い札は星を外す
+  const savedById = new Map(state.saved.map((c) => [c.id, c]));
+  const same = (c: StoredCard): StoredCard => {
+    const kept = savedById.get(c.id);
+    if (kept) return kept;
+    delete c.starred;
+    return c;
+  };
+  state.recent = state.recent.map(same);
+  for (const t of state.threads) t.steps = t.steps.map(same);
   state.polish = o.polish !== false;
   const biggest = [...state.recent, ...state.saved, ...state.threads.flatMap((t) => t.steps)].reduce((n, c) => Math.max(n, Number(/^c(\d+)$/.exec(c.id)?.[1] ?? 0)), 0);
   state.nextId = Math.max(typeof o.nextId === 'number' && o.nextId > 0 ? Math.floor(o.nextId) : 1, biggest + 1);

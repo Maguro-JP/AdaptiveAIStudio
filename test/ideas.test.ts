@@ -340,6 +340,24 @@ describe('残す（星）と語の重み', () => {
     assert.ok(Object.values(file.weights).flatMap((t) => Object.values(t)).includes(STAR_FACTOR));
   });
 
+  test('蔵を開き直してから残すのをやめても、開き直したあとに残したまま戻らない（B-014）', async () => {
+    const { dir, ideas } = await fresh();
+    const cards = await ideas.receive({ seed: 7, auto: AUTO });
+    const id = cards[0]!.id;
+    await ideas.rate(id, 1);
+    const again = new IdeaService(dir);
+    const off = await again.rate(id, 0);
+    assert.equal(off.card.starred, false);
+    assert.ok(off.weights.every((w) => w.weight === 1), JSON.stringify(off.weights));
+    // 同じ蔵の中でも、もう一度開き直したあとでも、やめた札は残した札ではない
+    assert.equal((await again.cards([id]))[0]!.starred, false);
+    const third = new IdeaService(dir);
+    assert.deepEqual(await third.browse(), []);
+    assert.equal((await third.cards([id]))[0]!.starred, false);
+    // やめた札をもう一度やめても、重みを 2 度は下げない
+    assert.ok((await third.rate(id, 0)).weights.every((w) => w.weight === 1));
+  });
+
   test('重みは上限（5）で止まる', async () => {
     const { dir, ideas } = await fresh();
     for (let seed = 1; seed <= 60; seed += 1) {
