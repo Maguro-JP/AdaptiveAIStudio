@@ -67,7 +67,7 @@ Mixture-of-Experts は、総パラメータは大きいが
 | モデル | 総params | 活性params | 配置 | 速度 | 1000tok |
 |---|---|---|---|---|---|
 | qwen3:32b | 32.8B | 32.8B | GPU 16/64層 | 3 tok/s | 約6分 |
-| qwen3.6:35b-a3b-coding-nvfp4 (MoE) | 30.5B | 3.3B | GPU 16/48層 | 33 tok/s | 約31秒 |
+| Qwen3.6 35B-A3B Coding (MoE) | 35B | 3B | 8GB VRAMでは一部オフロード | 実機未検証 | 実機未検証 |
 | qwen3:14b | 14.8B | 14.8B | GPU 30/48層 | 10 tok/s | 約2分 |
 | qwen3.5:9b | 7.6B | 7.6B | 全層GPU | 41 tok/s | 約25秒 |
 

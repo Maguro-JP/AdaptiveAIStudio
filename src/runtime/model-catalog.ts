@@ -83,15 +83,14 @@ export const AVAILABLE_MODELS: CatalogEntry[] = [
     facts: { bytes: 5_680_522_464, layers: 32, kvBytesPerToken: 131_072 },
   },
   {
-    // 総35B・活性3B の MoE。VRAM には載りきらないが、
-    // 1トークンあたり 3B しか使わないので、RAM へ逃がしても実用速度が出る。
-    // この道具の実行可能性プランナが、いちばん効く形。
+    // Ollama の coding-nvfp4 配布は MLX。Windows の一覧には通常配布を載せる。
+    // 下記 GGUF の容量と配置情報は llama.cpp 用で、Ollama 版とは別。
     id: 'qwen3.6-coding-35b',
     repo: 'unsloth/Qwen3.6-35B-A3B-GGUF',
     quant: 'q4_k_m',
-    ollama: 'qwen3.6:35b-a3b-coding-nvfp4',
+    ollama: 'qwen3.6:35b-a3b-coding',
     approxGB: 22,
-    note: 'コード向けの本命。8GB VRAM + 32GB RAM なら、CPUへ逃がして動かせる。',
+    note: 'コード向けの大きな候補。Ollama 版は約23〜24GB。8GB VRAMでは全層を載せられず、速度は要実測。',
     license: 'Apache-2.0',
     facts: { bytes: 22_134_528_992, layers: 40, kvBytesPerToken: 81_920, activeRatio: 0.18 },
   },

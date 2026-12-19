@@ -364,9 +364,8 @@ export const DEFAULT_CONFIG: AasConfig = {
       kind: 'openai-compatible',
       baseUrl: 'http://localhost:11434/v1',
       locality: 'local',
-      // ローカルには単価が無いので、節約のために弱いモデルを既定にしない。
-      // MoE は 30B級の質を 7B 並みの速度で出せるため、この環境の最適解。
-      models: ['qwen3.6:35b-a3b-coding-nvfp4', 'qwen3.5:9b'],
+      // 一覧取得に失敗したときの候補。8GB 環境でも先に試しやすい方を先頭にする。
+      models: ['qwen3.5:9b', 'qwen3.6:35b-a3b-coding'],
       enabled: true,
     },
     // クラウドは既定で無効。使いたいときだけ enabled を true にする。
@@ -595,7 +594,7 @@ export function wireInProc(c: AasConfig, onlyDefault = false): void {
     /*
      * **Ollama 向けのモデル名を持ち越さない。**
      *
-     * 既定の項目には `qwen3.6:35b-a3b-coding-nvfp4` と `qwen3.5:9b` が
+     * 既定の項目には `qwen3.6:35b-a3b-coding` と `qwen3.5:9b` が
      * 書いてある。これは Ollama の名前で、この中で読む道には存在しない。
      *
      * `listModels()` は一覧が取れないとき、**設定に書いてある名前で続行する。**

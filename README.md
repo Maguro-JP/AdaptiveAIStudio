@@ -113,7 +113,7 @@ A. Ollama — 手早い。まずはこちら。
 
 ```
 ollama serve
-npm run models -- --get qwen3.6:35b-a3b-coding-nvfp4
+npm run models -- --get qwen3.5:9b
 ```
 
 B. llama.cpp — Ollama に依らない。GGUF を自分で置く。
@@ -144,7 +144,7 @@ npm run models -- --new
 ```
 
 ```
-npm run models -- --get qwen3.6:35b-a3b-coding-nvfp4        # Ollama の名前
+npm run models -- --get qwen3.5:9b        # Ollama の名前
 npm run models -- --get Qwen/Qwen3-8B-GGUF     # Hugging Face の置き場名
 ```
 
@@ -210,18 +210,14 @@ Claudeが使えるときはClaudeを使い、制限・障害時にLocalLLMへ切
 
 ```
 ollama serve
-npm run models -- --get qwen3.6:35b-a3b-coding-nvfp4
+npm run models -- --get qwen3.5:9b
 ```
 
-7B を既定にしない。 ローカルにはトークン単価が無いので、
-節約のために弱いモデルを使う理由がない。
-RTX 4060 (8GB) では MoE の `qwen3.6:35b-a3b-coding-nvfp4` が最適解
-（総30B・活性3.3B なので、VRAM に載りきらなくても実用速度が出る）。詳細は
-[モデル運用](docs/MODEL-EFFICIENCY.md) と [32B級を動かすには](docs/RUNNING-LARGE-MODELS.md)。
-メモリより大きいモデルも、分けて置いて動かします。どう置くかは、設定 → モデル に読む前に出ます（[大きいモデルを分けて置く](docs/PLACEMENT.md)）。
-置き方は 1 回押して選べ、使うほど速さの目安が実測に置き換わります。確かめで押し戻された頼みだけを、置いてある大きいモデルに回します。
-何も選んでいないときは、この PC の速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいものを使います（一覧に「★ 勧め」）。選んだモデルは置き換えません。
-答えの形を文法で縛る・長い文を区切って読む・大きいモデルに批評させる、は設定 → モデル の「足しの力」で入り切りします（[ネットワークモデル](docs/NETWORK-MODEL.md) の「足しの力」）。
+RTX 4060 (8GB) ではまず 4B で初回動作を確認し、9B を比較します。
+35B を試すなら Ollama の `qwen3.6:35b-a3b-coding`（約23〜24GB）が候補です。
+[配布一覧](https://ollama.com/library/qwen3.6/tags)の `coding-nvfp4` は MLX 版で、Windows 向けではありません。
+35B の重みは 8GB VRAM に収まらないため、RAM へのオフロードを含めた速度と完遂率は実測で判断します。
+詳細は[モデル運用](docs/MODEL-EFFICIENCY.md)と[32B級を動かすには](docs/RUNNING-LARGE-MODELS.md)。
 
 Claude (任意): 保存先（doctor の「設定」の行に出る場所）の `.env` に、鍵を一行書く。
 
@@ -239,8 +235,8 @@ ANTHROPIC_API_KEY=sk-ant-...
 
 ```
 環境: NVIDIA GeForce RTX 4060 8GB / RAM 32GB
-担当モデル: ollama:qwen3.6:35b-a3b-coding-nvfp4
-  起動時の自動選択 — 33 tok/s で 36秒 / 成功率 65%(事前値) / 1件あたり約72秒
+担当モデル: ollama:qwen3.5:9b
+  起動時の自動選択 — 速度・成功率はこの機械の実測で更新
 ```
 
 `/models` で候補の順位と理由、`/metrics` で実測の蓄積を確認できる。
