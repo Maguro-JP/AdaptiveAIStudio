@@ -159,3 +159,39 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 根拠: node v22.23.5 で fetch('https://u:p@127.0.0.1:1/') は 'Request cannot be constructed from a URL that includes credentials' で拒まれ、資格情報は送られない。誤報（守りの文と実装の書き方のずれだけ）
+
+## B-012 git diff・git log などの --output で、守っているファイル（.env など）へ書く形が protected-paths を素通りする
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-19 12:00
+- 知った所: Issue #261 の 2026-12-12-0920
+- Issue:
+- 症状: commandWriteTargets の git の扱い（gitWriteTargets）が --output を見ず、'git diff --output=.env' や 'git log -p --output .env' で守っているファイルを上書きできる。git 2.43.0 で git diff --output=out.txt がその道へ書くことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git diff --output=.env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「git の --output と、-- の無い git checkout」の節）
+- 直したコミット: このコミット（B-012 を確認待ちにしたコミット）
+- 修正版:
+- 直した日: 2026-12-19
+
+## B-013 -- の無い git checkout で、守っているファイル（.env など）を戻す形が protected-paths を素通りする
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-19 12:00
+- 知った所: Issue #261 の 2026-12-15-0920
+- Issue:
+- 症状: gitWriteTargets が -- の無い checkout の一つ目の語をブランチか版と決めて照らさず、'git checkout .env' で守っているファイルを索引の中身に戻せる。git 2.43.0 で -- 無しの git checkout <道> が作業ツリーのファイルを戻すことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git checkout .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「-- の無い git checkout」）
+- 直したコミット: このコミット（B-013 を確認待ちにしたコミット）
+- 修正版:
+- 直した日: 2026-12-19
+
+## B-014 アイデアの札で、蔵を開き直してから「残すのをやめる」と、出した札の一覧の写しに星が残り、残したままに戻る
+- 重さ: 軽い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-19 12:00
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: src/extensions/ideas/store.ts の stateFrom が、残した札（saved）と出した札（recent・筋の steps）を別々の写しとして読む。開き直したあとで残すのをやめると saved の写しだけ星が外れ、recent の写しは星のまま残る。札を引き直すと残したままに見え、もう一度やめると語の重みを 2 度下げる（本物と判定）
+- 再現の手順: 札を残す、IdeaService を開き直す、rate(id, 0)、cards([id]) の starred が直す前は true（test/ideas.test.ts の「蔵を開き直してから残すのをやめても」）
+- 直したコミット: このコミット（B-014 を確認待ちにしたコミット）
+- 修正版:
+- 直した日: 2026-12-19

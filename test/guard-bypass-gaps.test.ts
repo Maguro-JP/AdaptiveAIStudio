@@ -159,3 +159,27 @@ describe('git stash・git apply を通した、守っているファイルの書
     ] as const) assert.equal(await ask(command, files), 'allow', `止めてしまった: ${command}`);
   });
 });
+
+describe('git の --output と、-- の無い git checkout を通した、守っているファイルの書き換え（帳簿の B-012・B-013、Issue #261 の 2026-12-12・2026-12-15）', () => {
+  const ask = async (command: string) => {
+    const root = await tempDir('aas-guard-git-output-');
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
+      { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  };
+  test('**git diff・git log などの --output で守っているファイルへ書く形を止める（B-012）**', async () => {
+    for (const command of [
+      'git diff --output=.env', 'git diff --output .env HEAD', 'git log -p --output=.git/hooks/pre-commit', 'git -C . show --output=server.key',
+    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+  });
+  test('**-- の無い git checkout で守っているファイルを戻す形を止める（B-013）**', async () => {
+    for (const command of ['git checkout .env', 'git checkout -f server.key']) {
+      assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+    }
+  });
+  test('守っていない先への --output と、ブランチを移るだけの checkout は止めない（対）', async () => {
+    for (const command of ['git diff --output=out.patch', 'git log --output out.txt', 'git checkout main', 'git checkout -b topic', 'git diff']) {
+      assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
+    }
+  });
+});

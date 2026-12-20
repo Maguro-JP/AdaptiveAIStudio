@@ -558,7 +558,7 @@ export function commandWriteTargets(command: string, root?: string): string[] {
 export const UNKNOWN_WRITE = '<書き換える先を確かめられない git の命令>';
 
 /**
- * git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ二つ目の語から。一つ目はブランチか版）。
+ * git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ全部の語。一つ目はブランチか版か道）。
  * stash は list・show・create・store だけが読むだけで、push は道を付けたときだけ道、ほか（pop・apply・drop・clear・save・branch・道の無い push）は
  * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`root` が無い・読めないときは UNKNOWN_WRITE）。
  */
@@ -569,10 +569,14 @@ function gitWriteTargets(args: readonly string[], root?: string): string[] {
   const sub = (args[i] ?? '').toLowerCase();
   const rest = args.slice(i + 1);
   const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
+  // `git diff --output=.env`・`git log -p --output .env` は、出力をその道へ書く（どのサブコマンドでも書き込み。帳簿の B-012）
+  const output = rest.flatMap((w, j) => (w.startsWith('--output=') ? [w.slice(9)] : w === '--output' ? [rest[j + 1] ?? ''] : []));
+  if (output.length > 0) return [...output, ...gitWriteTargets([sub, ...rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output')], root)];
   if (sub === 'rm' || sub === 'mv' || sub === 'restore') return plain;
   if (sub === 'checkout') {
     const dash = rest.indexOf('--');
-    return dash >= 0 ? rest.slice(dash + 1) : plain.slice(1);
+    // `--` が無いと、一つ目の語はブランチか版か道（`git checkout .env` は道として戻す）。分からないので、一つ目の語も道として照らす（帳簿の B-013）
+    return dash >= 0 ? rest.slice(dash + 1) : plain;
   }
   if (sub === 'stash') return stashWriteTargets(rest);
   if (sub === 'apply') return applyWriteTargets(rest, root);
