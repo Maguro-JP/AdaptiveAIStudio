@@ -282,15 +282,15 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-022 配る形（bundle）に checks/ が入らず、配る形の試験が checks/code.json の ENOENT で落ちる
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の CI #561・#564 の見張り
 - Issue:
 - 症状: scripts/bundle.mjs の PAYLOAD に checks が無い。test/ の 10 のファイル（code-checks・phone-checks・work-checks など）が checks/*.json・*.ids を読むので、npm run check:bundle と CI の bundle / Windows で ENOENT になる（本物と判定）
 - 再現の手順: test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる」が、直す前は checks を挙げて落ちる
-- 直したコミット:
+- 直したコミット: このコミット（B-022 を確認待ちにしたコミット）
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-21
 
 ## B-023 CHANGELOG.md が無い
 - 重さ: 軽い

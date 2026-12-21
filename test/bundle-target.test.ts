@@ -200,3 +200,21 @@ describe('bundle の引数', () => {
     assert.throws(() => parseBundleArgs(['--out', '--keep-data']), /--out に値がありません/);
   });
 });
+
+import * as fsForPayload from 'node:fs';
+import * as pathForPayload from 'node:path';
+import { PAYLOAD as PAYLOAD_LIST } from '../scripts/bundle.mjs';
+
+test('**試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる（帳簿の B-022、CI #564 の ENOENT）**', () => {
+  const root = pathForPayload.join(import.meta.dirname, '..');
+  // installer は作業場にしか無い（delete-advice.test.ts は bundle では飛ばす）
+  const sourceOnly = new Set(['installer']);
+  const missing = new Set<string>();
+  for (const f of fsForPayload.readdirSync(pathForPayload.join(root, 'test')).filter((n) => n.endsWith('.ts'))) {
+    const text = fsForPayload.readFileSync(pathForPayload.join(root, 'test', f), 'utf8');
+    for (const m of text.matchAll(/join\((?:root|import\.meta\.dirname, '\.\.'), '([a-z][\w-]*)'/g)) {
+      if (fsForPayload.existsSync(pathForPayload.join(root, m[1]!)) && !PAYLOAD_LIST.includes(m[1]!) && !sourceOnly.has(m[1]!)) missing.add(`${m[1]}（${f}）`);
+    }
+  }
+  assert.deepEqual([...missing], [], '配る形で試験が ENOENT になる');
+});
