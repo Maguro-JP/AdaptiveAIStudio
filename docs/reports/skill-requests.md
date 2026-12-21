@@ -26,3 +26,11 @@ Ciel に作ってほしい・直してほしいスキル。1 件 1 節で、Ciel
 - 例: ルーティンの起動（ReadNotifications の結果に scheduled trigger がある回）と、ツールの結果ではない通知の行の後を、区切りに数える。人の発言の扱いは今のまま
 - 完成条件: 通知で始まった返答に ❓ が無ければ差し戻さず、同じ返答の中に ❓ が 2 行あれば今まで通り差し戻す試験が通る
 - 状態: 未対応
+
+## 2026-12-21 run.sh が、標準入力の閉じた起動でエラーの文をフックの入力に混ぜる
+- 何が欲しいか: .claude/hooks/run.sh を、標準入力が閉じているときもフックに空の入力を渡すように直してほしい
+- 場面: precheck が follow-instructions/scripts/test_rejects.py を回したとき（SYNC 2026-12-12、#267 から）
+- 今どう困るか: test_closed_stdin_does_not_stop_the_hook が sh と bash の両方で落ちる。フックの標準入力に「…/.claude/hooks/run.sh: <行>: …」というシェルのエラーの文が入り、期待の 'out::' が 'out:/home/…' になる。precheck が NG 93/95 で終わる
+- 例: `sh .claude/hooks/run.sh hooks/echo.py 0 <&-` で、フックの受け取る標準入力が空になる
+- 完成条件: test_rejects.py が sh と bash の両方で通る
+- 状態: 未対応
