@@ -234,15 +234,15 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-018 IdeaStore.save の失敗を IdeaService が無視し、残せていないのに残せたように見せる
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-17-0220
 - Issue:
 - 症状: IdeaStore.save は、読めなかった蔵（上書きしない）と書けなかったときに false を返すが、IdeaService の 11 箇所はどれも戻り値を見ない。札を残す・テーマを足すが画面では成功し、次に開くと消えている（本物と判定）
 - 再現の手順: store.json をフォルダにして読めない蔵を作り、IdeaService.registerTheme を呼ぶと、直す前は成功で返る（test/ideas.test.ts の「蔵に書けないとき」）
-- 直したコミット:
+- 直したコミット: このコミット（B-018 を確認待ちにしたコミット）
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-21
 
 ## B-019 checkShape が roles・agent.allowedCommands・network.allowedHosts の形を見ない
 - 重さ: 軽い

@@ -651,3 +651,13 @@ describe('思いつきを置く・育てる・筋', () => {
     assert.equal((await ideas.followChain(step.id, { seed: 1 })).parents[0], step.id);
   });
 });
+
+describe('蔵に書けないとき（帳簿の B-018、Issue #261 の 2026-12-17-0220）', () => {
+  test('**読めなかった蔵へは書かず、書けたように見せない（IdeasError で言う）**', async () => {
+    const dir = await tempDir('aas-ideas-unwritable-');
+    // 在るのに読めない蔵を作る（store.json をフォルダにすると、読むと EISDIR になる）
+    await mkdir(join(dir, 'store.json'), { recursive: true });
+    const ideas = new IdeaService(dir, { now: () => 1_700_000_000_000 });
+    await assert.rejects(ideas.registerTheme('在庫'), IdeasError);
+  });
+});
