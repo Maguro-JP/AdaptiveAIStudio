@@ -270,15 +270,15 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-021 gitWriteTargets が前に付く選択肢のうち -C・-c の値しか飛ばさず、git --work-tree . rm .env などが protected-paths を素通りする
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-15
 - Issue:
 - 症状: src/harness/builtin-rules.ts の gitWriteTargets が --git-dir・--work-tree・--namespace・--super-prefix・--config-env の値（次の語）をサブコマンドと読み、守っているファイルの書き換えを照らさない。git 2.43.0 で git --work-tree . rm .env が .env を消し、git --git-dir .git restore .env が戻すことを確かめた（本物と判定）
 - 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git --work-tree . rm .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「値を別の語で取る git の前の選択肢」）
-- 直したコミット:
+- 直したコミット: このコミット（B-021 を確認待ちにしたコミット）
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-21
 
 ## B-022 配る形（bundle）に checks/ が入らず、配る形の試験が checks/code.json の ENOENT で落ちる
 - 重さ: 重い
