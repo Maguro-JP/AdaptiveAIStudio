@@ -3,8 +3,8 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-20 09:05（日本時間）
-ts: 1797725148
+at: 2026-12-21 09:05（日本時間）
+ts: 1797811534
 left: 2
 taken_by: 
 taken_at: 
@@ -21,19 +21,19 @@ taken_at:
 
 ## リポジトリ
 - ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: 0f64093
-- push していないコミット: 1
+- 先頭のコミット: 89ce5f5
+- push していないコミット: 2
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
 - 未実装の指示: 3 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
-- 直していないバグ: 3 件（重い 2、軽い 1）
-- この 7 日にフックに差し戻された数: 19（done_check.py 15、ci_merge_gate.py 2、do_gate.py 1、terms_check.py 1）
+- 直していないバグ: 0 件
+- この 7 日にフックに差し戻された数: 23（done_check.py 18、ci_merge_gate.py 2、ci_gate.py 1、defer_gate.py 1、do_gate.py 1）
 
 ## main に入っていない作業のブランチ
-- 35 本、合計 14529 コミット（main と比べた。新しい順）
-  - claude/adaptiveaistudio-long-term-jg2h0w: 先に 179 コミット、最後のコミットは 2026-12-19 09:07
+- 35 本、合計 14532 コミット（main と比べた。新しい順）
+  - claude/adaptiveaistudio-long-term-jg2h0w: 先に 182 コミット、最後のコミットは 2026-12-20 09:12
   - claude/FEAT-phone-apk: 先に 1 コミット、最後のコミットは 2026-12-02 18:24
   - claude/ciel-long-dev-routine: 先に 598 コミット、最後のコミットは 2026-09-30 04:44
   - claude/ciel-long-dev-quiet: 先に 539 コミット、最後のコミットは 2026-09-27 04:29
