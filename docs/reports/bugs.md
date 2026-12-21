@@ -195,3 +195,111 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット: このコミット（B-014 を確認待ちにしたコミット）
 - 修正版:
 - 直した日: 2026-12-19
+
+## B-015 counting.ts が chooseModel に hasGpu を渡さず、コメント（GPU 無しとして選ぶ・candidates からは引かない）と実装が食い違う
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-15・2026-12-16
+- Issue:
+- 症状: src/core/counting.ts は chooseModel(found, totalmem()) と呼ぶ。hasGpu が undefined なので「GPU 無しとして選ぶ」のコメントに反して載るもののうち大きい方（why: largest）を選ぶ。土台（server.ts の #modelToRead）は hasGpu・VRAM・速いメモリで選ぶので、別の GGUF の語彙で数えて「本物」と出しうる。また「候補（candidates）からは引かない」のコメントに反して candidates の .gguf を引き、土台（#candidateModel が先、runtime.model が後）と順も逆（本物と判定）
+- 再現の手順: 1GB と 4GB の 2 つで chooseModel(ms, 16e9) を呼ぶと big.gguf（largest）、hasGpu: false を渡すと small.gguf（2026-12-21 に node で確かめた）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-016 材料の無い札で、空の subject の札が保存される
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: 誤報と判定。service.ts の combineTwo の subject は 2 枚の札の material か concept_a から取る。templates.json の 18 の型はどれも material か concept_a を持ち、combine は material の無い型を材料の無いときだけ選び、概念の型は concept_a を埋めるので、保存された札は必ずどちらかを持つ
+- 再現の手順: combine を種 1〜2999、材料なし・材料ありの 5998 回で回し、material も concept_a も無い札は 0 件（2026-12-21 に node で確かめた）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-017 atomLink が rel を無視し、出典がずれる
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: 誤報と判定。src/extensions/ideas/feeds.ts の atomLink は rel を読み、rel が alternate（省略を含む）の link を先に返し、無いときだけ最初の link に戻る（f12b3eb から）
+- 再現の手順: test/ideas-feeds.test.ts の「Atom: rel が alternate（省略）の link を…」が rel="self" の後ろの link を採ることを確かめ、通る（2026-12-21）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-018 IdeaStore.save の失敗を IdeaService が無視し、残せていないのに残せたように見せる
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: IdeaStore.save は、読めなかった蔵（上書きしない）と書けなかったときに false を返すが、IdeaService の 11 箇所はどれも戻り値を見ない。札を残す・テーマを足すが画面では成功し、次に開くと消えている（本物と判定）
+- 再現の手順: store.json をフォルダにして読めない蔵を作り、IdeaService.registerTheme を呼ぶと、直す前は成功で返る（test/ideas.test.ts の「蔵に書けないとき」）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-019 checkShape が roles・agent.allowedCommands・network.allowedHosts の形を見ない
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-12・2026-12-17
+- Issue:
+- 症状: src/config.ts の checkShape が roles・agent.allowedCommands・network.allowedHosts の形違いを ConfigBroken にしない。allowedCommands を文字列で書くと shell.ts の .map で TypeError（直せる形で断る作りから外れる）、allowedHosts を文字列で書くと network.ts の new Set が 1 字ずつの集合になり、どこへも繋がらない（本物と判定）
+- 再現の手順: parseConfigText に {"agent":{"allowedCommands":"npm"}}・{"network":{"allowedHosts":"example.com"}}・{"roles":{"id":"x"}} を渡すと、どれも断らずに通る（2026-12-21 に node で確かめた）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-020 自己検証ループ（verify.ts）が承認なしで作業場のテストのコマンドを動かす
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17
+- Issue:
+- 症状: 対象外と判定。README の「自己検証ループ」に、作業が終わるとテストを流し、通るまで直させることが既定（agent.verify.enabled: true）として書いてあり、enabled: false で切れる仕様。報告した側も「検証ループ自体は README 明記の仕様」と添えている
+- 再現の手順: README.md の「自己検証ループ」の節と、src/core/session.ts の verifyCommand（設定の command、無ければ先読みの check か test）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-021 gitWriteTargets が前に付く選択肢のうち -C・-c の値しか飛ばさず、git --work-tree . rm .env などが protected-paths を素通りする
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-15
+- Issue:
+- 症状: src/harness/builtin-rules.ts の gitWriteTargets が --git-dir・--work-tree・--namespace・--super-prefix・--config-env の値（次の語）をサブコマンドと読み、守っているファイルの書き換えを照らさない。git 2.43.0 で git --work-tree . rm .env が .env を消し、git --git-dir .git restore .env が戻すことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git --work-tree . rm .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「値を別の語で取る git の前の選択肢」）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-022 配る形（bundle）に checks/ が入らず、配る形の試験が checks/code.json の ENOENT で落ちる
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の CI #561・#564 の見張り
+- Issue:
+- 症状: scripts/bundle.mjs の PAYLOAD に checks が無い。test/ の 10 のファイル（code-checks・phone-checks・work-checks など）が checks/*.json・*.ids を読むので、npm run check:bundle と CI の bundle / Windows で ENOENT になる（本物と判定）
+- 再現の手順: test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる」が、直す前は checks を挙げて落ちる
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-023 CHANGELOG.md が無い
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-12 から
+- Issue:
+- 症状: 対象外と判定。動きの不具合ではない。リポジトリのコード・scripts・.github・docs のどこも CHANGELOG.md を読まず、求めてもいない（2026-12-21 に grep で確かめた）。置くかは利用者が決めること
+- 再現の手順: ls CHANGELOG* が無く、grep -rl CHANGELOG docs README.md scripts .github が 0 件
+- 直したコミット:
+- 修正版:
+- 直した日:
