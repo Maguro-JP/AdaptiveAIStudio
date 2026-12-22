@@ -7,7 +7,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
@@ -24,12 +24,15 @@ describe('何をするかの判定', () => {
   /** main に中身が入ったコミット（old）の上に、2 コミット積んだ形 */
   const chain = [c('h', 'th', 'n1'), c('n1', 't1', 'old'), c('old', 'tm', 'b'), c('b', 'tb')];
   const base = {
-    dirty: [] as string[], branch: 'work', head: chain[0], main, chain,
+    dirty: [] as string[], inProgress: false, branch: 'work', head: chain[0], main, chain,
     mainIsAncestor: false, keep: undefined, squash: false, hasTitle: false,
   };
   const withMerge = [c('h', 'th', 'x'), c('x', 'tx', 'n1', 'm'), c('n1', 't1', 'old'), c('old', 'tm', 'b')];
   const table: [string, object, { action: string; reason?: string; picks?: string[] }][] = [
     ['汚れていれば止まる', { dirty: [' M a.txt'] }, { action: 'stop', reason: 'dirty' }],
+    ['マージなどの途中なら止まる', { inProgress: true }, { action: 'stop', reason: 'in-progress' }],
+    ['マージなどの途中なら、main と同じコミットでも止まる', { inProgress: true, head: main }, { action: 'stop', reason: 'in-progress' }],
+    ['マージなどの途中なら、汚れていても、途中だと言って止まる', { inProgress: true, dirty: ['M  a.txt'] }, { action: 'stop', reason: 'in-progress' }],
     ['ブランチを指していなければ止まる', { branch: undefined }, { action: 'stop', reason: 'detached' }],
     ['main の上では止まる', { branch: 'main' }, { action: 'stop', reason: 'on-main' }],
     ['比べる main が無ければ止まる', { main: undefined }, { action: 'stop', reason: 'no-main' }],
@@ -47,6 +50,9 @@ describe('何をするかの判定', () => {
     ['--squash は、題が無ければ止まる', { squash: true, mainIsAncestor: true }, { action: 'stop', reason: 'no-title' }],
     ['新しい名前を git が受けなければ止まる', { fresh: { name: 'a b', valid: false, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ['新しい名前に main は使わせない（出す push が main への直接の push になる）', { fresh: { name: 'main', valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
+    ...['+work', 'tag', 'HEAD', 'refs/x', 'heads/x', 'tags/x', 'remotes/x'].map((name): typeof table[number] => (
+      [`push のコマンドが別の意味に読む名前は使わせない: ${name}`, { fresh: { name, valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }])),
+    ['使えない名前と形が似ているだけなら止めない', { fresh: { name: 'tag-heads/x+1', valid: true, exists: false } }, { action: 'replay', picks: ['n1', 'h'] }],
     ['新しい名前が今のブランチなら止まる', { fresh: { name: 'work', valid: true, exists: true } }, { action: 'stop', reason: 'new-same' }],
     ['新しい名前がもう在れば止まる', { fresh: { name: 'next', valid: true, exists: true } }, { action: 'stop', reason: 'new-exists' }],
     ['新しい名前が使えるなら、載せる並びは同じ', { fresh: { name: 'next', valid: true, exists: false } }, { action: 'replay', picks: ['n1', 'h'] }],
@@ -409,6 +415,14 @@ describe('本物の git で付け替える', () => {
  * 元のブランチを手元もリモートも動かさないことを、載せ直せることと同じだけ見る。
  */
 describe('新しい名前のブランチに載せ直す（--new-branch）', () => {
+  /** 参照の変更に割り込む git のフックを置く */
+  const hook = (r: Clone, body: string): void => {
+    const hooks = join(r.cwd, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'reference-transaction'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  };
+  /** work-2 を消す変更だけを断る */
+  const refuseDelete = "if [ \"$1\" = prepared ] && grep -q ' 0000000000000000000000000000000000000000 refs/heads/work-2$'; then exit 1; fi";
   /** squash マージのあとに 1 コミット積んだ形。元のブランチは push してある */
   async function merged(): Promise<{ r: Clone; added: string; local: string; remote: string }> {
     const r = await clone();
@@ -480,12 +494,15 @@ describe('新しい名前のブランチに載せ直す（--new-branch）', () =
     assert.equal(r.git('status', '--porcelain'), '');
   });
 
-  test('**使えない名前・今の名前・もう在る名前（手元、リモート）・main では、何も変えない**', async () => {
+  test('**使えない名前・今の名前・もう在る名前（手元、リモート、タグ）・main・push が別の意味に読む名前では、何も変えない**', async () => {
     const { r } = await merged();
     r.git('branch', 'taken');
     r.git('push', '-q', 'origin', 'work:refs/heads/remote-only');
+    r.git('tag', 'v1');
+    r.git('tag', 'v2-tree', 'HEAD^{tree}'); // コミットを指さないタグでも、名前はあいまいになる
     const before = r.snapshot();
-    for (const name of ['a b', 'work', 'taken', 'remote-only', 'main', '@{-1}', 'x..y']) {
+    const unusable = ['+work', 'tag', 'HEAD', 'refs/heads/main', 'heads/main'];
+    for (const name of ['a b', 'work', 'taken', 'remote-only', 'v1', 'v2-tree', 'main', '@{-1}', 'x..y', ...unusable]) {
       const got = r.run('--apply', '--new-branch', name);
       assert.equal(got.status, 2, `${name}: ${got.out}`);
       assert.match(got.out, /何も変えていません/, name);
@@ -526,5 +543,75 @@ describe('新しい名前のブランチに載せ直す（--new-branch）', () =
     assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work');
     assert.equal(r.git('rev-parse', 'work'), local);
     assert.equal(r.git('for-each-ref', 'refs/heads/work-2'), '', '作ったブランチが残った');
+  });
+
+  test('**HEAD を向け替えられなければ、作ったブランチを消して、何も変えない。邪魔が無くなれば通る**', async () => {
+    const { r } = await merged();
+    const before = r.snapshot();
+    const lock = join(r.cwd, '.git', 'HEAD.lock');
+    writeFileSync(lock, '');
+    const got = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /何も変えていません/);
+    assert.match(got.out, /HEAD\.lock/, '失敗の理由を言っていない');
+    assert.doesNotMatch(got.out, /変更が見つかり/, '見つかっていない変更を、見つかったと言った');
+    assert.equal(r.snapshot(), before);
+
+    rmSync(lock);
+    const done = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work-2');
+  });
+
+  test('**HEAD を向け替えられず、作ったブランチも消せなければ、残ったブランチの名前を言う**', async () => {
+    const { r } = await merged();
+    writeFileSync(join(r.cwd, '.git', 'HEAD.lock'), '');
+    hook(r, refuseDelete);
+    const got = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(got.status, 2, got.out);
+    assert.notEqual(r.git('for-each-ref', 'refs/heads/work-2'), '', '消せない形になっていない');
+    assert.match(got.out, /残ったブランチ: work-2$/m);
+    assert.doesNotMatch(got.out, /何も変えていません|変更が見つかり/);
+  });
+
+  test('**切り替えたあとに変更が見つかって戻し切れなければ、作ったブランチの名前も言う**', async () => {
+    const { r } = await merged();
+    hook(r, `if [ "$1" = committed ]; then echo late > a.txt; fi\n${refuseDelete}`);
+    const got = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /変更が見つかり/);
+    assert.match(got.out, /元のブランチ: work$/m);
+    assert.match(got.out, /作ったブランチ: work-2$/m);
+    assert.doesNotMatch(got.out, /何も変えていません/);
+  });
+});
+
+describe('マージなどの途中では載せ直さない', () => {
+  test('**マージ・cherry-pick・revert の途中なら、変更が無く見えても、何も変えずに止まる**', async () => {
+    const r = await clone();
+    r.squashToMain();
+    const stops = (head: string): void => {
+      const pending = r.git('rev-parse', head);
+      assert.equal(r.git('status', '--porcelain'), '', '変更が無く見える形になっていない');
+      const before = r.snapshot();
+      for (const argv of [[], ['--apply'], ['--new-branch', 'n'], ['--apply', '--new-branch', 'n']]) {
+        const got = r.run(...argv);
+        assert.equal(got.status, 2, `${head} ${argv.join(' ')}: ${got.out}`);
+        assert.match(got.out, /何も変えていません.*途中/);
+        assert.equal(r.snapshot(), before);
+        assert.equal(r.git('rev-parse', head), pending);
+      }
+    };
+    r.git('merge', '-q', '--no-commit', '--no-ff', 'origin/main');
+    stops('MERGE_HEAD');
+    r.git('merge', '--abort');
+    for (const head of ['CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+      r.git('update-ref', '--no-deref', head, 'HEAD');
+      stops(head);
+      r.git('update-ref', '--no-deref', '-d', head);
+    }
+    // 途中でなくなれば通る
+    const done = r.run('--apply');
+    assert.equal(done.status, 0, done.out);
   });
 });
