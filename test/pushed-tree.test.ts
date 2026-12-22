@@ -13,9 +13,9 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, copyFile, readFile, readdir } from 'node:fs/promises';
+import { mkdir, writeFile, copyFile, readFile, readdir, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { join, dirname, delimiter } from 'node:path';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
@@ -149,13 +149,17 @@ async function sandbox(check: string): Promise<{ work: string; remote: string; r
   return { work, remote, ran };
 }
 
-/** 押してみる。止まったかどうかと、出てきた文を返す。 */
-function push(work: string, args: string[] = ['-u', 'origin', 'main']): { ok: boolean; text: string } {
-  // `node` を PATH に載せる。フックは `node` と書いて呼ぶ。
+/** `node` を PATH に載せた env。フックは `node` と書いて呼ぶ。 */
+function hookEnv(): NodeJS.ProcessEnv {
   // 区切りは `delimiter`（Windows は `;`）。名前も元の綴り（Windows は `Path`）に合わせる。
   // `PATH` を別に足すと二つ並び、子へはどちらか一方しか渡らない。
   const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
-  const env = { ...process.env, [key]: `${dirname(process.execPath)}${delimiter}${process.env[key] ?? ''}` };
+  return { ...process.env, [key]: `${dirname(process.execPath)}${delimiter}${process.env[key] ?? ''}` };
+}
+
+/** 押してみる。止まったかどうかと、出てきた文を返す。 */
+function push(work: string, args: string[] = ['-u', 'origin', 'main']): { ok: boolean; text: string } {
+  const env = hookEnv();
   try {
     const out = execFileSync('git', ['push', ...args],
       { cwd: work, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -334,6 +338,75 @@ describe('フックが、本当に止める', sourceOnly, () => {
     const { work } = await sandbox('process.exit(1);\n');
     const r = push(work);
     assert.equal(r.ok, false, `押せてしまった: ${r.text}`);
+  });
+});
+
+/**
+ * 引き継ぎと連絡の専用のブランチ（claude/handoff-talk）への push。
+ *
+ * 文書だけの push として止まり、引き継ぎが外に出ないままだった。通しすぎると、確かめていないコードが
+ * 似た名前のブランチやタグで外に出るので、通さない側の形も同じだけ見る。
+ */
+describe('引き継ぎと連絡の専用のブランチ', sourceOnly, () => {
+  const TALK = 'refs/heads/claude/handoff-talk';
+
+  test('**専用のブランチだけなら確かめずに通し、ほかが混ざるか名前が違えば確かめる**', async () => {
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work, encoding: 'utf8' }).trim();
+    /** git がフックに渡すのと同じ形で、押す先を並べて渡す。 */
+    const hook = async (...refs: [local: string, remote: string][]) => {
+      await rm(ran, { force: true });
+      const input = refs.map(([local, remote]) => `${local} ${head} ${remote} ${ZERO}\n`).join('');
+      const got = spawnSync('sh', ['.githooks/pre-push', 'origin', 'x'], { cwd: work, input, encoding: 'utf8', env: hookEnv() });
+      assert.equal(got.status, 0, `${input}${got.stdout}${got.stderr}`);
+      return { text: got.stdout, checked: existsSync(ran) };
+    };
+
+    for (const local of ['refs/handoff-talk/local', head]) {
+      const got = await hook([local, TALK]);
+      assert.equal(got.checked, false, `${local} から押したら、確かめを走らせた`);
+      assert.match(got.text, /claude\/handoff-talk/, `何を通したかを言っていない: ${got.text}`);
+      assert.doesNotMatch(got.text, /wip\//, `wip/ と取り違えた: ${got.text}`);
+    }
+
+    const wip = await hook(['refs/heads/wip/a', 'refs/heads/wip/a']);
+    assert.equal(wip.checked, false, 'wip/ だけの push で、確かめを走らせた');
+    assert.match(wip.text, /wip\/ のブランチなので、確かめずに通します/);
+
+    const mixed: [string, string][][] = [
+      [['refs/handoff-talk/local', TALK], ['refs/heads/main', 'refs/heads/main']],
+      [['refs/heads/main', 'refs/heads/main'], ['refs/handoff-talk/local', TALK]],
+      [['refs/handoff-talk/local', TALK], ['refs/heads/wip/a', 'refs/heads/wip/a']],
+      [['refs/handoff-talk/local', TALK], ['refs/tags/v1', 'refs/tags/v1']],
+      [['refs/heads/main', `${TALK}-2`]],
+      [['refs/heads/main', `${TALK}x`]],
+      [['refs/heads/main', `${TALK}/x`]],
+      [['refs/tags/claude/handoff-talk', 'refs/tags/claude/handoff-talk']],
+    ];
+    for (const refs of mixed) {
+      assert.equal((await hook(...refs)).checked, true, `確かめずに通した: ${refs.map((r) => r[1]).join(' と ')}`);
+    }
+  });
+
+  test('**本当に押せる。前に送った引き継ぎに文書を足した push も止めない**', async () => {
+    const { work, remote, ran } = await sandbox('process.exit(1);\n');   // 走れば落ちる代役
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' }).trim();
+    // スキルと同じく、作業のワークツリーに触らずに refs/handoff-talk/local を進める
+    const add = (text: string, ...parent: string[]): string => {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: work, input: text, encoding: 'utf8' }).trim();
+      const tree = execFileSync('git', ['mktree'], { cwd: work, input: `100644 blob ${blob}\ta.md\n`, encoding: 'utf8' }).trim();
+      const commit = git('commit-tree', tree, '-m', '引き継ぎ', ...parent.flatMap((p) => ['-p', p]));
+      git('update-ref', 'refs/handoff-talk/local', commit);
+      return commit;
+    };
+    const first = add('一通目\n');
+    const one = push(work, ['origin', `refs/handoff-talk/local:${TALK}`]);
+    assert.equal(one.ok, true, `一通目が押せない: ${one.text}`);
+    const second = add('二通目\n', first);
+    const two = push(work, ['origin', `refs/handoff-talk/local:${TALK}`]);
+    assert.equal(two.ok, true, `文書だけの push として止めた？: ${two.text}`);
+    assert.equal(execFileSync('git', ['rev-parse', TALK], { cwd: remote, encoding: 'utf8' }).trim(), second);
+    assert.equal(existsSync(ran), false, '確かめを走らせた');
   });
 });
 
