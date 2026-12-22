@@ -40,6 +40,8 @@ const step = (l: Over, github: Over) => nextStep({ repo: 'O/R', local: l, github
 describe('次の一手', () => {
   const rows: [string, Over, Over, string][] = [
     ['汚れていれば、PR が通っていても先にコミット', local({ dirty: ['M a'] }), open(['success']), 'commit_first'],
+    ['マージなどの途中なら、ほかの何より先に終える', local({ inProgress: true, branch: 'main' }), { ok: true, stale: 6 }, 'finish_first'],
+    ['途中でも、コミットしていない変更が在れば、先にコミット', local({ inProgress: true, dirty: ['M a'] }), noPr, 'commit_first'],
     ['main の上に居る', local({ branch: 'main' }), noPr, 'switch_branch'],
     ['detached', local({ branch: undefined }), noPr, 'switch_branch'],
     ['PR より手元が先', local(), open(['success'], { head: OTHER, ahead: true }), 'push'],
@@ -111,6 +113,17 @@ describe('次の一手', () => {
   for (const [name, l, github, want] of rows) {
     test(`${name} → ${want}`, () => assert.equal(step(l, github).step, want));
   }
+
+  test('並びを自動で決められず、出せる並びが在るときだけ、合わせ直すコマンドの両方に --keep を付ける', () => {
+    const auto = { ok: true, stale: 6 };
+    const stuck = local({ main: mainOf(CODE, { replayable: false }) });
+    const next = nextStep({ repo: 'O/R', local: stuck, github: { ...auto, keep: ['abc1234', 'def5678'] }, fresh: 'work-2' });
+    assert.equal(next.command, 'node scripts/realign.mjs --apply --new-branch work-2 --keep abc1234,def5678');
+    assert.ok(next.notes.some((n: string) => n.endsWith('node scripts/realign.mjs --apply --keep abc1234,def5678')), next.notes.join('\n'));
+    assert.match(next.notes.join('\n'), /ツリーが変わる[^]*何も変えずに止まる[^]*--squash -m/);
+    assert.doesNotMatch(step(stuck, { ...auto, keep: [] }).command, /--keep/);
+    assert.doesNotMatch(step(stuck, auto).command, /--keep/);
+  });
 
   test('マージのコマンドは、見た先頭の sha を指す。マージできない文書の PR には出さない', () => {
     assert.match(step(local(), open(['success'])).command, new RegExp(`-X PUT repos/O/R/pulls/7/merge .*sha=${HEAD}`));
@@ -415,6 +428,9 @@ describe('手元と GitHub を読むところから', () => {
     assert.equal(name, 'git');
     return git(...args);
   };
+  /** work から出した、マージ済みの PR が載る一覧か。ブランチの名前で引く一覧と、main へマージした最近の PR の一覧の 2 つ。 */
+  const listsPull = (path: string): boolean => path.includes('head=O:work&')
+    || path === 'repos/O/R/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30';
   /** 今の先頭に、ファイルを 1 つ書いて 1 コミット足す。その sha を返す。 */
   const add = (cwd: string, git: (...a: string[]) => string, file: string): string => {
     writeFileSync(join(cwd, file), `${file}\n`);
@@ -458,7 +474,7 @@ describe('手元と GitHub を読むところから', () => {
       const squash = git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash');
       git('update-ref', 'refs/remotes/origin/main', squash);
       const pull = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: squash, base: { ref: 'main' }, head: { sha: head } };
-      const gh = (path: string): string => (path.includes('head=O:work&') ? JSON.stringify([pull]) : '[]');
+      const gh = (path: string): string => (listsPull(path) ? JSON.stringify([pull]) : '[]');
       const obeyRealign = (command: string, ...more: string[]) =>
         realign(parseArgs([...command.split(' ').slice(2), ...more]), { cwd, now: new Date() });
       return { cwd, head, git, pull, gh, obeyRealign };
@@ -504,9 +520,45 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(of({}), 'realign');
       assert.equal(of({ base: { ref: 'dev' } }), 'open_pr');
       assert.equal(of({ head: { sha: OTHER } }), 'open_pr');
+      assert.equal(of({ merged_at: null }), 'open_pr');
       git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD~1^{tree}', '-p', 'origin/main', '-p', head, '-m', 'merge'));
       assert.equal(of({}), 'open_pr');
     });
+  });
+
+  test('最近の PR の一覧が、空や違う形なら、残っているコミットは無いものとする。gh が落ちれば、読めなかったと言う', async () => {
+    const { cwd } = await repo(['src/a.ts']);
+    const gh = (said: () => string) => (path: string): string => (path.includes('state=closed') ? said() : '[]');
+    for (const said of ['[]', '{}', 'null', '<html>', '[null,1,{"merged_at":"x","base":{"ref":"main"}},{"merged_at":"x","base":{"ref":"main"},"head":{"sha":1}}]']) {
+      assert.equal(nextOf(cwd, gh(() => said)).step, 'open_pr', said);
+    }
+    const broken = run(cwd, gh(() => { throw Object.assign(new Error('x'), { stderr: 'gh: HTTP 500' }); }), '--json');
+    assert.equal(broken.code, UNREAD_EXIT);
+    assert.equal(JSON.parse(broken.text).next.step, 'github_unreadable');
+  });
+
+  test('変更が無く見える cherry-pick と revert の途中も、終えるように言う。言ったとおりに --skip を打てば先へ進む', async () => {
+    const { cwd, head, git } = await repo(['src/a.ts']);
+    git('config', 'user.email', 't@example.invalid');
+    git('config', 'user.name', 't');
+    git('commit', '-q', '--allow-empty', '-m', 'empty');
+    const empty = git('rev-parse', 'HEAD');
+    git('reset', '-q', '--keep', head);
+    for (const text of ['1\n', '2\n']) {
+      writeFileSync(join(cwd, 'src/a.ts'), text);
+      git('commit', '-q', '-am', text);
+    }
+    // 空のコミットの cherry-pick と、衝突を手元の側に直した revert
+    for (const args of [['cherry-pick', empty], ['revert', '--no-edit', 'HEAD~1']]) {
+      assert.throws(() => git(...args), /./, '途中で止まる形になっていない');
+      git('checkout', 'HEAD', '--', 'src/a.ts');
+      const next = nextOf(cwd, noPulls);
+      assert.equal(next.step, 'finish_first', args[0]);
+      const skip = next.notes.join('\n').match(new RegExp(`git (${args[0]} --skip)`))?.[1];
+      assert.ok(skip, next.notes.join('\n'));
+      git(...skip.split(' '));
+      assert.equal(nextOf(cwd, noPulls).step, 'push');
+    }
   });
 
   test('main を取り込んだマージが在っても、済んだ PR の物が無ければ PR を作れる', async () => {
@@ -569,7 +621,7 @@ describe('手元と GitHub を読むところから', () => {
       other.git('switch', '-q', '-c', 'work', 'origin/work');
       mine.git('fetch', '-q', 'origin');
       const pull = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: squash, base: { ref: 'main' }, head: { sha: head } };
-      const hub = (path: string): string => (path.includes('head=O:work&') ? JSON.stringify([pull]) : gh(path));
+      const hub = (path: string): string => (listsPull(path) ? JSON.stringify([pull]) : gh(path));
       const obeyRealign = (next: { command: string }, ...args: string[]) =>
         realign(parseArgs([...next.command.split(' ').slice(2), ...args]), { cwd: mine.cwd, now: new Date() });
       return { mine, other, hub, obeyRealign };
@@ -610,7 +662,9 @@ describe('手元と GitHub を読むところから', () => {
       obey(mine.git, main);
       const after = nextOf(mine.cwd, hub);
       assert.equal(after.step, 'realign');
-      obeyRealign(after, '--squash', '-m', 'まとめ');
+      // 言われたとおり、--keep の代わりに --squash を付けて 1 本にまとめる
+      assert.match(after.command, / --keep \S+$/);
+      obeyRealign({ command: after.command.replace(/ --keep \S+$/, '') }, '--squash', '-m', 'まとめ');
       assert.equal(mine.git('rev-list', '--count', 'origin/main..HEAD'), '1');
       assert.equal(nextOf(mine.cwd, hub).step, 'push');
     });
@@ -624,6 +678,76 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(after.step, 'realign');
       obeyRealign(after);
       assert.equal(nextOf(mine.cwd, hub).step, 'aligned');
+    });
+
+    test('**マージのあとに新しい名前のブランチへ移っても、済んだコミットを push させない。合わせ直せば push へ進む**', async () => {
+      const { mine, hub, obeyRealign } = await mergedAway();
+      mine.git('switch', '-q', '-c', 'renamed');
+      add(mine.cwd, mine.git, 'more.ts');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'realign');
+      assert.match(next.notes.join('\n'), /PR #7 /);
+      obeyRealign(next);
+      assert.equal(mine.git('log', '--format=%s', 'origin/main..HEAD'), 'more.ts');
+      const push = nextOf(mine.cwd, hub);
+      assert.equal(push.step, 'push');
+      obey(mine.git, push);
+      assert.equal(nextOf(mine.cwd, hub).step, 'open_pr');
+    });
+
+    test('**変更が無く見えるマージの途中では、必ず止まる realign を言わずに、終えるように言う。終えれば先へ進む**', async () => {
+      const { mine, hub, obeyRealign } = await mergedAway();
+      mine.git('merge', '-q', '--no-commit', '--no-ff', 'origin/main');
+      assert.equal(mine.git('status', '--porcelain'), '', '変更が無く見える形になっていない');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'finish_first');
+      assert.equal(next.command, 'git status');
+      assert.match(next.notes.join('\n'), /git commit --no-edit.*git merge --abort/);
+      obey(mine.git, next);
+      mine.git('commit', '-q', '--no-edit');
+      add(mine.cwd, mine.git, 'more.ts');
+      const after = nextOf(mine.cwd, hub);
+      assert.equal(after.step, 'realign');
+      assert.doesNotMatch(after.command, /--keep/, 'realign が自動で決められる並びを、自分で渡した');
+      obeyRealign(after);
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+    });
+
+    test('**リモートにだけ在るコミットの中身が main に在れば、言った realign は止まらずに通る**', async () => {
+      const { mine, other, hub, obeyRealign } = await mergedAway();
+      add(other.cwd, other.git, 'theirs.ts');
+      other.git('push', '-q', 'origin', 'work');
+      other.git('switch', '-q', 'main');
+      add(other.cwd, other.git, 'theirs.ts');
+      other.git('push', '-q', 'origin', 'main');
+      mine.git('fetch', '-q', 'origin');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'merge_main');
+      obey(mine.git, next);
+      const after = nextOf(mine.cwd, hub);
+      assert.equal(after.step, 'realign');
+      assert.match(obeyRealign(after).join('\n'), /リモートにだけ在るコミットが 1 本/);
+      assert.equal(nextOf(mine.cwd, hub).step, 'aligned');
+    });
+
+    test('**main を取り込んだマージが間に在っても、言ったコマンドをそのまま打てば載せ直せて、push へ進む**', async () => {
+      const { mine, hub, obeyRealign } = await mergedAway('main.ts');
+      const picks = [add(mine.cwd, mine.git, 'one.ts'), add(mine.cwd, mine.git, 'two.ts')];
+      const main = nextOf(mine.cwd, hub);
+      assert.equal(main.step, 'merge_main');
+      obey(mine.git, main);
+      picks.push(add(mine.cwd, mine.git, 'three.ts'));
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'realign');
+      const keep = next.command.match(/ --keep (\S+)$/)?.[1];
+      assert.ok(keep, next.command);
+      assert.deepEqual(keep.split(',').map((s: string) => mine.git('rev-parse', s)), picks);
+      obeyRealign(next);
+      assert.equal(mine.git('log', '--reverse', '--format=%s', 'origin/main..HEAD'), 'one.ts\ntwo.ts\nthree.ts');
+      const push = nextOf(mine.cwd, hub);
+      assert.equal(push.step, 'push');
+      obey(mine.git, push);
+      assert.equal(nextOf(mine.cwd, hub).step, 'open_pr');
     });
 
     test('同じ行をそのあとも直していて、main の取り込みが衝突する形でも、そのまま載せ直せるなら取り込めと言わない', async () => {

@@ -15,10 +15,12 @@
  * 判定（`nextStep`）は純粋な関数で、git と gh を呼ぶ部分（`readLocal`、`readGithub`）と分けてある。
  */
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { docsOnlyPush, hasSkipMark } from './docs-only-push.mjs';
 import { lookTree } from './git-tree.mjs';
 import { isMain } from './is-main.mjs';
-import { autoPicks, nextBranchName, WALK_LIMIT } from './realign.mjs';
+import { autoPicks, nextBranchName, PENDING_HEADS, WALK_LIMIT } from './realign.mjs';
 
 /** GitHub か owner/repo が読めなかったときの終了コード。 */
 export const UNREAD_EXIT = 3;
@@ -45,16 +47,18 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  * @typedef {{ ahead: number, behind: number, sha: string, spent: boolean }} Remote
  *   sha    手元の origin/<ブランチ> が指すコミット
  *   spent  origin/<ブランチ> の中身が、手元の先頭か origin/main に全部在ると分かるか（分からなければ false）
- * @typedef {{ branch: string | undefined, head: string, skip: boolean, dirty: string[],
+ * @typedef {{ branch: string | undefined, head: string, skip: boolean, dirty: string[], inProgress?: boolean,
  *   main: Main | undefined, remote: Remote | undefined }} Local
+ *   inProgress  マージ・cherry-pick・revert の途中か。ツリーが HEAD と同じだと、dirty には何も出ない
  *   main    origin/main が手元に無ければ undefined
  *   remote  origin/<ブランチ> が手元に無ければ undefined
  * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined,
- *   stale?: number | undefined, gone?: boolean | undefined, remoteSha?: string | undefined }
+ *   stale?: number | undefined, keep?: string[] | undefined, gone?: boolean | undefined, remoteSha?: string | undefined }
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
  *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
  *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
- *   stale   main へマージ済みなのに、その先頭のコミットが、手元の先頭の履歴にだけ在る PR の番号（squash でマージすると、こうなる）
+ *   stale   main へマージ済みなのに、その先頭のコミットが、手元の先頭の履歴にだけ在る PR の番号（squash でマージすると、こうなる）。ブランチの名前には頼らない
+ *   keep    stale が在り、載せ直す並びを realign が自動では決められないときに、代わりに渡す並び（短い sha の、古い順）
  *   gone    ブランチが GitHub に無い（まだ push していないか、マージのときに消えたか、だれかが消した）
  *   remoteSha  GitHub に今在るブランチの先頭。分からなければ undefined
  * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined }} State
@@ -130,17 +134,19 @@ const SAME_NAME = '同じ名前のまま出すなら（リモートのブラン�
  * 作業ブランチを main に合わせ直す一手。
  * リモートにブランチが在れば、新しい名前のブランチに載せる（同じ名前のままだと、push に force が要る）。
  *
- * @param {string} say @param {string[]} why @param {{ remote: Remote | undefined, name: string }} at
+ * @param {string} say @param {string[]} why
+ * @param {{ remote: Remote | undefined, name: string, keep?: string[] | undefined }} at keep が在れば、載せ直す並びとして渡す
  * @returns {Next}
  */
-function realignStep(say, why, { remote, name }) {
-  if (!remote) return { step: 'realign', say, notes: why, command: 'node scripts/realign.mjs --apply' };
+function realignStep(say, why, { remote, name, keep = [] }) {
+  const picks = keep.length > 0 ? ` --keep ${keep.join(',')}` : '';
+  if (!remote) return { step: 'realign', say, notes: why, command: `node scripts/realign.mjs --apply${picks}` };
   return {
     step: 'realign',
     say,
     notes: [...why, 'リモートに在るブランチは書き換えない。新しい名前のブランチに載せて、普通の push で出す',
-      `${SAME_NAME}: node scripts/realign.mjs --apply`],
-    command: `node scripts/realign.mjs --apply --new-branch ${quote(name)}`,
+      `${SAME_NAME}: node scripts/realign.mjs --apply${picks}`],
+    command: `node scripts/realign.mjs --apply --new-branch ${quote(name)}${picks}`,
   };
 }
 
@@ -285,6 +291,16 @@ export function nextStep({ repo, local, github, fresh }) {
   if (local.dirty.length > 0) {
     return { step: 'commit_first', say: '変更をコミットする', notes: [`コミットしていない変更が ${local.dirty.length} ファイル在る`], command: 'git status --short' };
   }
+  if (local.inProgress) {
+    return {
+      step: 'finish_first',
+      say: 'マージ・cherry-pick・revert の途中なので、どれの途中かを見て、終えるか取りやめる',
+      notes: ['変更は無く見えるが、途中のままでは、次のマージも realign も止まる',
+        'マージを終えるなら git commit --no-edit、取りやめるなら git merge --abort',
+        'cherry-pick と revert は、変更が無いとコミットできない。飛ばして終えるなら git cherry-pick --skip か git revert --skip、取りやめるなら --abort'],
+      command: 'git status',
+    };
+  }
   const { branch, main, remote } = local;
   const name = fresh ?? '新しいブランチの名前';
   if (!branch || branch === 'main') {
@@ -378,8 +394,11 @@ export function nextStep({ repo, local, github, fresh }) {
     }
     return realignStep('作業ブランチを main に合わせ直す', [
       left,
-      '載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す',
-    ], { remote, name });
+      ...(github.keep?.length
+        ? ['間にマージなどが在り、載せ直す並びを自動では決められないので、main にも済んだ PR にも無いコミットを --keep で渡す',
+          'その並びを載せ直してツリーが変わるなら、realign は何も変えずに止まる。そのときは、--keep の代わりに --squash -m <題> を付けて 1 本にまとめる']
+        : ['載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す']),
+    ], { remote, name, keep: github.keep });
   }
   if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
   if (main.commits === 0) {
@@ -482,6 +501,14 @@ function replayable(cwd, mainSha) {
   return main !== undefined && 'picks' in autoPicks(read('--first-parent', `--max-count=${WALK_LIMIT}`, 'HEAD'), main);
 }
 
+/** マージ・cherry-pick・revert の途中か。`scripts/realign.mjs` と同じく、.git の中のファイルを見る。 @param {string} cwd */
+function isInProgress(cwd) {
+  return PENDING_HEADS.some((name) => {
+    const path = git(cwd, ['rev-parse', '--git-path', name])?.trim();
+    return path !== undefined && existsSync(resolve(cwd, path));
+  });
+}
+
 /** origin/<ブランチ> と手元の先頭を比べる。手元に無ければ undefined。 @param {string} cwd @param {string} branch @returns {Remote | undefined} */
 function readRemote(cwd, branch) {
   const ref = `refs/remotes/origin/${branch}`;
@@ -505,6 +532,7 @@ export function readLocal(cwd) {
     head,
     skip: hasSkipMark(git(cwd, ['log', '-1', '--format=%B']) ?? ''),
     dirty,
+    inProgress: isInProgress(cwd),
     main: mainSha && tree
       // 分かれた所が無い（浅い clone で届かない）ときは、ツリーの差分で代える
       ? {
@@ -564,8 +592,7 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
         last: latest && { number: latest.number, merged: Boolean(latest.merged_at) },
         unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number,
         landed: merged.find((/** @type {any} */ p) => local.remote && p.head?.sha === local.remote.sha)?.number,
-        stale: merged.find((/** @type {any} */ p) => p.head?.sha && isAncestor(cwd, p.head.sha, 'HEAD')
-          && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main'))?.number,
+        ...readStale(gh, base, local, cwd),
         ...readBranch(gh, base, local.branch),
       };
     }
@@ -599,6 +626,31 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
     const said = String(err.stderr || err.message).trim().split('\n')[0];
     return { ok: false, reason: 'gh_failed', detail: `gh が失敗した: ${said}` };
   }
+}
+
+/**
+ * main へマージ済みなのに、先頭のコミットが手元の先頭の履歴にだけ在る PR を探す。
+ * コミットの繋がりだけで見る。ブランチの名前で引くと、マージのあとに別の名前のブランチへ移った手元で見落とす。
+ * 一覧の返事が思った形でなければ、残っているコミットは無いものとする。gh の失敗は、そのまま投げる。
+ *
+ * @param {(path: string) => string} gh @param {string} base @param {Local} local @param {string} cwd
+ * @returns {{ stale?: number, keep?: string[] }}
+ */
+function readStale(gh, base, local, cwd) {
+  const raw = gh(`${base}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30`);
+  /** @type {unknown} */
+  let pulls;
+  try { pulls = JSON.parse(raw); } catch { return {}; }
+  if (!Array.isArray(pulls)) return {};
+  const left = pulls.filter((p) => p?.merged_at && p.base?.ref === 'main' && typeof p.head?.sha === 'string'
+    && isAncestor(cwd, p.head.sha, 'HEAD') && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main'));
+  if (left.length === 0) return {};
+  const stale = left[0].number;
+  if (!local.main?.ancestor || local.main.replayable) return { stale };
+  // 残っている PR が 2 つ以上なら、どの PR のコミットも並びに入れない
+  const keep = git(cwd, ['rev-list', '--reverse', '--topo-order', '--no-merges', '--abbrev-commit',
+    'HEAD', '--not', 'refs/remotes/origin/main', ...left.map((p) => p.head.sha), '--']);
+  return { stale, keep: keep?.split('\n').filter(Boolean) ?? [] };
 }
 
 /**

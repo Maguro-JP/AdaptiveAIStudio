@@ -12,6 +12,7 @@
  *   ・元の先頭を refs/realign/backup/ に残す（refs/heads の外なので、ブランチの一覧に出ず、push もされない）
  *   ・push も fetch もしない。貼れる push のコマンドを出すだけ
  *   ・そのコマンドで、手元に取り込んでいないリモートのコミットが消える形なら、何も変えずに止まる
+ *     （そのコミットの中身が、手元の先頭か main に全部在るなら、消えて困る物は無いので、止めずにそう言う）
  *   ・マージ・cherry-pick・revert の途中なら、変更が無く見えても、何も変えずに止まる
  *
  * `--new-branch <名前>` を付けると、今のブランチは手元もリモートも動かさずに、載せ直した先頭に新しい名前の
@@ -44,7 +45,7 @@ const RESTORE_FAILED = 'restore-failed';
 const MOVE_MESSAGE = 'realign';
 
 /** 在れば、マージ・cherry-pick・revert の途中。ツリーが HEAD と同じだと、git status には何も出ない。 */
-const PENDING_HEADS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'];
+export const PENDING_HEADS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'];
 
 /**
  * git は受けるが、新しいブランチには使わせない名前。どれも、出す push のコマンドが、作ったブランチを出さない。
@@ -275,9 +276,10 @@ export function jst(seconds) {
  * 付け替えの結果（または予定）を、人が読む行にする。
  *
  * `fresh` が在れば、新しい名前のブランチを作って切り替える形（元のブランチは動かさない）。
+ * `spent` は、リモートにだけ在るが、中身は済んでいるコミットの数。
  * `hint` は、同じ名前のまま付け替えると push に force が要るときに添える、新しい名前の案。
  */
-export function report({ apply, remote, branch, fresh, hint, oldSha, newSha, main, count, dropped, squash, backup, remoteSha }) {
+export function report({ apply, remote, branch, fresh, hint, oldSha, newSha, main, count, dropped, squash, backup, remoteSha, spent = 0 }) {
   const short = (sha) => sha.slice(0, 7);
   const still = newSha === oldSha;
   // 載せ直したコミットの sha は committer の時刻で変わる。付け替えていないうちは、後で違う値になるものを言わない
@@ -301,6 +303,7 @@ export function report({ apply, remote, branch, fresh, hint, oldSha, newSha, mai
     `  コミット: ${commits}`,
     `  比べた ${remote}/main: ${short(main.sha)}（${jst(main.time)} のコミット。古ければ git fetch ${remote} main のあとにやり直してください）`,
     '  ツリー: 元の先頭と同じです（ファイルの中身は変わりません）',
+    ...(spent > 0 ? [`  ${remote}/${branch}: リモートにだけ在るコミットが ${spent} 本在りますが、中身は手元か ${remote}/main に全部在ります`] : []),
     ...old,
     `  push: ${pushCommand({ remote, branch: fresh ?? branch, remoteSha: fresh === undefined ? remoteSha : undefined })}`,
     ...(hint ? [`  force push を断られる所では: --new-branch ${quoted(hint)} を足すと、新しい名前のブランチに載せて、普通の push で出せます`] : []),
@@ -453,6 +456,20 @@ function unmergedOnRemote(git, { branch, headSha, mainSha, remoteSha }) {
   return lines('rev-list', '%h %s', [remoteSha, '--not', headSha, mainSha, ...new Set(realignedFrom(reflog)), '--']);
 }
 
+/**
+ * sha の中身が、into に全部在るか。into に取り込んでもツリーが変わらなければ、在る（`scripts/pr-flow.mjs` の contained と同じ見方）。
+ * 衝突したときと、git が古くて訊けないときは、在るとは言わない。
+ *
+ * @param {Git} git @param {string} sha @param {{ sha: string, tree: string }} into
+ */
+function contained(git, sha, into) {
+  try {
+    return git(['merge-tree', '--write-tree', into.sha, sha]).text === into.tree;
+  } catch {
+    return false;
+  }
+}
+
 /** ブランチを付け替える。作業のツリーと合わなくなっていたら、戻して止まる。 */
 function move(git, { branch, oldSha, newSha, backup }) {
   const ref = `refs/heads/${branch}`;
@@ -570,7 +587,8 @@ export function realign(opts, { cwd, now }) {
   }
   const remoteSha = commitOf(git, `refs/remotes/${remote}/${branch}`);
   const unmerged = remoteSha ? unmergedOnRemote(git, { branch, headSha: head.sha, mainSha: main.sha, remoteSha }) : [];
-  if (unmerged.length > 0) throw new Stop('remote-ahead', stopMessage('remote-ahead', { remote, branch, unmerged, fresh: name }));
+  const spent = unmerged.length > 0 && [head, main].some((into) => contained(git, remoteSha, into));
+  if (unmerged.length > 0 && !spent) throw new Stop('remote-ahead', stopMessage('remote-ahead', { remote, branch, unmerged, fresh: name }));
   if (next.tree !== head.tree) {
     const files = git(['diff-tree', '-r', '-z', '--name-only', head.tree, next.tree]).raw.toString('utf8').split('\0').filter(Boolean);
     throw new Stop('tree-differs', `載せ直すと、ツリーが元の先頭と違ってしまいます。違うファイル:\n${files.map((f) => `  ${f}`).join('\n')}`);
@@ -586,6 +604,7 @@ export function realign(opts, { cwd, now }) {
     count: next.count, dropped: next.dropped, squash: plan.action === 'squash',
     backup: opts.apply ? backup : `refs/realign/backup/<日時>-${head.sha.slice(0, 7)}`,
     remoteSha,
+    spent: unmerged.length,
   });
 }
 

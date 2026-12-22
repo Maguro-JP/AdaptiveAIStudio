@@ -338,6 +338,45 @@ describe('本物の git で付け替える', () => {
     assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'work'));
   });
 
+  test('**リモートにだけ在るコミットでも、中身が main に全部在れば止めずに、そう言う。中身が無ければ止まる**', async () => {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    const theirs = r.pushTheirs();
+    r.squashToMain();
+    const before = r.snapshot();
+    const stopped = r.run('--apply');
+    assert.equal(stopped.status, 2, stopped.out);
+    assert.match(stopped.out, /取り込んでいないコミットが 1 本/);
+    assert.equal(r.snapshot(), before);
+
+    // 同じ中身が、別のコミットで main に入る。手元はそれを取り込んで、同じファイルを直す（手元と比べると衝突する形）
+    r.git('checkout', '-q', 'main');
+    r.commit('theirs.txt', 'theirs\n');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-edit', 'origin/main');
+    r.commit('theirs.txt', 'mine\n');
+    assert.equal(r.git('rev-list', '--count', 'origin/work', '--not', 'HEAD', 'origin/main'), '1');
+    const done = r.run('--apply');
+    assert.equal(done.status, 0, done.out);
+    assert.match(done.out, /リモートにだけ在るコミットが 1 本在りますが、中身は/);
+    r.pushAsTold(done.out);
+    assert.notEqual(r.git('rev-parse', 'origin/work'), theirs);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'work'));
+  });
+
+  test('リモートにだけ在るコミットの中身が、main には無くても手元の先頭に全部在れば止めない。無ければ、そのことは言わない', async () => {
+    const r = await clone();
+    r.squashToMain();
+    r.commit('new.txt', 'new\n');
+    r.git('push', '-q', 'origin', 'work');
+    assert.doesNotMatch(r.run().out, /リモートにだけ在る/);
+    r.git('commit', '-q', '--amend', '-m', '書き直した題');
+    const done = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(done.status, 0, done.out);
+    assert.match(done.out, /リモートにだけ在るコミットが 1 本在りますが、中身は/);
+  });
+
   test('付け替えたまま push せずに、もう一度付け替える形は止めない（リモートは自分の前の先頭のまま）', async () => {
     const r = await clone();
     r.git('push', '-q', 'origin', 'work');
