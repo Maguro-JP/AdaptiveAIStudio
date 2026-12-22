@@ -18,7 +18,7 @@ import { execFileSync } from 'node:child_process';
 import { docsOnlyPush, hasSkipMark } from './docs-only-push.mjs';
 import { lookTree } from './git-tree.mjs';
 import { isMain } from './is-main.mjs';
-import { nextBranchName } from './realign.mjs';
+import { autoPicks, nextBranchName, WALK_LIMIT } from './realign.mjs';
 
 /** GitHub か owner/repo が読めなかったときの終了コード。 */
 export const UNREAD_EXIT = 3;
@@ -35,9 +35,11 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  * @typedef {{ number: number, draft: boolean, mergeable: string, head: string, ahead: boolean, checks: Check[] }} OpenPr
  *   ahead  PR の先頭が、手元の先頭の履歴に在るか（在れば手元が先）
  * @typedef {{ number: number, merged: boolean }} LastPr
- * @typedef {{ commits: number, same: boolean, tree: string[], range: string[] }} Main
+ * @typedef {{ commits: number, same: boolean, ancestor: boolean, replayable: boolean, tree: string[], range: string[] }} Main
  *   commits  origin/main..HEAD のコミットの数
  *   same     HEAD と origin/main が同じコミットか
+ *   ancestor    origin/main が HEAD の祖先か（祖先でなければ、main にこのブランチに入っていないコミットが在る）
+ *   replayable  realign が、載せ直す並びを自動で決められるか
  *   tree     origin/main とのツリーの差分のファイル
  *   range    分かれた所からの差分のファイル（GitHub が PR の paths-ignore を判定するときの範囲）
  * @typedef {{ ahead: number, behind: number, sha: string, spent: boolean }} Remote
@@ -172,7 +174,7 @@ function conflict(pr, notes) {
     step: 'conflict',
     say: 'main と衝突しているので、main を取り込んで直し、push する',
     notes: [...notes, `mergeable_state は ${pr.mergeable}。衝突している間は、PR の CI も起きない`],
-    command: 'git fetch origin main && git merge origin/main',
+    command: `${fetchCommand('main')} && git merge origin/main`,
   };
 }
 
@@ -339,7 +341,8 @@ export function nextStep({ repo, local, github, fresh }) {
         step: 'diverged',
         say: '手元のリモート追跡ブランチにだけ在るコミットを読んで、どちらにするかを決める',
         notes: [`${branch} は、GitHub にはもう無い。手元の origin/${branch} にだけ在るコミットが ${remote.behind} コミット在り、済んでいるかは分からない`,
-          `要る物なら取り込む: git merge ${quote(`origin/${branch}`)}`],
+          `要る物なら取り込む: git merge ${quote(`origin/${branch}`)}`,
+          `読んで、要らないと決めたら消す: git branch -dr ${quote(`origin/${branch}`)}`],
         command: readTheirs,
       };
     }
@@ -350,14 +353,9 @@ export function nextStep({ repo, local, github, fresh }) {
       command: `git branch -dr ${quote(`origin/${branch}`)}`,
     };
   }
-  if (github.stale !== undefined) {
-    return realignStep('作業ブランチを main に合わせ直す', [
-      `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`,
-      '載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す',
-    ], { remote, name });
-  }
   const pull = () => ({ step: 'pull', say: 'リモートに在って手元に無いコミットを取り込む', notes: [`手元が origin/${branch} より ${remote?.behind} コミット後ろ`], command: pullCommand(branch) });
   const apart = `手元と origin/${branch} が分かれている（手元にだけ ${remote?.ahead} コミット、リモートにだけ ${remote?.behind} コミット）。普通の push は断られる`;
+  // 済んだコミットの合わせ直しより先に見る。取り込んでいないコミットが在ると、realign は必ず止まる
   if (pending) {
     if (remote.ahead === 0) return pull();
     return {
@@ -367,6 +365,21 @@ export function nextStep({ repo, local, github, fresh }) {
         `済んだ物なら、新しい名前のブランチに移って出す: git switch -c ${quote(name)}`],
       command: readTheirs,
     };
+  }
+  if (github.stale !== undefined) {
+    const left = `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`;
+    if (!main.ancestor && !main.replayable) {
+      return {
+        step: 'merge_main',
+        say: '先に main を取り込んで、もう一度見る',
+        notes: [left, 'main に、このブランチに入っていないコミットが在り、このままでは realign が止まる。取り込んだあとに、作業ブランチを main に合わせ直す'],
+        command: 'git merge origin/main',
+      };
+    }
+    return realignStep('作業ブランチを main に合わせ直す', [
+      left,
+      '載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す',
+    ], { remote, name });
   }
   if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
   if (main.commits === 0) {
@@ -450,6 +463,25 @@ function isAncestor(cwd, sha, ref) {
   return git(cwd, ['merge-base', '--is-ancestor', sha, ref]) !== undefined;
 }
 
+/**
+ * realign が、載せ直す並びを自動で決められるか。判定は `scripts/realign.mjs` の物をそのまま使う。
+ *
+ * squash でマージすると、origin/main は HEAD の祖先にならないが、同じツリーのコミットが履歴に在れば、そのまま載せ直せる。
+ * そこで main を取り込むと、間にマージが入り、かえって自動では載せ直せなくなる。
+ *
+ * @param {string} cwd @param {string} mainSha
+ */
+function replayable(cwd, mainSha) {
+  const read = (/** @type {string[]} */ ...args) => (git(cwd, ['rev-list', '--format=%H %T %P', ...args]) ?? '').split('\n')
+    .filter((l) => l && !l.startsWith('commit '))
+    .map((l) => {
+      const [sha = '', tree = '', ...parents] = l.trim().split(' ');
+      return { sha, tree, parents };
+    });
+  const [main] = read('--no-walk', mainSha);
+  return main !== undefined && 'picks' in autoPicks(read('--first-parent', `--max-count=${WALK_LIMIT}`, 'HEAD'), main);
+}
+
 /** origin/<ブランチ> と手元の先頭を比べる。手元に無ければ undefined。 @param {string} cwd @param {string} branch @returns {Remote | undefined} */
 function readRemote(cwd, branch) {
   const ref = `refs/remotes/origin/${branch}`;
@@ -478,6 +510,8 @@ export function readLocal(cwd) {
       ? {
         commits: Number(git(cwd, ['rev-list', '--count', 'refs/remotes/origin/main..HEAD', '--'])),
         same: mainSha === head,
+        ancestor: isAncestor(cwd, mainSha, 'HEAD'),
+        replayable: replayable(cwd, mainSha),
         tree,
         range: changed(cwd, 'refs/remotes/origin/main...HEAD') ?? tree,
       }

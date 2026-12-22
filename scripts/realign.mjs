@@ -49,9 +49,17 @@ const PENDING_HEADS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'];
 /**
  * git は受けるが、新しいブランチには使わせない名前。どれも、出す push のコマンドが、作ったブランチを出さない。
  * main は main への直接の push に、先頭の + は force の指定に、tag は「tag <名前>」の省略形になる。
- * refs/ や heads/ で始まる名前は、refs/heads/main のように、別の参照の書き方と同じになる。
  */
-const UNUSABLE_NAME = /^(?:main$|tag$|HEAD$|\+|refs\/|heads\/|tags\/|remotes\/)/;
+const UNUSABLE_NAME = /^(?:main$|tag$|HEAD$|\+)/;
+
+/**
+ * 短い名前で書いたときに、git が当てる参照。どれかがもう在ると、出す push や戻し方のコマンドが、作ったブランチを指さない。
+ * heads/main のような名前は、main が在るときだけ別の物に当たるので、先頭の語ではなく、在るかどうかで見る。
+ *
+ * @param {string} name @param {string} remote
+ */
+const namesakes = (name, remote) => [name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`,
+  `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`, `refs/remotes/${remote}/${name}`];
 
 /** 取り込んでいないコミットを、並べて見せる数の上限。 */
 const SHOWN = 10;
@@ -70,12 +78,13 @@ const STAMP = /-\d{10,}$/;
 
 /**
  * `--new-branch` に渡す名前の案。元の名前を頭に残すので、どのブランチの続きかが名前で分かる。
+ * 先頭の + は、使えない名前になるので外す。続く / や - や . も、先頭に来ると git が受けないので一緒に外す。
  *
  * @param {string} branch 今のブランチ
  * @param {Date} now 時刻は渡してもらう
  */
 export function nextBranchName(branch, now) {
-  return `${branch.replace(STAMP, '')}-${Math.floor(now.getTime() / 1000)}`;
+  return `${branch.replace(STAMP, '').replace(/^\+[+/.-]*/, '') || 'work'}-${Math.floor(now.getTime() / 1000)}`;
 }
 
 /** 何も変えずに止まる合図。`reason` は処理の分岐に使う符丁、`message` は人に見せる文。 */
@@ -150,7 +159,7 @@ export function autoPicks(chain, main) {
  *   inProgress  マージ・cherry-pick・revert の途中か
  *   branch  HEAD が指すブランチ。detached なら undefined
  *   keep    --keep で渡された並び（載せる順）。渡されていなければ undefined
- *   fresh   --new-branch で渡された名前。valid は git がブランチの名前として受けるか、exists は手元かリモートのブランチか、タグにもう在るか
+ *   fresh   --new-branch で渡された名前。valid は git がブランチの名前として受けるか、exists は同じ短い名前で当たる参照（namesakes）がもう在るか
  * @returns {{ action: 'stop', reason: string } | { action: 'aligned' } | { action: 'relink' }
  *   | { action: 'replay', picks: string[] } | { action: 'squash' }}
  */
@@ -206,9 +215,9 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
     ? `${fresh} には入らず、だれも見なくなる元のブランチに取り残されます。`
     : 'このまま付け替えて push すると、リモートから消えます。';
   const table = {
-    'new-invalid': `${fresh} は、新しいブランチの名前に使えません（main・tag・HEAD、先頭が + か refs/・heads/・tags/・remotes/ の名前、git が受けない名前は使えません）。`,
+    'new-invalid': `${fresh} は、新しいブランチの名前に使えません（main・tag・HEAD、先頭が + の名前、git が受けない名前は使えません）。`,
     'new-same': `${fresh} は今のブランチです。--new-branch には、別の名前を渡してください。`,
-    'new-exists': `${fresh} というブランチかタグが、手元か ${remote} にもう在ります。まだ使っていない名前を渡してください。`,
+    'new-exists': `${fresh} という名前で当たるブランチかタグなどが、手元か ${remote} にもう在ります。まだ使っていない名前を渡してください。`,
     'remote-ahead': [
       `${remote}/${branch} に、手元の ${branch} に取り込んでいないコミットが ${unmerged.length} 本在ります。${lost}`,
       ...unmerged.slice(0, SHOWN).map((l) => `  ${l}`),
@@ -538,8 +547,7 @@ export function realign(opts, { cwd, now }) {
     // `@{-1}` のように別の名前に開く書き方は受けない（渡された名前と、出来るブランチの名前が違ってしまう）
     valid: git(['check-ref-format', '--branch', name], { ok: [0, 1, 128] }).text === name,
     // タグはコミットを指すとは限らないので、参照が在るかだけを見る
-    exists: Boolean(commitOf(git, `refs/heads/${name}`) ?? commitOf(git, `refs/remotes/${remote}/${name}`))
-      || git(['rev-parse', '--verify', '-q', '--end-of-options', `refs/tags/${name}`], { ok: [0, 1, 128] }).text !== '',
+    exists: namesakes(name, remote).some((ref) => git(['show-ref', '--verify', '-q', '--', ref], { ok: [0, 1] }).status === 0),
   };
   const plan = decide({
     dirty, inProgress: isInProgress(git, cwd), branch, head, main, chain,

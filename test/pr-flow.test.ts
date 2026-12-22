@@ -26,7 +26,7 @@ const local = (over: Over = {}): Over =>
   ({ branch: 'work', head: HEAD, skip: false, dirty: [], main: mainOf(CODE), remote: remoteOf(0, 0), ...over });
 const remoteOf = (ahead: number, behind: number, spent = false): Over => ({ ahead, behind, sha: OTHER, spent });
 const mainOf = (files: string[], over: Over = {}): Over =>
-  ({ commits: 1, same: false, tree: files, range: files, ...over });
+  ({ commits: 1, same: false, ancestor: true, replayable: true, tree: files, range: files, ...over });
 /** 結果の並びから、チェックの一覧を作る。終わっていない状態の名前なら、終わっていないチェックにする。 */
 const checksOf = (...results: string[]): Over[] => results.map((r, i) =>
   ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(r)
@@ -84,6 +84,13 @@ describe('次の一手', () => {
     ['消えたブランチの先頭が、マージ済みの PR', local({ remote: remoteOf(1, 1) }), { ok: true, gone: true, landed: 6 }, 'prune'],
     ['マージ済みの PR のコミットが残る', local(), { ok: true, stale: 6 }, 'realign'],
     ['マージ済みの PR のコミットが残り、main とツリーが同じ', local({ main: mainOf([]) }), { ok: true, stale: 6 }, 'realign'],
+    ['マージ済みの PR のコミットが残り、main を取り込まないと合わせ直せない', local({ main: mainOf(CODE, { ancestor: false, replayable: false }) }), { ok: true, stale: 6 }, 'merge_main'],
+    ['main を取り込んでいなくても、そのまま載せ直せる', local({ main: mainOf(CODE, { ancestor: false }) }), { ok: true, stale: 6 }, 'realign'],
+    ['main を取り込んだあとは、並びを自動で決められなくても合わせ直す', local({ main: mainOf(CODE, { replayable: false }) }), { ok: true, stale: 6 }, 'realign'],
+    ['main を取り込んでいなくても、済んだ PR の物が無ければ PR を作れる', local({ main: mainOf(CODE, { ancestor: false, replayable: false }) }), noPr, 'open_pr'],
+    ['済んだコミットが残っていても、リモートにだけ在る済んでいないコミットが先（後ろ）', local({ remote: remoteOf(0, 1) }), { ok: true, stale: 6 }, 'pull'],
+    ['済んだコミットが残っていても、リモートにだけ在る済んでいないコミットが先（分かれている）', local({ remote: remoteOf(1, 1) }), { ok: true, stale: 6 }, 'diverged'],
+    ['済んだコミットが残り、リモートの中身は手元か main に在る', local({ remote: remoteOf(1, 1, true) }), { ok: true, stale: 6 }, 'realign'],
     ['コミットが残っていても、マージが手元の origin/main に無ければ、先に取ってくる', local(), { ok: true, stale: 6, unseen: 6 }, 'fetch_main'],
     ['コミットが残っていても、消えたブランチのリモート追跡ブランチが先', local(), { ok: true, stale: 6, gone: true }, 'prune'],
     ['自分のコミットが 0 本で、main が先', local({ main: mainOf(CODE, { commits: 0 }), remote: undefined }), noPr, 'behind_main'],
@@ -110,6 +117,11 @@ describe('次の一手', () => {
     const docs = local({ main: mainOf(DOCS) });
     assert.match(step(docs, open([])).command, /pulls\/7\/merge/);
     assert.equal(step(docs, open([], { mergeable: 'blocked' })).command, undefined);
+  });
+
+  test('衝突のときは、別のブランチだけを取った clone でも origin/main が新しくなる形で、main を取ってくる', () => {
+    assert.equal(step(local(), open([], { mergeable: 'dirty' })).command,
+      'git fetch origin +refs/heads/main:refs/remotes/origin/main && git merge origin/main');
   });
 
   test('落ちた job の名前と、ログの取り方を言う', () => {
@@ -428,7 +440,7 @@ describe('手元と GitHub を読むところから', () => {
     const next = nextOf(cwd, gh);
     assert.equal(next.step, 'diverged');
     assert.equal(next.command, 'git log --oneline HEAD..origin/work');
-    assert.match(next.notes.join('\n'), /GitHub にはもう無い.*1 コミット[^]*git merge origin\/work/);
+    assert.match(next.notes.join('\n'), /GitHub にはもう無い.*1 コミット[^]*git merge origin\/work[^]*要らない[^]*git branch -dr origin\/work$/);
     git('merge', '-q', 'origin/work');
     assert.equal(nextOf(cwd, gh).step, 'prune');
     // 書き直した前のコミットは、中身が手元に全部在る
@@ -463,17 +475,21 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(nextOf(cwd, gh).step, 'push');
     });
 
-    test('main に別の変更も入っていれば、realign が言うとおりに main を取り込むと、合わせ直せる', async () => {
+    test('main に別の変更も入っていれば、先に main を取り込む。取り込めば、合わせ直せる', async () => {
       const { cwd, head, git, gh, obeyRealign } = await squashed();
       git('reset', '-q', '--keep', 'refs/remotes/origin/main');
       git('update-ref', 'refs/remotes/origin/main', add(cwd, git, 'main.ts'));
       git('reset', '-q', '--keep', head);
       const next = nextOf(cwd, gh);
-      assert.equal(next.step, 'realign');
+      assert.equal(next.step, 'merge_main');
+      assert.equal(next.command, 'git merge origin/main');
+      assert.match(next.notes.join('\n'), /PR #7 [^]*取り込んだあとに[^]*合わせ直す/);
+      // 取り込む前の realign は、どちらの形でも止まる
       const stops = (reason: string) => (e: unknown) => e instanceof Stop && (e as { reason: string }).reason === reason;
-      assert.throws(() => obeyRealign(next.command), stops('no-boundary'));
-      assert.throws(() => obeyRealign(next.command, '--squash', '-m', 'x'), stops('not-merged'));
-      git('merge', '-q', '-m', 'merge main', 'origin/main');
+      const early = 'node scripts/realign.mjs --apply --new-branch early';
+      assert.throws(() => obeyRealign(early), stops('no-boundary'));
+      assert.throws(() => obeyRealign(early, '--squash', '-m', 'x'), stops('not-merged'));
+      obey(git, next);
       const again = nextOf(cwd, gh);
       assert.equal(again.step, 'realign');
       obeyRealign(again.command);
@@ -537,6 +553,89 @@ describe('手元と GitHub を読むところから', () => {
   });
 
   describe('本物のリモートが在るとき、言ったとおりに打てば先へ進む', () => {
+    /** work を push し、squash で main に入れた形（PR #7）。main はそのあとに進めることも出来る。 */
+    async function mergedAway(more?: string) {
+      const { clone, gh } = await hosted();
+      const [mine, other] = [await clone('-b', 'start'), await clone('-b', 'main')];
+      mine.git('switch', '-q', '-c', 'work');
+      const head = add(mine.cwd, mine.git, 'mine.ts');
+      mine.git('push', '-q', '-u', 'origin', 'work');
+      other.git('fetch', '-q', 'origin');
+      other.git('merge', '-q', '--squash', 'origin/work');
+      other.git('commit', '-q', '-m', 'squash');
+      const squash = other.git('rev-parse', 'HEAD');
+      if (more) add(other.cwd, other.git, more);
+      other.git('push', '-q', 'origin', 'main');
+      other.git('switch', '-q', '-c', 'work', 'origin/work');
+      mine.git('fetch', '-q', 'origin');
+      const pull = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: squash, base: { ref: 'main' }, head: { sha: head } };
+      const hub = (path: string): string => (path.includes('head=O:work&') ? JSON.stringify([pull]) : gh(path));
+      const obeyRealign = (next: { command: string }, ...args: string[]) =>
+        realign(parseArgs([...next.command.split(' ').slice(2), ...args]), { cwd: mine.cwd, now: new Date() });
+      return { mine, other, hub, obeyRealign };
+    }
+
+    test('**マージのあとに、ほかの人が同じブランチに push していれば、必ず止まる realign より先に取り込む**', async () => {
+      const { mine, other, hub, obeyRealign } = await mergedAway();
+      add(other.cwd, other.git, 'theirs.ts');
+      other.git('push', '-q', 'origin', 'work');
+      mine.git('fetch', '-q', 'origin');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'pull');
+      obey(mine.git, next);
+      const after = nextOf(mine.cwd, hub);
+      assert.equal(after.step, 'realign');
+      obeyRealign(after);
+      assert.equal(mine.git('rev-list', '--count', 'origin/main..HEAD'), '1');
+      const push = nextOf(mine.cwd, hub);
+      assert.equal(push.step, 'push');
+      obey(mine.git, push);
+      assert.equal(nextOf(mine.cwd, hub).step, 'open_pr');
+    });
+
+    test('**マージのあとに、両方が積んで分かれていれば、読んで決めるのが先。取り込めば、main を取り込んで 1 本にまとめる所へ進む**', async () => {
+      const { mine, other, hub, obeyRealign } = await mergedAway();
+      add(other.cwd, other.git, 'theirs.ts');
+      other.git('push', '-q', 'origin', 'work');
+      add(mine.cwd, mine.git, 'more.ts');
+      mine.git('fetch', '-q', 'origin');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'diverged');
+      const take = next.notes.join('\n').match(/要る物なら取り込む: (git .+)/)?.[1];
+      assert.ok(take, next.notes.join('\n'));
+      obey(mine.git, { command: take });
+      // 間にマージが在ると並びを自動で決められず、--squash には main の取り込みが要る
+      const main = nextOf(mine.cwd, hub);
+      assert.equal(main.step, 'merge_main');
+      obey(mine.git, main);
+      const after = nextOf(mine.cwd, hub);
+      assert.equal(after.step, 'realign');
+      obeyRealign(after, '--squash', '-m', 'まとめ');
+      assert.equal(mine.git('rev-list', '--count', 'origin/main..HEAD'), '1');
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+    });
+
+    test('**main に別の変更も入っていれば、main を取り込み、合わせ直して、揃う所まで進む**', async () => {
+      const { mine, hub, obeyRealign } = await mergedAway('main.ts');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'merge_main');
+      obey(mine.git, next);
+      const after = nextOf(mine.cwd, hub);
+      assert.equal(after.step, 'realign');
+      obeyRealign(after);
+      assert.equal(nextOf(mine.cwd, hub).step, 'aligned');
+    });
+
+    test('同じ行をそのあとも直していて、main の取り込みが衝突する形でも、そのまま載せ直せるなら取り込めと言わない', async () => {
+      const { mine, hub, obeyRealign } = await mergedAway();
+      writeFileSync(join(mine.cwd, 'mine.ts'), 'edited\n');
+      mine.git('commit', '-q', '-am', 'edit');
+      const next = nextOf(mine.cwd, hub);
+      assert.equal(next.step, 'realign');
+      obeyRealign(next);
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+    });
+
     /** main と start の在る bare のリポジトリ。clone は手元を作り、gh は今のリモートのブランチを答える。 */
     async function hosted() {
       const { git: seed } = await repo(['src/a.ts']);

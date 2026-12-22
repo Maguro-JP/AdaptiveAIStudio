@@ -50,8 +50,10 @@ describe('何をするかの判定', () => {
     ['--squash は、題が無ければ止まる', { squash: true, mainIsAncestor: true }, { action: 'stop', reason: 'no-title' }],
     ['新しい名前を git が受けなければ止まる', { fresh: { name: 'a b', valid: false, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ['新しい名前に main は使わせない（出す push が main への直接の push になる）', { fresh: { name: 'main', valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
-    ...['+work', 'tag', 'HEAD', 'refs/x', 'heads/x', 'tags/x', 'remotes/x'].map((name): typeof table[number] => (
+    ...['+work', 'tag', 'HEAD'].map((name): typeof table[number] => (
       [`push のコマンドが別の意味に読む名前は使わせない: ${name}`, { fresh: { name, valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }])),
+    ...['refs/x', 'heads/x', 'tags/x', 'remotes/x'].map((name): typeof table[number] => (
+      [`先頭の語だけでは止めない: ${name}`, { fresh: { name, valid: true, exists: false } }, { action: 'replay', picks: ['n1', 'h'] }])),
     ['使えない名前と形が似ているだけなら止めない', { fresh: { name: 'tag-heads/x+1', valid: true, exists: false } }, { action: 'replay', picks: ['n1', 'h'] }],
     ['新しい名前が今のブランチなら止まる', { fresh: { name: 'work', valid: true, exists: true } }, { action: 'stop', reason: 'new-same' }],
     ['新しい名前がもう在れば止まる', { fresh: { name: 'next', valid: true, exists: true } }, { action: 'stop', reason: 'new-exists' }],
@@ -94,6 +96,14 @@ describe('引数・名前・コマンド', () => {
     assert.equal(nextBranchName(first, new Date(now.getTime() + 60_000)), 'claude/topic-ab12cd-1797897660');
     // 年月日のような短い数字は、前に足した時刻と読まない
     assert.equal(nextBranchName('fix-20261222', now), 'fix-20261222-1797897600');
+  });
+
+  test('新しい名前の案は、先頭の + を外す（+ で始まる名前は --new-branch が断る）。外して何も残らなければ work にする', () => {
+    const now = new Date('2026-12-22T00:00:00Z');
+    const rows = [['+x', 'x'], ['++x/+y', 'x/+y'], ['+', 'work'], ['+-1797890000', 'work'], ['+x-1797890000', 'x'],
+      // + だけを外すと、git が受けない名前になる形
+      ['+-x', 'x'], ['+/x', 'x'], ['+.x', 'x'], ['heads/x', 'heads/x'], ['a+b', 'a+b']];
+    for (const [branch, want] of rows) assert.equal(nextBranchName(branch, now), `${want}-1797897600`, branch);
   });
 
   test('スナップショットの名前は、UTC の時刻と旧 sha の頭 7 桁', () => {
@@ -506,6 +516,36 @@ describe('新しい名前のブランチに載せ直す（--new-branch）', () =
       const got = r.run('--apply', '--new-branch', name);
       assert.equal(got.status, 2, `${name}: ${got.out}`);
       assert.match(got.out, /何も変えていません/, name);
+      assert.equal(r.snapshot(), before, `${name} で変わった`);
+    }
+  });
+
+  test('**heads/x という名前のブランチで、案の名前がそのまま通り、出した push で載る**', async () => {
+    const { r } = await merged();
+    r.git('branch', '-m', 'work', 'heads/x');
+    r.git('push', '-q', 'origin', 'refs/heads/heads/x:refs/heads/heads/x');
+    r.git('fetch', '-q', 'origin');
+    const hint = r.run().out.match(/--new-branch (heads\/x-\d{10,}) を足すと/)?.[1];
+    assert.ok(hint, r.run().out);
+    const done = r.run('--apply', '--new-branch', hint);
+    assert.equal(done.status, 0, done.out);
+    assert.match(done.out, new RegExp(`push: git push -u origin ${hint}$`, 'm'));
+    r.pushAsTold(done.out);
+    assert.equal(remoteHead(r, hint), r.git('rev-parse', 'HEAD'));
+  });
+
+  test('**短い名前が、作るブランチのほかの物にも当たるときは、もう在る名前だと言って止まる**', async () => {
+    const { r } = await merged();
+    r.git('branch', 'taken');
+    r.git('tag', 'v1');
+    r.git('update-ref', 'refs/custom/one', 'HEAD');
+    r.git('update-ref', 'refs/remotes/other/HEAD', 'HEAD');
+    const before = r.snapshot();
+    const names = ['taken', 'refs/heads/main', 'heads/main', 'refs/tags/v1', 'tags/v1', 'v1', 'custom/one', 'origin/main', 'remotes/origin/main', 'other'];
+    for (const name of names) {
+      const got = r.run('--apply', '--new-branch', name);
+      assert.equal(got.status, 2, `${name}: ${got.out}`);
+      assert.match(got.out, /もう在ります/, name);
       assert.equal(r.snapshot(), before, `${name} で変わった`);
     }
   });
