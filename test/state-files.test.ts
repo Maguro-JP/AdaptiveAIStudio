@@ -3,7 +3,9 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, readdir, stat } from 'node:fs/promises';
+import { writeFile, readFile, readdir, stat, lstat } from 'node:fs/promises';
+import { statSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { totalmem } from 'node:os';
 import { tempDir } from './tmp.ts';
@@ -113,5 +115,27 @@ describe('マシンの検出結果', () => {
     unsure = false;
     now = NOW + 11 * 60 * 1000;
     assert.equal((await cache.get()).gpuName, 'RTX', 'しばらくしたら調べ直す');
+  });
+
+  const noDevices = process.platform === 'win32' ? 'Windows には /dev/null もファイルの形のソケットも無い' : false;
+
+  test('**保存先がソケットなら、普通のファイルに付け替えない。検出結果は返す**', { skip: noDevices }, async () => {
+    const dir = await tempDir('aas-mc-');
+    const path = join(dir, 'm.json');
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
+    try {
+      assert.equal((await new MachineCache(path, { now: () => NOW, detect: async () => detected({ gpuName: 'RTX' }) }).get()).gpuName, 'RTX');
+      assert.ok((await lstat(path)).isSocket(), 'ソケットを普通のファイルに置き換えた');
+      assert.deepEqual(await readdir(dir), ['m.json']);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  test('**保存先が /dev/null なら、保存のあとも文字デバイスのまま**', { skip: noDevices }, async () => {
+    assert.ok(statSync('/dev/null').isCharacterDevice());
+    assert.equal((await new MachineCache('/dev/null', { now: () => NOW, detect: async () => detected({ gpuName: 'RTX' }) }).get()).gpuName, 'RTX');
+    assert.ok(statSync('/dev/null').isCharacterDevice(), '/dev/null が文字デバイスでなくなった');
   });
 });

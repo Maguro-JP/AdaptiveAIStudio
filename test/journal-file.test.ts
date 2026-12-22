@@ -3,10 +3,12 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, readdir, mkdir, rm } from 'node:fs/promises';
+import { writeFile, readFile, readdir, mkdir, rm, lstat, symlink, open } from 'node:fs/promises';
+import { statSync, type Stats } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
-import { readJournal, loadJournal, saveJournal, writeWhole } from '../src/core/journal-file.ts';
+import { readJournal, loadJournal, saveJournal, saveMerged, writeWhole, wayToSave, wayToSaveAt } from '../src/core/journal-file.ts';
 import { IdleScheduler } from '../src/harness/idle.ts';
 import { BUILTIN_IDLE_MODES } from '../src/harness/idle-modes.ts';
 import { DutyRoster } from '../src/harness/duties.ts';
@@ -204,5 +206,134 @@ describe('丸ごと書く（画面の並び・見た目）', () => {
     assert.equal(await writeWhole(path, 'y', { rename: async () => { throw Object.assign(new Error('locked'), { code: 'EPERM' }); } }), false);
     assert.equal(await readFile(path, 'utf8'), 'x');
     assert.deepEqual(await readdir(dir), ['layout.json']);
+  });
+});
+
+describe('保存先が普通のファイルでないとき', { skip: process.platform === 'win32' ? 'Windows には /dev/null も mkfifo も無い' : false }, () => {
+  /** 本物の /dev/null に触らないように、書く・付け替える・脇へ移すを全部受けて、呼ばれたことだけを覚える。 */
+  const recorder = () => {
+    const calls: string[] = [];
+    return {
+      calls,
+      ops: {
+        write: async (to: string) => { calls.push(`write ${to}`); },
+        rename: async (_from: string, to: string) => { calls.push(`rename ${to}`); },
+        setAside: async (at: string) => { calls.push(`setAside ${at}`); return true; },
+      },
+    };
+  };
+  const stillDevice = () => assert.ok(statSync('/dev/null').isCharacterDevice(), '/dev/null が文字デバイスでなくなった');
+
+  test('**文字デバイス（/dev/null）には、一時ファイルを作らずにそのまま書き、付け替えない**', async () => {
+    stillDevice();
+    for (const [name, save] of [
+      ['saveMerged', (ops: object) => saveMerged({}, '/dev/null', () => '[]', () => undefined, ops)],
+      ['saveJournal', (ops: object) => saveJournal({}, '/dev/null', () => '[]', () => undefined, ops)],
+      ['writeWhole', (ops: object) => writeWhole('/dev/null', '[]', ops)],
+    ] as const) {
+      const { calls, ops } = recorder();
+      assert.equal(await save(ops), true, name);
+      assert.deepEqual(calls, ['write /dev/null'], name);
+    }
+    stillDevice();
+    // 受けずに本物へ書いても、捨てる先として成功する（root でない利用者でも同じ）
+    assert.equal(await saveMerged({}, '/dev/null', () => '[]', () => undefined), true);
+    stillDevice();
+  });
+
+  test('**文字デバイスを読んだ中身が JSON でなくても、壊れた記録として脇へ移さない**', async () => {
+    stillDevice();
+    const { calls, ops } = recorder();
+    assert.deepEqual(await readJournal('/dev/null', ops), { kind: 'missing' });
+    assert.deepEqual(calls, []);
+    stillDevice();
+  });
+
+  test('**FIFO は付け替えずに、書けなかったと返す。一時ファイルも残さない**', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'layout.json');
+    execFileSync('mkfifo', [path]);
+    assert.equal(await writeWhole(path, 'x'), false);
+    assert.ok((await lstat(path)).isFIFO(), 'FIFO を普通のファイルに置き換えた');
+    assert.deepEqual(await readdir(dir), ['layout.json']);
+  });
+
+  test('**書き方を、保存先の種類ごとに決める**', async () => {
+    const kinds = { isFile: false, isSymbolicLink: false, isCharacterDevice: false };
+    const like = (kind?: keyof typeof kinds) => Object.fromEntries(
+      Object.keys(kinds).map((k) => [k, () => k === kind])) as unknown as Stats;
+    assert.equal(wayToSave(undefined), 'replace');
+    assert.equal(wayToSave(like('isFile')), 'replace');
+    assert.equal(wayToSave(like('isSymbolicLink')), 'replace');
+    assert.equal(wayToSave(like('isCharacterDevice')), 'direct');
+    assert.equal(wayToSave(like()), 'refuse', 'ディレクトリ・FIFO・ソケット・ブロックデバイス');
+
+    const dir = await tempDir('aas-journal-');
+    await symlink('/dev/null', join(dir, 'link'));
+    assert.equal(await wayToSaveAt('/dev/null'), 'direct');
+    assert.equal(await wayToSaveAt(join(dir, 'link')), 'replace', 'リンクは辿らない');
+    assert.equal(await wayToSaveAt(join(dir, 'none')), 'replace');
+    assert.equal(await wayToSaveAt(dir), 'refuse');
+  });
+
+  /** 読みが FIFO の書き手を待って止まったら、`timeout` を返す。止まった読み手は、書き手として開いて放す。 */
+  const within = async <T>(path: string, p: Promise<T>): Promise<T | 'timeout'> => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'timeout'>((r) => { timer = setTimeout(() => r('timeout'), 2000); });
+    const got = await Promise.race([p, late]);
+    clearTimeout(timer);
+    if (got === 'timeout') { await (await open(path, 'w')).close(); await p; }
+    return got;
+  };
+
+  test('**FIFO を読むと、書き手を待たずに「無い」と返し、保存は書けなかったと返す。脇へも移さない**', async () => {
+    stillDevice();
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    execFileSync('mkfifo', [path]);
+    const target = {};
+    assert.equal(await within(path, loadJournal(target, path, () => assert.fail('中身を渡した'))), 'missing');
+    assert.equal(await within(path, saveMerged(target, path, () => '[]', () => undefined)), false);
+    assert.ok((await lstat(path)).isFIFO(), 'FIFO を普通のファイルに置き換えた');
+    assert.deepEqual(await readdir(dir), ['idle.json']);
+    stillDevice();
+  });
+
+  test('ディレクトリは「読めない」と返し、脇へ移さず、保存は書けなかったと返す（対）', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    await mkdir(path);
+    assert.deepEqual(await readJournal(path), { kind: 'unreadable' });
+    assert.equal(await saveMerged({}, path, () => '[]', () => undefined), false);
+    assert.ok((await lstat(path)).isDirectory());
+    assert.deepEqual(await readdir(dir), ['idle.json']);
+  });
+
+  test('**読んだ後に保存先が FIFO に替わっていても、脇へ移さない**', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    const read = async () => { execFileSync('mkfifo', [path]); return '壊れた中身'; };
+    assert.deepEqual(await readJournal(path, { read }), { kind: 'missing' });
+    assert.deepEqual(await readdir(dir), ['idle.json']);
+  });
+
+  test('ディレクトリは、書けなかったと返して残す（対）', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'layout.json');
+    await mkdir(path);
+    assert.equal(await writeWhole(path, 'x'), false);
+    assert.ok((await lstat(path)).isDirectory());
+    assert.deepEqual(await readdir(dir), ['layout.json']);
+  });
+
+  test('シンボリックリンクは、今までどおりリンクそのものを普通のファイルに付け替える（対）', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'layout.json');
+    await writeFile(join(dir, 'real.json'), 'old');
+    await symlink(join(dir, 'real.json'), path);
+    assert.equal(await writeWhole(path, 'new'), true);
+    assert.ok((await lstat(path)).isFile());
+    assert.equal(await readFile(join(dir, 'real.json'), 'utf8'), 'old');
+    assert.equal(await readFile(path, 'utf8'), 'new');
   });
 });

@@ -13,9 +13,9 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, copyFile, readFile, readdir } from 'node:fs/promises';
+import { mkdir, writeFile, copyFile, readFile, readdir, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { join, dirname, delimiter } from 'node:path';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
@@ -149,13 +149,17 @@ async function sandbox(check: string): Promise<{ work: string; remote: string; r
   return { work, remote, ran };
 }
 
-/** 押してみる。止まったかどうかと、出てきた文を返す。 */
-function push(work: string, args: string[] = ['-u', 'origin', 'main']): { ok: boolean; text: string } {
-  // `node` を PATH に載せる。フックは `node` と書いて呼ぶ。
+/** `node` を PATH に載せた env。フックは `node` と書いて呼ぶ。 */
+function hookEnv(): NodeJS.ProcessEnv {
   // 区切りは `delimiter`（Windows は `;`）。名前も元の綴り（Windows は `Path`）に合わせる。
   // `PATH` を別に足すと二つ並び、子へはどちらか一方しか渡らない。
   const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
-  const env = { ...process.env, [key]: `${dirname(process.execPath)}${delimiter}${process.env[key] ?? ''}` };
+  return { ...process.env, [key]: `${dirname(process.execPath)}${delimiter}${process.env[key] ?? ''}` };
+}
+
+/** 押してみる。止まったかどうかと、出てきた文を返す。 */
+function push(work: string, args: string[] = ['-u', 'origin', 'main']): { ok: boolean; text: string } {
+  const env = hookEnv();
   try {
     const out = execFileSync('git', ['push', ...args],
       { cwd: work, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -294,6 +298,40 @@ describe('フックが、本当に止める', sourceOnly, () => {
     assert.equal(existsSync(ran), true, 'main と違うのに確かめを飛ばした');
   });
 
+  test('**履歴だけを作り直した push は、確かめを走らせずに押せる。中身も変われば確かめる（対）**', async () => {
+    // squash マージのあと、まだ main に入っていないコミットを main の上に載せ直して押す形。
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' });
+    const commit = async (file: string, message: string): Promise<void> => {
+      await writeFile(join(work, 'src', file), `// ${message}\n`);
+      git('add', '--', `src/${file}`);
+      git('commit', '-q', '-m', message);
+    };
+    git('push', '-q', '--no-verify', '-u', 'origin', 'main');
+    git('checkout', '-q', '-b', 'feature');
+    await commit('b.ts', 'マージされる分');
+    const merged = git('rev-parse', 'HEAD').trim();
+    await commit('c.ts', 'まだの分');
+    git('push', '-q', '--no-verify', 'origin', 'feature');
+    git('checkout', '-q', 'main');
+    git('merge', '-q', '--squash', merged);
+    git('commit', '-q', '-m', 'squash');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    git('rebase', '-q', '--onto', 'main', merged);
+
+    const r = push(work, ['--force-with-lease', 'origin', 'feature']);
+    assert.equal(r.ok, true, `押せていない: ${r.text}`);
+    assert.match(r.text, /押す先に今在るコミットと同じ/, `飛ばした理由を言っていない: ${r.text}`);
+    assert.equal(existsSync(ran), false, '変わったのは履歴だけなのに確かめを走らせた');
+
+    await writeFile(join(work, 'src', 'c.ts'), '// 直した\n');
+    git('commit', '-q', '--amend', '-am', 'まだの分を直した');
+    const changed = push(work, ['--force-with-lease', 'origin', 'feature']);
+    assert.equal(changed.ok, true, `押せていない: ${changed.text}`);
+    assert.equal(existsSync(ran), true, '中身が変わったのに確かめを飛ばした');
+  });
+
   test('**ブランチをタグとして押すときは、main と同じツリーでも確かめる**', async () => {
     // 手元ではブランチでも、外ではタグ（release の合図）になる。
     const { work, ran } = await sandbox('process.exit(0);\n');
@@ -334,6 +372,255 @@ describe('フックが、本当に止める', sourceOnly, () => {
     const { work } = await sandbox('process.exit(1);\n');
     const r = push(work);
     assert.equal(r.ok, false, `押せてしまった: ${r.text}`);
+  });
+});
+
+/**
+ * 引き継ぎと連絡の専用のブランチ（claude/handoff-talk）への push。
+ *
+ * 文書だけの push として止まり、引き継ぎが外に出ないままだった。通しすぎると、確かめていないコードが
+ * 似た名前のブランチやタグで外に出るので、通さない側の形も同じだけ見る。
+ */
+describe('引き継ぎと連絡の専用のブランチ', sourceOnly, () => {
+  const TALK = 'refs/heads/claude/handoff-talk';
+
+  test('**専用のブランチだけなら確かめずに通し、ほかが混ざるか名前が違えば確かめる**', async () => {
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work, encoding: 'utf8' }).trim();
+    /** git がフックに渡すのと同じ形で、押す先を並べて渡す。 */
+    const hook = async (...refs: [local: string, remote: string][]) => {
+      await rm(ran, { force: true });
+      const input = refs.map(([local, remote]) => `${local} ${head} ${remote} ${ZERO}\n`).join('');
+      const got = spawnSync('sh', ['.githooks/pre-push', 'origin', 'x'], { cwd: work, input, encoding: 'utf8', env: hookEnv() });
+      assert.equal(got.status, 0, `${input}${got.stdout}${got.stderr}`);
+      return { text: got.stdout, checked: existsSync(ran) };
+    };
+
+    for (const local of ['refs/handoff-talk/local', head]) {
+      const got = await hook([local, TALK]);
+      assert.equal(got.checked, false, `${local} から押したら、確かめを走らせた`);
+      assert.match(got.text, /claude\/handoff-talk/, `何を通したかを言っていない: ${got.text}`);
+      assert.doesNotMatch(got.text, /wip\//, `wip/ と取り違えた: ${got.text}`);
+    }
+
+    const wip = await hook(['refs/heads/wip/a', 'refs/heads/wip/a']);
+    assert.equal(wip.checked, false, 'wip/ だけの push で、確かめを走らせた');
+    assert.match(wip.text, /wip\/ のブランチなので、確かめずに通します/);
+
+    const mixed: [string, string][][] = [
+      [['refs/handoff-talk/local', TALK], ['refs/heads/main', 'refs/heads/main']],
+      [['refs/heads/main', 'refs/heads/main'], ['refs/handoff-talk/local', TALK]],
+      [['refs/handoff-talk/local', TALK], ['refs/heads/wip/a', 'refs/heads/wip/a']],
+      [['refs/handoff-talk/local', TALK], ['refs/tags/v1', 'refs/tags/v1']],
+      [['refs/heads/main', `${TALK}-2`]],
+      [['refs/heads/main', `${TALK}x`]],
+      [['refs/heads/main', `${TALK}/x`]],
+      [['refs/tags/claude/handoff-talk', 'refs/tags/claude/handoff-talk']],
+    ];
+    for (const refs of mixed) {
+      assert.equal((await hook(...refs)).checked, true, `確かめずに通した: ${refs.map((r) => r[1]).join(' と ')}`);
+    }
+  });
+
+  test('**本当に押せる。前に送った引き継ぎに文書を足した push も止めない**', async () => {
+    const { work, remote, ran } = await sandbox('process.exit(1);\n');   // 走れば落ちる代役
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' }).trim();
+    // スキルと同じく、作業のワークツリーに触らずに refs/handoff-talk/local を進める
+    const add = (text: string, ...parent: string[]): string => {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: work, input: text, encoding: 'utf8' }).trim();
+      const tree = execFileSync('git', ['mktree'], { cwd: work, input: `100644 blob ${blob}\ta.md\n`, encoding: 'utf8' }).trim();
+      const commit = git('commit-tree', tree, '-m', '引き継ぎ', ...parent.flatMap((p) => ['-p', p]));
+      git('update-ref', 'refs/handoff-talk/local', commit);
+      return commit;
+    };
+    const first = add('一通目\n');
+    const one = push(work, ['origin', `refs/handoff-talk/local:${TALK}`]);
+    assert.equal(one.ok, true, `一通目が押せない: ${one.text}`);
+    const second = add('二通目\n', first);
+    const two = push(work, ['origin', `refs/handoff-talk/local:${TALK}`]);
+    assert.equal(two.ok, true, `文書だけの push として止めた？: ${two.text}`);
+    assert.equal(execFileSync('git', ['rev-parse', TALK], { cwd: remote, encoding: 'utf8' }).trim(), second);
+    assert.equal(existsSync(ran), false, '確かめを走らせた');
+  });
+});
+
+/** 先頭のコミットに CI を飛ばす合図が在ると、押した回も PR を開いた回も起きず、コードが確かめられないまま載る。 */
+describe('CI を飛ばす合図の付いた先頭', sourceOnly, () => {
+  /** main を外へ出し、作業のブランチに移った所から始める。 */
+  async function started(): Promise<{ work: string; ran: string; commit: (file: string, message: string) => Promise<void>; git: (...a: string[]) => string }> {
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' });
+    git('push', '-q', '--no-verify', '-u', 'origin', 'main');
+    git('checkout', '-q', '-b', 'feature');
+    const commit = async (file: string, message: string): Promise<void> => {
+      await mkdir(dirname(join(work, file)), { recursive: true });
+      await writeFile(join(work, file), `${message}\n`);
+      git('add', '--', file);
+      git('commit', '-q', '-m', message);
+    };
+    return { work, ran, commit, git };
+  }
+
+  test('**コードの後ろに合図の付いた報告を積んで押すと、まだ無いブランチでも、在るブランチでも止める**', async () => {
+    const { work, ran, commit, git } = await started();
+    await commit('src/b.ts', '足した');
+    await commit('docs/a.md', '報告 [skip ci]');
+    const fresh = push(work, ['origin', 'feature']);
+    assert.equal(fresh.ok, false, `まだ無いブランチで押せてしまった: ${fresh.text}`);
+    assert.match(fresh.text, /CI が起きず/, `理由を言っていない: ${fresh.text}`);
+
+    git('push', '-q', '--no-verify', 'origin', 'main:refs/heads/feature');
+    const there = push(work, ['origin', 'feature']);
+    assert.equal(there.ok, false, `在るブランチで押せてしまった: ${there.text}`);
+    assert.match(there.text, /CI が起きず/, `理由を言っていない: ${there.text}`);
+    assert.equal(existsSync(ran), false, '止めるのに、先に確かめを走らせた（待たせている）');
+
+    // 言った通り道（コードのコミットを最後に置く）で、本当に押せる
+    await commit('src/c.ts', 'もう一つ足した');
+    const last = push(work, ['origin', 'feature']);
+    assert.equal(last.ok, true, `通り道で押せない: ${last.text}`);
+  });
+
+  test('**main を取り込んだあとに、合図の付いた文書だけを積む push は止めない。自分のコードも一緒なら止める（対）**', async () => {
+    // 前の先頭との差分には main のコードが混ざる。それは main に在る中身そのままで、この push が新しく出すものではない
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '足した');
+    const first = push(work, ['origin', 'feature']);
+    assert.equal(first.ok, true, `合図の無いコードが押せない: ${first.text}`);
+    git('checkout', '-q', 'main');
+    await commit('src/other.ts', 'ほかの人のコード');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    git('merge', '-q', '--no-edit', 'origin/main');
+    await commit('docs/a.md', '報告 [skip ci]');
+    const merged = push(work, ['origin', 'feature']);
+    assert.equal(merged.ok, true, `main から来たコードを、この push のコードと読んで止めた: ${merged.text}`);
+
+    await commit('src/c.ts', '自分のコード');
+    await commit('docs/b.md', '報告 2 [skip ci]');
+    const mine = push(work, ['origin', 'feature']);
+    assert.equal(mine.ok, false, `自分のコードが、合図の付いた先頭で押せてしまった: ${mine.text}`);
+    assert.match(mine.text, /src\/c\.ts/, `どのコードかを言っていない: ${mine.text}`);
+    assert.doesNotMatch(mine.text, /src\/other\.ts/, `main のコードを数えた: ${mine.text}`);
+  });
+
+  test('**main と自分の両方が変えたファイルは、取り込んだ結果が新しい中身なので止める**', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '自分の版');
+    assert.equal(push(work, ['origin', 'feature']).ok, true);
+    git('checkout', '-q', 'main');
+    await commit('src/b.ts', 'main の版');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    // 衝突を自分の側で解いた形。出来た中身は、前の先頭とも main とも違う
+    spawnSync('git', ['merge', '-q', '--no-edit', 'origin/main'], { cwd: work });
+    await writeFile(join(work, 'src', 'b.ts'), '解いた版\n');
+    git('add', '--', 'src/b.ts');
+    git('commit', '-q', '-m', '取り込んだ [skip ci]');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, false, `取り込んで出来た新しい中身が、合図の付いた先頭で押せてしまった: ${r.text}`);
+    assert.match(r.text, /src\/b\.ts/);
+  });
+
+  test('**main を取り込んだあとに、main が同じファイルで先へ進んでいても、合図の付いた文書だけの push は止めない**', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '自分のコード');
+    assert.equal(push(work, ['origin', 'feature']).ok, true);
+    const onMain = async (text: string): Promise<void> => {
+      git('checkout', '-q', 'main');
+      await commit('src/other.ts', text);
+      git('push', '-q', '--no-verify', 'origin', 'main');
+      git('checkout', '-q', 'feature');
+    };
+    await onMain('main の 1 回目');
+    git('merge', '-q', '--no-edit', 'origin/main');
+    await onMain('main の 2 回目'); // 取り込んだあとに、同じファイルが main で先へ進む
+    await commit('docs/a.md', '報告 [skip ci]');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, true, `取り込んだ main のコードを、この push のコードと読んで止めた: ${r.text}`);
+  });
+
+  test('**このブランチが足したコードを消す・main の版に戻す変更は、合図の付いた先頭では止める**', async () => {
+    // main と同じ中身に戻っても、ブランチの組み合わせとしては新しい（消したファイルを import する側が残る、など）
+    const { work, commit, git } = await started();
+    git('checkout', '-q', 'main');
+    await commit('src/base.ts', 'main の版');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    git('merge', '-q', '--ff-only', 'main');
+    await commit('src/b.ts', '足したコード');
+    await commit('src/base.ts', 'ブランチの版');
+    await commit('src/c.ts', '残るコード'); // 全部を戻すと main と同じツリーになり、確かめを飛ばす側に入る。それとは別の形を見る
+    assert.equal(push(work, ['origin', 'feature']).ok, true);
+
+    git('rm', '-q', '--', 'src/b.ts');
+    git('commit', '-q', '-m', '消した [skip ci]');
+    const removed = push(work, ['origin', 'feature']);
+    assert.equal(removed.ok, false, `足したコードを消す変更が、合図の付いた先頭で押せてしまった: ${removed.text}`);
+    assert.match(removed.text, /src\/b\.ts/, removed.text);
+
+    git('commit', '-q', '--amend', '-m', '消した');
+    assert.equal(push(work, ['origin', 'feature']).ok, true, '合図を外しても押せない');
+    await writeFile(join(work, 'src', 'base.ts'), 'main の版\n');
+    git('add', '--', 'src/base.ts');
+    git('commit', '-q', '-m', 'main の版に戻した [skip ci]');
+    const reverted = push(work, ['origin', 'feature']);
+    assert.equal(reverted.ok, false, `main の版に戻す変更が、合図の付いた先頭で押せてしまった: ${reverted.text}`);
+    assert.match(reverted.text, /src\/base\.ts/, reverted.text);
+  });
+
+  test('**main が手元に無くて比べられないときは、押す範囲のコードを全部数える（止める側に倒す）**', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '足した');
+    assert.equal(push(work, ['origin', 'feature']).ok, true);
+    git('update-ref', '-d', 'refs/remotes/origin/main');
+    await commit('src/c.ts', 'もう一つ');
+    await commit('docs/a.md', '報告 [skip ci]');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, false, `比べられないのに、コードを数えずに通した: ${r.text}`);
+    assert.match(r.text, /src\/c\.ts/, r.text);
+  });
+
+  test('**前の先頭と main の分かれ目が取れないときも、押す範囲のコードを数える（止める側に倒す）**', async () => {
+    // 押す先に、main と繋がらない履歴が在る形（作り直したブランチで置き換える push）
+    const { work, commit, git } = await started();
+    const orphan = git('commit-tree', git('rev-parse', 'HEAD^{tree}').trim(), '-m', '繋がらない履歴').trim();
+    git('push', '-q', '--no-verify', 'origin', `${orphan}:refs/heads/feature`);
+    await commit('src/b.ts', '足した [skip ci]');
+    const r = push(work, ['--force-with-lease', 'origin', 'feature']);
+    assert.equal(r.ok, false, `分かれ目が取れないのに、コードを数えずに通した: ${r.text}`);
+    assert.match(r.text, /src\/b\.ts/, r.text);
+  });
+
+  test('**押す先の今の先頭を手元に持っていなくても、合図の付いた先頭でコードを押す形は止める**', async () => {
+    // ほかの人が進めた先頭を取ってきていない形。まだ無いブランチと同じに、main との分かれ目から見る
+    const { work, ran, commit } = await started();
+    await commit('src/b.ts', '足した [skip ci]');
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: work, encoding: 'utf8' }).trim();
+    const input = `refs/heads/feature ${head} refs/heads/feature ${'1'.repeat(40)}\n`;
+    const got = spawnSync('sh', ['.githooks/pre-push', 'origin', 'x'], { cwd: work, input, encoding: 'utf8', env: hookEnv() });
+    assert.equal(got.status, 1, `止めていない: ${got.stdout}${got.stderr}`);
+    assert.match(got.stdout, /CI が起きず/, got.stdout);
+    assert.equal(existsSync(ran), false, '止めるのに、先に確かめを走らせた');
+  });
+
+  test('**文書だけなら、日本語の名前でも、合図を付けて押せる（対）**', async () => {
+    // git は日本語の名前を引用符付きで出すことがある。そのまま読むと docs/ の下に見えず、コードとして止める
+    const { work, commit } = await started();
+    await commit('docs/報告.md', '報告 [skip ci]');
+    const fresh = push(work, ['origin', 'feature']);
+    assert.equal(fresh.ok, true, `まだ無いブランチで押せない: ${fresh.text}`);
+    await commit('docs/報告.txt', '続き [ci skip]');
+    const there = push(work, ['origin', 'feature']);
+    assert.equal(there.ok, true, `在るブランチで押せない: ${there.text}`);
+  });
+
+  test('手元に <remote>/main が無ければ、まだ無いブランチでは止めない（範囲が決められない）', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '足した [skip ci]');
+    git('update-ref', '-d', 'refs/remotes/origin/main');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, true, `押せない: ${r.text}`);
   });
 });
 

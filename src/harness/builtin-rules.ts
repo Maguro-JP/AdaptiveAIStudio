@@ -562,10 +562,13 @@ export const UNKNOWN_WRITE = '<書き換える先を確かめられない git �
  * stash は list・show・create・store だけが読むだけで、push は道を付けたときだけ道、ほか（pop・apply・drop・clear・save・branch・道の無い push）は
  * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`root` が無い・読めないときは UNKNOWN_WRITE）。
  */
+/** git の前に付く選択肢のうち、値を次の語で取るもの（git 2.43 の git.c の handle_options）。 */
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+
 function gitWriteTargets(args: readonly string[], root?: string): string[] {
   let i = 0;
-  // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす
-  while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+  // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす。値を次の語で取るもの（`--git-dir .git`・`--work-tree .` など）は値も飛ばす（帳簿の B-021）
+  while (i < args.length && args[i]!.startsWith('-')) i += GIT_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
   const sub = (args[i] ?? '').toLowerCase();
   const rest = args.slice(i + 1);
   const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));

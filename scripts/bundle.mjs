@@ -47,6 +47,8 @@ export const PAYLOAD = [
   // 持ち運び先でも検査を回せるようにする。**これが入っていないと、
   // 何も入れられない機械で確かめる、という目的そのものが果たせない。**
   'test',
+  // 試験が読む課題と id の一覧（checks/*.json・*.ids）。入れないと、配る形の試験が ENOENT で落ちる（CI #564、帳簿の B-022）
+  'checks',
   'tsconfig.json',
   // 型検査だけは devDependency（typescript）が要る。網の無い場所では
   // npm install できないので、入れておく。中身は素の JS で、機械に依らない。

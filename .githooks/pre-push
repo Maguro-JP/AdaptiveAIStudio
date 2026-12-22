@@ -18,16 +18,26 @@
 #
 # wip/ は自分の作業を置くだけのブランチで、誰も取り込まない（CI も回らない）。
 # **止める理由が無い。**ただし黙って通さない。確かめていないと言う。
+#
+# ■ 引き継ぎと連絡の専用のブランチ（claude/handoff-talk）も、確かめずに通す
+#
+# handoff-talk のスキルは、引き継ぎと連絡の文書だけを、作業のワークツリーとは別にこのブランチへ送る。
+# ここが「文書だけの push」として毎回止め、引き継ぎが外に出ないままだった（2026-12-12 から）。
+# 文書だけの判定を抜けても、数分の確かめの間にスキルの待ち時間（30 秒）が切れる。
+# main に取り込まれず、CI も起きないので、wip/ と同じで止める理由が無い。
+# 名前は一つに決め打ちし、前方一致で見ない（似た名前の作業のブランチまで、確かめずに出てしまう）。
 set -e
 
 pushing_wip=1
+pushing_talk=1
 # 押す ref を一つでも見たか。見ていないのに pushing_wip=1 のままだと「wip/ のブランチなので」と取り違える
 # （non-fast-forward で断られた push では、ref が一行も渡らない）
 saw_ref=0
 AAS_PUSH_RANGE=''
+AAS_PUSH_NEW=''
 AAS_PUSH_SENDING=''
 AAS_PUSH_CARRIES=0
-# main と同じツリーかを見るための、押すブランチの sha と、ブランチ以外が混ざったか。
+# 外に既に在るツリーと同じかを見るための、押すブランチの「押す sha:押す先に今在る sha」と、ブランチ以外が混ざったか。
 AAS_PUSH_BRANCH_SHAS=''
 AAS_PUSH_OTHER=0
 while read -r _local_ref local_sha remote_ref remote_sha; do
@@ -36,6 +46,11 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
   case "$remote_ref" in
     refs/heads/wip/*) ;;
     *) pushing_wip=0 ;;
+  esac
+  # ref の全体で見る。同じ名前のタグ（refs/tags/）は、ここに当たらない
+  case "$remote_ref" in
+    refs/heads/claude/handoff-talk) ;;
+    *) pushing_talk=0 ;;
   esac
   # 突き合わせる相手は、ブランチを押すときの sha だけ。タグの sha は commit では
   # ないので、HEAD と比べると `v*` のタグで release を出す道が塞がる。
@@ -53,7 +68,7 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in
     *[!0]*)
       case "$_local_ref $remote_ref" in
-        'refs/heads/'*' refs/heads/'*) AAS_PUSH_BRANCH_SHAS="$AAS_PUSH_BRANCH_SHAS $local_sha" ;;
+        'refs/heads/'*' refs/heads/'*) AAS_PUSH_BRANCH_SHAS="$AAS_PUSH_BRANCH_SHAS $local_sha:$remote_sha" ;;
         *) AAS_PUSH_OTHER=1 ;;
       esac
       ;;
@@ -62,11 +77,17 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in
     *[!0]*) AAS_PUSH_CARRIES=1 ;;
   esac
-  # ブランチを消す push（local_sha が全部 0）と、remote にまだ無いブランチは見ない。
+  # ブランチを消す push（local_sha が全部 0）は見ない。remote にまだ無いブランチは、範囲が
+  # 決められないので sha だけを溜める（main との分かれ目は、判定の側で取る）。
   case "$local_sha$remote_sha" in
     *[!0]*)
       case "$remote_sha" in
         *[!0]*) AAS_PUSH_RANGE="$AAS_PUSH_RANGE $remote_sha..$local_sha" ;;
+        *)
+          case "$remote_ref" in
+            refs/heads/*) AAS_PUSH_NEW="$AAS_PUSH_NEW $local_sha" ;;
+          esac
+          ;;
       esac
       ;;
   esac
@@ -83,6 +104,12 @@ if [ "$pushing_wip" = "1" ]; then
   exit 0
 fi
 
+if [ "$pushing_talk" = "1" ]; then
+  echo "== 引き継ぎと連絡の専用のブランチ（claude/handoff-talk）なので、確かめずに通します"
+  echo "   main には取り込まれないブランチです。送る中身は確かめていません。"
+  exit 0
+fi
+
 # git がフックへ渡す env を、確かめへ持ち込まない。
 #
 # git は pre-push に GIT_DIR・GIT_INDEX_FILE などを渡す。継いだまま試験を
@@ -92,11 +119,13 @@ fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_QUARANTINE_PATH
 unset GIT_REFLOG_ACTION GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
-# 押すツリーが、外に既に在る main と同じなら、確かめを飛ばす（scripts/same-as-main.mjs）。
+# 押すツリーが、外に既に在る main か、押す先に今在るコミットと同じなら、確かめを飛ばす（scripts/same-as-main.mjs）。
 #
 # マージの後に作業のブランチを main へ合わせ直す push は、外に新しいものを何も出さない。
 # それでも 12 分の確かめを回していた。出るものが無いなら、確かめるものも無い。
-# 飛ばすのは「押すものが全部ブランチで、ツリーが全部 main と同じ」ときだけ。
+# squash マージのあと、まだ main に入っていないコミットを main の上に載せ直して押す形も同じで、
+# 押す先のブランチに同じツリーが既に在り、変わるのは履歴だけ。
+# 飛ばすのは「押すものが全部ブランチで、ツリーが全部、main か押す先と同じ」ときだけ。
 #
 # **文書だけの push を止める判断より前に置く。**main と同じツリーなら外に新しいものは出ず、
 # 開いている PR も起きない。後に置くと、main に文書だけの更新（スキルの更新など）が入った後の
@@ -122,8 +151,13 @@ fi
 #
 # 押す範囲は、上で読んだ remote_ref/local_sha から出す。remote にまだ
 # ブランチが無い（_remote_sha が全部 0）ときは、範囲が決められないので見ない。
-if [ -n "$AAS_PUSH_RANGE" ]; then
-  reason=$(node scripts/docs-only-check.mjs $AAS_PUSH_RANGE) || {
+#
+# 逆の形（コードを、CI を飛ばす合図の付いた先頭で押す）も、同じ所で止める。GitHub は先頭の
+# コミットに合図が在ると回を起こさないので、コードが確かめられないまま PR に載る（2026-12-14 に載った）。
+# こちらは remote にまだ無いブランチでも見る。その先頭で PR を開いた回も起きないため。
+if [ -n "$AAS_PUSH_RANGE$AAS_PUSH_NEW" ]; then
+  # shellcheck disable=SC2086
+  reason=$(node scripts/docs-only-check.mjs "${1:-origin}" $AAS_PUSH_RANGE $AAS_PUSH_NEW) || {
     echo "$reason"
     exit 1
   }

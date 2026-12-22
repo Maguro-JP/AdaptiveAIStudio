@@ -111,7 +111,7 @@ export class IdeaService {
       if (state.themes.added.length >= MAX_THEMES) throw new IdeasError(`足せる語は ${MAX_THEMES} 個までです。使わない語を外してください`);
       state.themes.added.push(term);
     }
-    await this.#store.save();
+    await this.#save();
     return term;
   }
 
@@ -121,7 +121,7 @@ export class IdeaService {
     if (!term) throw new IdeasError('外す語が空です');
     const state = await this.#store.state();
     if (!state.themes.removed.includes(term)) state.themes.removed = [...state.themes.removed, term].slice(-MAX_THEMES);
-    await this.#store.save();
+    await this.#save();
     return term;
   }
 
@@ -130,7 +130,7 @@ export class IdeaService {
     const term = raw.normalize('NFKC').trim();
     const state = await this.#store.state();
     state.themes.removed = state.themes.removed.filter((t) => t !== term);
-    await this.#store.save();
+    await this.#save();
     return term;
   }
 
@@ -179,7 +179,7 @@ export class IdeaService {
     if (spark) seeds[0] = spark.seed;
     const cards = seeds.map((seed) => this.#keep(state, seed, []));
     if (spark) cards[0]!.source = spark.source;
-    await this.#store.save();
+    await this.#save();
     return cards.map((c) => this.#toCard(c));
   }
 
@@ -222,7 +222,7 @@ export class IdeaService {
       if (!seen.has(signatureOf(picked)) && picked.templateId !== parent.templateId) break;
     }
     const card = this.#keep(state, picked!, [parent.id]);
-    await this.#store.save();
+    await this.#save();
     return this.#toCard(card);
   }
 
@@ -262,7 +262,7 @@ export class IdeaService {
       if (!seen.has(signatureOf(picked))) break;
     }
     const card = this.#keep(state, picked!, [a.id, b.id]);
-    await this.#store.save();
+    await this.#save();
     return this.#toCard(card);
   }
 
@@ -292,7 +292,7 @@ export class IdeaService {
         // 出した札の一覧に無ければ戻す（残したあとで古くなって落ちた札を、やめた直後に戻せるように）
         if (!state.recent.some((c) => c.id === id)) state.recent = [...state.recent, card].slice(-MAX_RECENT);
       }
-      await this.#store.save();
+      await this.#save();
     }
     const weights = card.terms.filter(([pool]) => !IGNORED_POOLS.has(pool))
       .map(([pool, term]) => ({ pool, term, weight: state.weights[pool]?.[term] ?? 1 }));
@@ -315,7 +315,7 @@ export class IdeaService {
     state.nextId += 1;
     state.threads = [...state.threads, thread].slice(-MAX_THREADS);
     const cards = this.#spread(state, thread, undefined, PLANT_COUNT, opts);
-    await this.#store.save();
+    await this.#save();
     return { thread: this.#toThread(thread), cards: cards.map((c) => this.#toCard(c)) };
   }
 
@@ -337,7 +337,7 @@ export class IdeaService {
       thread.updatedAt = this.#now();
     }
     const cards = this.#spread(state, thread, thread.steps.at(-1), GROW_COUNT, opts);
-    await this.#store.save();
+    await this.#save();
     return { thread: this.#toThread(thread), cards: cards.map((c) => this.#toCard(c)) };
   }
 
@@ -405,14 +405,14 @@ export class IdeaService {
       if (text) card.polished = text;
       else delete card.polished;
     }
-    await this.#store.save();
+    await this.#save();
   }
 
   async polishEnabled(): Promise<boolean> { return (await this.#store.state()).polish; }
   async setPolishEnabled(on: boolean): Promise<boolean> {
     const state = await this.#store.state();
     state.polish = on;
-    await this.#store.save();
+    await this.#save();
     return on;
   }
 
@@ -427,6 +427,14 @@ export class IdeaService {
   }
 
   /** 種を札にして、出した札の一覧に入れる（古いものから落とす）。 */
+  /** 蔵を書く。書けなければ IdeasError で言う（書けたように見せない。読めなかった蔵は上書きしない。帳簿の B-018）。 */
+  async #save(): Promise<void> {
+    if (await this.#store.save()) return;
+    throw new IdeasError(this.#store.unreadable
+      ? 'アイデアの蔵を読めなかったので、上書きせずに残しています。今の変更は残りません（ほかのソフトが掴んでいないか、権限を確かめてください）'
+      : 'アイデアの蔵に書けませんでした。今の変更は残りません（空き容量か権限を確かめてください）');
+  }
+
   #keep(state: IdeasState, seed: IdeaSeed, parents: string[]): StoredCard {
     const card: StoredCard = {
       id: `c${state.nextId}`, text: render(seed, this.#lexicon), tone: seed.tone, templateId: seed.templateId,

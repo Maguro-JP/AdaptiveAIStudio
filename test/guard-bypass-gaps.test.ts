@@ -183,3 +183,23 @@ describe('git の --output と、-- の無い git checkout を通した、守っ
     }
   });
 });
+
+describe('値を別の語で取る git の前の選択肢（帳簿の B-021、Issue #261 の 2026-12-15）', () => {
+  const ask = async (command: string) => {
+    const root = await tempDir('aas-guard-git-global-');
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
+      { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  };
+  test('**--work-tree・--git-dir・--namespace の値を飛ばしてから、守っているファイルの書き換えを照らす**', async () => {
+    for (const command of [
+      'git --work-tree . rm .env', 'git --git-dir .git restore .env', 'git --git-dir .git --work-tree . checkout -- .env',
+      'git --namespace x rm server.key', 'git --super-prefix sub/ mv .env other.env', 'git --config-env core.editor=EDITOR restore .env',
+    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+  });
+  test('同じ選択肢でも、守っていない先や読むだけの命令は止めない（対）', async () => {
+    for (const command of ['git --work-tree . rm out.txt', 'git --git-dir .git status', 'git --namespace x log']) {
+      assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
+    }
+  });
+});

@@ -162,7 +162,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-012 git diff・git log などの --output で、守っているファイル（.env など）へ書く形が protected-paths を素通りする
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み（#274）
 - 見つけた日: 2026-12-19 12:00
 - 知った所: Issue #261 の 2026-12-12-0920
 - Issue:
@@ -174,7 +174,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-013 -- の無い git checkout で、守っているファイル（.env など）を戻す形が protected-paths を素通りする
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み（#274）
 - 見つけた日: 2026-12-19 12:00
 - 知った所: Issue #261 の 2026-12-15-0920
 - Issue:
@@ -186,7 +186,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-014 アイデアの札で、蔵を開き直してから「残すのをやめる」と、出した札の一覧の写しに星が残り、残したままに戻る
 - 重さ: 軽い
-- 状態: 確認待ち
+- 状態: 修正済み（#274）
 - 見つけた日: 2026-12-19 12:00
 - 知った所: Issue #261 の 2026-12-17-0220
 - Issue:
@@ -195,3 +195,211 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット: このコミット（B-014 を確認待ちにしたコミット）
 - 修正版:
 - 直した日: 2026-12-19
+
+## B-015 counting.ts が chooseModel に hasGpu を渡さず、コメント（GPU 無しとして選ぶ・candidates からは引かない）と実装が食い違う
+- 重さ: 軽い
+- 状態: 修正済み
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-15・2026-12-16
+- Issue:
+- 症状: src/core/counting.ts は chooseModel(found, totalmem()) と呼ぶ。hasGpu が undefined なので「GPU 無しとして選ぶ」のコメントに反して載るもののうち大きい方（why: largest）を選ぶ。土台（server.ts の #modelToRead）は hasGpu・VRAM・速いメモリで選ぶので、別の GGUF の語彙で数えて「本物」と出しうる。また「候補（candidates）からは引かない」のコメントに反して candidates の .gguf を引き、土台（#candidateModel が先、runtime.model が後）と順も逆（本物と判定）
+- 再現の手順: 1GB と 4GB の 2 つで chooseModel(ms, 16e9) を呼ぶと big.gguf（largest）、hasGpu: false を渡すと small.gguf（2026-12-21 に node で確かめた）
+- 直したコミット: 4d98d48
+- 修正版:
+- 直した日: 2026-12-22 14:52
+- 担当: 担当 b-015（Agent、opus）（2026-12-22 14:31）
+
+## B-016 材料の無い札で、空の subject の札が保存される
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: 誤報と判定。service.ts の combineTwo の subject は 2 枚の札の material か concept_a から取る。templates.json の 18 の型はどれも material か concept_a を持ち、combine は material の無い型を材料の無いときだけ選び、概念の型は concept_a を埋めるので、保存された札は必ずどちらかを持つ
+- 再現の手順: combine を種 1〜2999、材料なし・材料ありの 5998 回で回し、material も concept_a も無い札は 0 件（2026-12-21 に node で確かめた）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-017 atomLink が rel を無視し、出典がずれる
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: 誤報と判定。src/extensions/ideas/feeds.ts の atomLink は rel を読み、rel が alternate（省略を含む）の link を先に返し、無いときだけ最初の link に戻る（f12b3eb から）
+- 再現の手順: test/ideas-feeds.test.ts の「Atom: rel が alternate（省略）の link を…」が rel="self" の後ろの link を採ることを確かめ、通る（2026-12-21）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-018 IdeaStore.save の失敗を IdeaService が無視し、残せていないのに残せたように見せる
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17-0220
+- Issue:
+- 症状: IdeaStore.save は、読めなかった蔵（上書きしない）と書けなかったときに false を返すが、IdeaService の 11 箇所はどれも戻り値を見ない。札を残す・テーマを足すが画面では成功し、次に開くと消えている（本物と判定）
+- 再現の手順: store.json をフォルダにして読めない蔵を作り、IdeaService.registerTheme を呼ぶと、直す前は成功で返る（test/ideas.test.ts の「蔵に書けないとき」）
+- 直したコミット: 83901b9
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-019 checkShape が roles・agent.allowedCommands・network.allowedHosts の形を見ない
+- 重さ: 軽い
+- 状態: 修正済み
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-12・2026-12-17
+- Issue:
+- 症状: src/config.ts の checkShape が roles・agent.allowedCommands・network.allowedHosts の形違いを ConfigBroken にしない。allowedCommands を文字列で書くと shell.ts の .map で TypeError（直せる形で断る作りから外れる）、allowedHosts を文字列で書くと network.ts の new Set が 1 字ずつの集合になり、どこへも繋がらない（本物と判定）
+- 再現の手順: parseConfigText に {"agent":{"allowedCommands":"npm"}}・{"network":{"allowedHosts":"example.com"}}・{"roles":{"id":"x"}} を渡すと、どれも断らずに通る（2026-12-21 に node で確かめた）
+- 直したコミット: 1441ad9
+- 修正版:
+- 直した日: 2026-12-22 14:52
+- 担当: 担当 b-019（Agent、opus）（2026-12-22 14:31）
+- 根拠: roles は対象から外した。docs/DECISIONS.md の 2026-10-05 の決定（形の違う roles は読まずに理由を言い、起動は止めない）の通りに動いていて、{"roles":{"id":"x"}} は「roles: 並びではないので読みませんでした」と言って読み込む（担当が動かして確かめた。試験は test/roles-core-gaps.test.ts）
+
+## B-020 自己検証ループ（verify.ts）が承認なしで作業場のテストのコマンドを動かす
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-17
+- Issue:
+- 症状: 対象外と判定。README の「自己検証ループ」に、作業が終わるとテストを流し、通るまで直させることが既定（agent.verify.enabled: true）として書いてあり、enabled: false で切れる仕様。報告した側も「検証ループ自体は README 明記の仕様」と添えている
+- 再現の手順: README.md の「自己検証ループ」の節と、src/core/session.ts の verifyCommand（設定の command、無ければ先読みの check か test）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-021 gitWriteTargets が前に付く選択肢のうち -C・-c の値しか飛ばさず、git --work-tree . rm .env などが protected-paths を素通りする
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-15
+- Issue:
+- 症状: src/harness/builtin-rules.ts の gitWriteTargets が --git-dir・--work-tree・--namespace・--super-prefix・--config-env の値（次の語）をサブコマンドと読み、守っているファイルの書き換えを照らさない。git 2.43.0 で git --work-tree . rm .env が .env を消し、git --git-dir .git restore .env が戻すことを確かめた（本物と判定）
+- 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git --work-tree . rm .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「値を別の語で取る git の前の選択肢」）
+- 直したコミット: cd897f5
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-022 配る形（bundle）に checks/ が入らず、配る形の試験が checks/code.json の ENOENT で落ちる
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の CI #561・#564 の見張り
+- Issue:
+- 症状: scripts/bundle.mjs の PAYLOAD に checks が無い。test/ の 10 のファイル（code-checks・phone-checks・work-checks など）が checks/*.json・*.ids を読むので、npm run check:bundle と CI の bundle / Windows で ENOENT になる（本物と判定）
+- 再現の手順: test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる」が、直す前は checks を挙げて落ちる
+- 直したコミット: 1050eaf
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-023 CHANGELOG.md が無い
+- 重さ: 軽い
+- 状態: 対象外
+- 見つけた日: 2026-12-21 09:15
+- 知った所: Issue #261 の 2026-12-12 から
+- Issue:
+- 症状: 対象外と判定。動きの不具合ではない。リポジトリのコード・scripts・.github・docs のどこも CHANGELOG.md を読まず、求めてもいない（2026-12-21 に grep で確かめた）。置くかは利用者が決めること
+- 再現の手順: ls CHANGELOG* が無く、grep -rl CHANGELOG docs README.md scripts .github が 0 件
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-024 pre-push が、引き継ぎと連絡のブランチ（claude/handoff-talk）への push を文書だけの push として止め、引き継ぎが外に出ない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（毎ターンの「引き継ぎ: push できない」の原因を調べた）
+- Issue: #276
+- 症状: .githooks/pre-push が、押す先が claude/handoff-talk だけの push も、作業ブランチと同じに扱っていた。文書だけの判定を抜けても、数分の確かめの間にスキルの待ち時間が切れる。2026-12-12 から続いていた
+- 再現の手順: git push --dry-run origin refs/handoff-talk/local:refs/heads/claude/handoff-talk を打つと、pre-push が「文書だけの push です」で止める（2026-12-22 に出力で確かめた）
+- 直したコミット: 55b2b53
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-025 CI を飛ばす合図の付いた先頭でコードを押しても push の手前で止まらず、PR の CI が起きないままコードが PR に載る
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（PR #271 でチェックが 0 件だった原因を調べた）
+- Issue: #277
+- 症状: GitHub は、先頭のコミットのメッセージに合図が在ると、push の回も pull_request の回も起こさない。pre-push は、文書だけの push に合図が無い形だけを止めていて、逆の形を見ていなかった
+- 再現の手順: コードのコミットの後ろに [skip ci] の付いた文書のコミットを積んで push し、その先頭で PR を開くと、チェックが 0 件になる（2026-12-14 の PR #271 で起きた）
+- 直したコミット: e30c106
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-026 squash マージのあと、済んだコミットが作業ブランチに残り続け、PR の前の確かめが古いコミットメッセージを拾って PR を作れない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（PR を作れない原因を調べた）
+- Issue: #278
+- 症状: 同じ名前のまま載せ直す push（force push）が自動の権限の判定に断られる所に、リモートを書き換えずに載せ直す道が無かった。2026-12-06 に main を取り込んで進めた結果、190 コミット先なのに中身の差は 10 ファイルだけになっていた
+- 再現の手順: squash マージのあとに git merge origin/main で進めると、git log origin/main..HEAD に済んだコミットが残る。precheck の commit messages が古いメッセージで落ち、pr_gate が PR の作成を止める（2026-12-21 から）
+- 直したコミット: 6068b01
+- 修正版:
+- 直した日: 2026-12-22 14:52
+
+## B-027 doctor の「読むモデル」と local-ready が chooseModel に速いメモリの計画（fast）を渡さず、画面と違うモデルを選びうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #279
+- 症状: doctor の「読むモデル」と local-ready が chooseModel に速いメモリの計画（fast）を渡さず、画面と違うモデルを選びうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/cli/doctor.ts、src/runtime/local-ready.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-028 server.ts の #modelToRead は fast を常に渡し、#readyToThink は名前の指定が無いときだけ渡すので、指定したモデルが手元に無いときに選ぶモデルがずれうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #280
+- 症状: server.ts の #modelToRead は fast を常に渡し、#readyToThink は名前の指定が無いときだけ渡すので、指定したモデルが手元に無いときに選ぶモデルがずれうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/ui/server.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-029 counting.ts が join(dir, file) で GGUF を開くので、前の保存先だけに在るモデルは数え方が見積もりに落ちうる（modelPath を使っていない）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #281
+- 症状: counting.ts が join(dir, file) で GGUF を開くので、前の保存先だけに在るモデルは数え方が見積もりに落ちうる（modelPath を使っていない）
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/core/counting.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-030 src/ui/state.ts と src/core/team-setup.ts の RoleRegistry に onLog が渡っておらず、形の違う roles を読まなかった理由が出ないことがありうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:36
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #282
+- 症状: src/ui/state.ts と src/core/team-setup.ts の RoleRegistry に onLog が渡っておらず、形の違う roles を読まなかった理由が出ないことがありうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/ui/state.ts:107、src/core/team-setup.ts:140）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-031 保存先に /dev/null を渡すと、書き換えの保存が /dev/null を普通のファイルに置き換える（root で動かしたとき）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-22 15:14
+- 知った所: 2026-12-22 の開発（precheck の試験 3 本が、裏でだけ落ちた原因を調べた）
+- Issue: #283
+- 症状: 置き換わったあとは、> /dev/null の出力がファイルに残る。git の設定の置き場に /dev/null を渡す試験（bug-first/test_bugs.py、content-audit/test_push_msg_gate.py、skill-sync/test_stale_branch.py）が、その中身を設定として読んで落ちる。/dev/null は mknod で戻した。src/runtime/machine.ts の MachineCache も、同じ形（一時ファイルを書いて rename）で保存する
+- 再現の手順: root で node の試験を回す。test/autopilot.test.ts と test/efficiency.test.ts は new MetricsStore('/dev/null') を使い、save が src/core/journal-file.ts の saveMerged（一時ファイルを書いて rename）を通ると、/dev/null が普通のファイルになる。2026-12-22 15:02 JST に起き、stat の birth と、ls -l の -rw-r--r-- で確かめた
+- 直したコミット: 7e29f08
+- 修正版:
+- 直した日: 2026-12-22 15:41
+- 担当: 担当 null-device（Workflow、opus）（2026-12-22 15:15）

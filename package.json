@@ -29,6 +29,8 @@
     "bench": "node --experimental-strip-types --no-warnings scripts/bench.mjs",
     "bench-edit": "node --experimental-strip-types --no-warnings scripts/bench-edit.mjs",
     "handoff": "node scripts/handoff.mjs",
+    "pr-flow": "node scripts/pr-flow.mjs",
+    "realign": "node scripts/realign.mjs",
     "shot": "node scripts/shot.mjs"
   },
   "devDependencies": {

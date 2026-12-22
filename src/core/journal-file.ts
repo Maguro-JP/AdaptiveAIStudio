@@ -10,8 +10,11 @@
  * - 読めない: 空で始めるが、**保存の前に読み直す**。読めたら、その間に増えた分を上に足して書く。
  *   まだ読めなければ書かない。
  * - 書く: 一時ファイルに書いてから名前を付け替える。同じファイルへは一列に並べる。
+ * - 保存先が普通のファイルでない: 付け替えない（`wayToSave`）。読む側も脇へ移さず、「無い」と同じに扱う
+ *   （ディレクトリだけは「読めない」）。
  */
-import { readFile, writeFile, rename, copyFile, unlink } from 'node:fs/promises';
+import { readFile, writeFile, rename, copyFile, unlink, lstat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
 import { inOrder } from './in-order.ts';
 import { withFileLock } from './file-lock.ts';
 
@@ -25,13 +28,39 @@ export interface JournalOps {
   /** 試験では、読む・脇へ移すを別のものにする。 */
   read?: (path: string) => Promise<string>;
   setAside?: (path: string) => Promise<boolean>;
-  /** 一時ファイルへ書く。 */
+  /** 一時ファイルへ書く。保存先が文字デバイスのときは、保存先へそのまま書く。 */
   write?: (tmp: string, text: string) => Promise<void>;
   /** 一時ファイルを付け替える。 */
   rename?: (from: string, to: string) => Promise<void>;
 }
 
+/**
+ * 保存先への書き方。
+ * - `replace`: 一時ファイルに書いてから名前を付け替える（まだ無い・普通のファイル・シンボリックリンク）。
+ * - `direct`: そのまま書く（文字デバイス。捨てる先として渡される `/dev/null` など）。
+ * - `refuse`: 書かない（ディレクトリ・FIFO・ソケット・ブロックデバイス）。
+ *
+ * root で動かすと、付け替えは `/dev/null` も普通のファイルに置き換え、その機械のほかのプログラムまで動かなくした。
+ */
+export type SaveWay = 'replace' | 'direct' | 'refuse';
+
+export function wayToSave(at: Pick<Stats, 'isFile' | 'isSymbolicLink' | 'isCharacterDevice'> | undefined): SaveWay {
+  if (at === undefined || at.isFile() || at.isSymbolicLink()) return 'replace';
+  return at.isCharacterDevice() ? 'direct' : 'refuse';
+}
+
+/** 保存先の種類を見る。リンクは辿らない。 */
+const kindAt = (path: string): Promise<Stats | undefined> => lstat(path).catch(() => undefined); // no-fake: ignore（見られないときは、続く読み書きの失敗が「読めない」「書けなかった」と返す）
+
+/** 保存先を見て、書き方を決める。見られないときは `replace`（書けない理由は、書くときの失敗で分かる）。 */
+export async function wayToSaveAt(path: string): Promise<SaveWay> {
+  return wayToSave(await kindAt(path));
+}
+
 export async function readJournal(path: string, ops: JournalOps = {}): Promise<JournalRead> {
+  // 読む前に種類を見る。FIFO は、書き手がいないと読みが待ち続ける。ディレクトリは読むと EISDIR になり、「読めない」と返る
+  const at = await kindAt(path);
+  if (wayToSave(at) === 'refuse' && !at?.isDirectory()) return { kind: 'missing' };
   const read = ops.read ?? ((p: string) => readFile(p, 'utf8'));
   let text: string;
   for (let tries = 0; ; tries++) {
@@ -48,6 +77,9 @@ export async function readJournal(path: string, ops: JournalOps = {}): Promise<J
   try {
     return { kind: 'value', value: JSON.parse(text.replace(/^﻿/, '')) };
   } catch {
+    // 文字デバイス（`/dev/null`）は、読むと空なので JSON にならない。壊れた記録ではないので、脇へ移さない。
+    // 読んでいる間に FIFO などへ替わっていたときも、動かさない
+    if (await wayToSaveAt(path) !== 'replace') return { kind: 'missing' };
     return await (ops.setAside ?? setAside)(path) ? { kind: 'missing', broken: true } : { kind: 'unreadable' };
   }
 }
@@ -126,7 +158,7 @@ export function saveMerged(
   target: object, path: string, text: () => string,
   rebase: (value: unknown, base: unknown) => void, ops: JournalOps = {},
 ): Promise<boolean> {
-  return inOrder(path, () => withFileLock(path, async () => {
+  const save = async (): Promise<boolean> => {
     const r = await readJournal(path, ops);
     if (r.kind === 'unreadable') return false;
     const seen = lastSeen.get(target);
@@ -141,11 +173,21 @@ export function saveMerged(
     if (!await replaceWhole(path, out, ops)) return false;
     remember(target, path, JSON.parse(out));
     return true;
-  }).catch(() => false));
+  };
+  // 文字デバイスには守る中身が無いので、錠を取らない（`/dev` に錠のファイルを作らない。root でなければ作れずに失敗する）
+  return inOrder(path, () => wayToSaveAt(path)
+    .then((way) => (way === 'direct' ? save() : withFileLock(path, save)))
+    .catch(() => false)); // no-fake: ignore（失敗は false で呼び元に返す。握りつぶさない）
 }
 
-/** 一時ファイルに書いてから名前を付け替える。並びは呼ぶ側が決める。 */
+/** 一時ファイルに書いてから名前を付け替える（普通のファイルでない保存先は `wayToSave` のとおり）。並びは呼ぶ側が決める。 */
 async function replaceWhole(path: string, text: string, ops: JournalOps): Promise<boolean> {
+  const way = await wayToSaveAt(path);
+  if (way === 'refuse') return false;
+  if (way === 'direct') {
+    // ディスクへの書き切り（flush）は頼まない。文字デバイスは受け付けずに EINVAL を返す
+    try { await (ops.write ?? ((t: string, x: string) => writeFile(t, x, 'utf8')))(path, text); return true; } catch { return false; }
+  }
   const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`; // 同じプロセスで並んで呼ばれても名前をぶつけない
   try {
     // 名前を付け替える前に、中身をディスクへ書き切る（付け替えだけが残り、電源が落ちた後に空や 0 で埋まったファイルになるのを避ける）
