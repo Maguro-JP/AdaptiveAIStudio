@@ -1,0 +1,428 @@
+/**
+ * squash マージのあとの作業ブランチを、`<remote>/main` の上に載せ直す。
+ *
+ * squash でマージすると、作業ブランチには「中身は main に入ったのに、main からは辿れないコミット」が残る。
+ * そのまま main を取り込み続けると、PR の前の確かめ（origin/main..HEAD のメッセージ）が済んだコミットを毎回拾い、
+ * 同じファイルが取り込みのたびに衝突する。190 コミット先なのに、中身の差は 10 ファイルだけ、になっていた。
+ *
+ * 守ること:
+ *   ・既定は、何をするかを言うだけ。変えるのは `--apply` のときだけ
+ *   ・載せ直したツリーが、元の HEAD のツリーと少しでも違えば、何も変えない
+ *   ・作業のツリーと index には触らない（ツリーが同じなので、ブランチの指す先だけを変えれば済む）
+ *   ・元の先頭を refs/realign/backup/ に残す（refs/heads の外なので、ブランチの一覧に出ず、push もされない）
+ *   ・push も fetch もしない。貼れる push のコマンドを出すだけ
+ *
+ * `--apply` なしでも、載せ直しの結果のオブジェクト（どこからも指されない）は .git の中に出来る。git gc が片づける。
+ *
+ * 終了コード: 0 = 揃っている・付け替えた・付け替えられる、2 = 止まった（何も変えていない）
+ */
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { isMain } from './is-main.mjs';
+
+/** 境を探して HEAD から辿る数の上限。 */
+export const WALK_LIMIT = 200;
+
+/** 止まったときの終了コード。何も変えていない。 */
+export const STOP_EXIT = 2;
+
+/** `git merge-tree --write-tree` は 2.38 から在るが、`--merge-base` は 2.40 で入った。 */
+export const NEEDS_GIT = [2, 40];
+
+/** 付け替えたあとに戻せなかった合図。このときだけは「何も変えていません」と言わない。 */
+const RESTORE_FAILED = 'restore-failed';
+
+const USAGE = [
+  '使い方: node scripts/realign.mjs [--apply] [--remote <名前>] [--keep <並び> | --squash (-m <題> | -F <ファイル>)]',
+  '  --apply   付け替える（付けなければ、何をするかを言うだけ）',
+  '  --remote  比べる相手（既定は origin。fetch はしない）',
+  '  --keep    載せ直すコミット。A..B か、sha をカンマで並べた形（載せる順）',
+  '  --squash  HEAD のツリーを 1 本のコミットにまとめる（main を取り込み済みのとき）',
+].join('\n');
+
+/** 何も変えずに止まる合図。`reason` は処理の分岐に使う符丁、`message` は人に見せる文。 */
+export class Stop extends Error {
+  /** @param {string} reason @param {string} message */
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+/**
+ * 引数を読む。読めなければ Stop を投げる。
+ *
+ * @param {readonly string[]} argv
+ * @returns {{ apply: boolean, remote: string, keep?: string, squash: boolean, title?: string, file?: string, help: boolean }}
+ */
+export function parseArgs(argv) {
+  const opts = { apply: false, remote: 'origin', squash: false, help: false };
+  const values = { '--remote': 'remote', '--keep': 'keep', '-m': 'title', '-F': 'file' };
+  const bad = (why) => new Stop('usage', `${why}\n${USAGE}`);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--apply') opts.apply = true;
+    else if (arg === '--squash') opts.squash = true;
+    else if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (Object.hasOwn(values, arg)) {
+      const value = argv[++i];
+      if (!value || (arg !== '-m' && value.startsWith('-'))) throw bad(`${arg} に値がありません。`);
+      opts[values[arg]] = value;
+    } else throw bad(`${arg} は知らない引数です。`);
+  }
+  if (opts.squash && opts.keep) throw bad('--keep と --squash は一緒に使えません。');
+  if (!opts.squash && (opts.title || opts.file)) throw bad('-m と -F は --squash と一緒に使います。');
+  if (opts.title && opts.file) throw bad('-m と -F はどちらか一つにしてください。');
+  return opts;
+}
+
+/**
+ * 載せ直す並びを自動で決める。
+ *
+ * @param {readonly { sha: string, tree: string, parents: readonly string[] }[]} chain
+ *   HEAD から first-parent で辿った並び（新しい順、HEAD を含む）
+ * @param {{ sha: string, tree: string }} main
+ * @returns {{ picks: string[] } | { reason: 'no-boundary' | 'merge-between' }} picks は古い順
+ */
+export function autoPicks(chain, main) {
+  const at = chain.findIndex((c) => c.sha === main.sha || c.tree === main.tree);
+  if (at < 0) return { reason: 'no-boundary' };
+  const above = chain.slice(0, at);
+  if (above.some((c) => c.parents.length > 1)) return { reason: 'merge-between' };
+  return { picks: above.map((c) => c.sha).reverse() };
+}
+
+/**
+ * 何をするかを決める。git は呼ばない。
+ *
+ * @param {{
+ *   dirty: readonly string[],
+ *   branch: string | undefined,
+ *   head: { sha: string, tree: string },
+ *   main: { sha: string, tree: string } | undefined,
+ *   chain: readonly { sha: string, tree: string, parents: readonly string[] }[],
+ *   mainIsAncestor: boolean,
+ *   keep?: readonly { sha: string, parents: readonly string[] }[],
+ *   squash: boolean,
+ *   hasTitle: boolean,
+ * }} state
+ *   dirty   追跡されているファイルと index の変更（git status --porcelain の行）
+ *   branch  HEAD が指すブランチ。detached なら undefined
+ *   keep    --keep で渡された並び（載せる順）。渡されていなければ undefined
+ * @returns {{ action: 'stop', reason: string } | { action: 'aligned' } | { action: 'relink' }
+ *   | { action: 'replay', picks: string[] } | { action: 'squash' }}
+ */
+export function decide(state) {
+  const { dirty, branch, head, main, chain, mainIsAncestor, keep, squash, hasTitle } = state;
+  const stop = (reason) => ({ action: 'stop', reason });
+  if (dirty.length > 0) return stop('dirty');
+  if (!branch) return stop('detached');
+  if (branch === 'main') return stop('on-main');
+  if (!main) return stop('no-main');
+  if (head.sha === main.sha) return { action: 'aligned' };
+  if (head.tree === main.tree) return { action: 'relink' };
+  if (squash) {
+    if (!mainIsAncestor) return stop('not-merged');
+    return hasTitle ? { action: 'squash' } : stop('no-title');
+  }
+  if (keep) {
+    if (keep.length === 0) return stop('keep-empty');
+    // マージと、親の無いコミットは、親との差を一つに決められない
+    if (keep.some((c) => c.parents.length !== 1)) return stop('keep-merge');
+    return { action: 'replay', picks: keep.map((c) => c.sha) };
+  }
+  const auto = autoPicks(chain, main);
+  return 'reason' in auto ? stop(auto.reason) : { action: 'replay', picks: auto.picks };
+}
+
+/** 止まった理由を、人に見せる文にする。 */
+export function stopMessage(reason, { remote = 'origin', dirty = [] } = {}) {
+  const choose = '--keep で並びを渡すか、--squash を使ってください。';
+  const table = {
+    dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
+    detached: 'HEAD がブランチを指していません。付け替えるブランチに切り替えてください。',
+    'on-main': '今のブランチが main です。作業ブランチに切り替えてください。',
+    'no-main': `${remote}/main が手元に在りません。git fetch ${remote} main で取ってきてください。`,
+    'not-merged': `${remote}/main をまだ取り込んでいないので、--squash では main の変更を巻き戻してしまいます。先に ${remote}/main をマージしてください。`,
+    'no-title': '--squash には、-m <題> か -F <ファイル> が要ります。',
+    'keep-empty': '--keep の並びに、載せ直すコミットが在りません。',
+    'keep-merge': '--keep の並びに、マージコミットか、親の無いコミットが在ります。普通のコミットだけを渡してください。',
+    'no-boundary': `${remote}/main と同じツリーのコミットが、HEAD から ${WALK_LIMIT} コミットの中に見つかりません。${choose}`,
+    'merge-between': `まだ main に入っていないコミットの間に、マージコミットが在ります。${choose}`,
+  };
+  return table[reason];
+}
+
+/** `git version` の出力が、要る版を満たしているか。読めなければ満たしていない側に倒す。 */
+export function gitIsEnough(text) {
+  const m = /(\d+)\.(\d+)/.exec(text);
+  if (!m) return false;
+  const [major, minor] = [Number(m[1]), Number(m[2])];
+  return major > NEEDS_GIT[0] || (major === NEEDS_GIT[0] && minor >= NEEDS_GIT[1]);
+}
+
+/** 元の先頭を残す参照の名前。時刻は渡してもらう。 */
+export function backupRef(now, sha) {
+  const [day, time] = now.toISOString().split('T');
+  return `refs/realign/backup/${day.replaceAll('-', '')}-${time.slice(0, 8).replaceAll(':', '')}-${sha.slice(0, 7)}`;
+}
+
+/** シェルに貼っても崩れない形にする。ブランチの名前には `;` や `$` も使える。 */
+function quoted(word) {
+  return /^[\w./:=-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+/** 貼れる push のコマンド。remoteSha は手元の refs/remotes/<remote>/<ブランチ>（無ければ undefined）。 */
+export function pushCommand({ remote, branch, remoteSha }) {
+  return remoteSha
+    ? `git push ${quoted(`--force-with-lease=${branch}:${remoteSha}`)} ${quoted(remote)} ${quoted(branch)}`
+    : `git push -u ${quoted(remote)} ${quoted(branch)}`;
+}
+
+/** エポック秒を、日本時間の「2026-12-22 09:05 JST」にする。 */
+export function jst(seconds) {
+  return `${new Date((seconds + 9 * 3600) * 1000).toISOString().slice(0, 16).replace('T', ' ')} JST`;
+}
+
+/** 付け替えの結果（または予定）を、人が読む行にする。 */
+export function report({ apply, remote, branch, oldSha, newSha, main, count, dropped, squash, backup, remoteSha }) {
+  const short = (sha) => sha.slice(0, 7);
+  // 載せ直したコミットの sha は committer の時刻で変わる。付け替えていないうちは、後で違う値になるものを言わない
+  const to = apply || newSha === main.sha ? short(newSha) : `${remote}/main の上の新しいコミット（sha は付け替えたときに決まります）`;
+  const works = squash ? '1 本にまとめたコミットを載せ' : `${count} コミットを載せ、${dropped} コミットを落とし`;
+  const done = apply ? 'ました' : 'ます';
+  const commits = count + dropped === 0
+    ? `載せるコミットは在りません（中身は全部 ${remote}/main に入っています）`
+    : `${remote}/main の上に ${works}${done}${dropped > 0 ? '（落とすのは、もう main に入っている変更です）' : ''}`;
+  return [
+    apply ? `${branch} を付け替えました。` : `${branch} は、こうなります（まだ何も変えていません）。`,
+    `  先頭: ${short(oldSha)} → ${to}`,
+    `  コミット: ${commits}`,
+    `  比べた ${remote}/main: ${short(main.sha)}（${jst(main.time)} のコミット。古ければ git fetch ${remote} main のあとにやり直してください）`,
+    '  ツリー: 元の先頭と同じです（ファイルの中身は変わりません）',
+    `  元の先頭のスナップショット: ${backup}`,
+    `  戻し方: git reset --hard ${backup}`,
+    `  push: ${pushCommand({ remote, branch, remoteSha })}`,
+    ...(apply ? [] : ['変えるには --apply を付けてください。']),
+  ];
+}
+
+// ---- ここから下は git を呼ぶ ----
+
+/**
+ * git を呼ぶ口を作る。落ちたら Stop を投げる。`ok` に入れた終了コードは、落ちたことにしない。
+ *
+ * @param {string} cwd
+ */
+function gitIn(cwd) {
+  return (args, { input, env, ok = [0] } = {}) => {
+    const r = spawnSync('git', args, {
+      cwd, input, env: { ...process.env, ...env }, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
+    });
+    if (r.error) throw new Stop('git-failed', `git を起こせませんでした: ${r.error.message}`);
+    if (!ok.includes(r.status)) {
+      throw new Stop('git-failed', `git ${args[0]} が失敗しました: ${r.stderr.toString('utf8').trim() || `終了コード ${r.status}`}`);
+    }
+    return { status: r.status, raw: r.stdout, text: r.stdout.toString('utf8').trim() };
+  };
+}
+
+/** @typedef {ReturnType<typeof gitIn>} Git */
+
+/** 参照の指すコミット。無ければ undefined。 @param {Git} git @param {string} rev */
+function commitOf(git, rev) {
+  return git(['rev-parse', '--verify', '-q', '--end-of-options', `${rev}^{commit}`], { ok: [0, 1, 128] }).text || undefined;
+}
+
+/** rev-list でコミットの sha・ツリー・親を読む。git log は利用者の設定で形が変わるので使わない。 */
+function readCommits(git, args) {
+  return git(['rev-list', '--format=%H %T %P', ...args]).text.split('\n')
+    .filter((l) => l && !l.startsWith('commit '))
+    .map((l) => {
+      const [sha, tree, ...parents] = l.trim().split(' ');
+      return { sha, tree, parents };
+    });
+}
+
+/** 追跡されているファイルと index の変更。`--no-optional-locks` は、見るだけで index を書き直させないため。 */
+function dirtyLines(git) {
+  return git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']).raw.toString('utf8')
+    .split('\n').filter(Boolean);
+}
+
+/** --keep の値を、載せる順のコミットにする。 */
+function readKeep(git, value) {
+  const unreadable = (rev) => new Stop('keep-unreadable', `--keep の ${rev} をコミットとして読めません。`);
+  if (value.includes('...')) throw unreadable(value);
+  if (value.includes('..')) {
+    const [from, to] = value.split('..').map((r) => commitOf(git, r || 'HEAD'));
+    if (!from || !to) throw unreadable(value);
+    return readCommits(git, ['--reverse', '--topo-order', '--no-merges', `${from}..${to}`]);
+  }
+  return value.split(',').map((s) => s.trim()).filter(Boolean).map((rev) => {
+    const sha = commitOf(git, rev);
+    if (!sha) throw unreadable(rev);
+    return readCommits(git, ['--no-walk', sha])[0];
+  });
+}
+
+/** ツリーからコミットを作る。メッセージは、渡されたバイトのまま入れる。 */
+function commitTree(git, { tree, parent, message, env }) {
+  return git(['-c', 'i18n.commitEncoding=UTF-8', 'commit-tree', tree, '-p', parent], { input: message, env }).text;
+}
+
+/** 元のコミットの author とメッセージを読む。 */
+function readAuthorship(git, sha) {
+  const raw = git(['cat-file', 'commit', sha]).raw;
+  const gap = raw.indexOf('\n\n');
+  const header = raw.subarray(0, gap < 0 ? raw.length : gap).toString('utf8');
+  const author = /^author (.+) <(.*)> (\d+) ([+-]\d{4})$/m.exec(header);
+  // 引き継げない形（別の文字コード、名前の無い author）は、違うものを書くより止まる
+  if (!author || /^encoding /m.test(header)) {
+    throw new Stop('author-unreadable', `${sha.slice(0, 7)} の author かメッセージの文字コードを引き継げません。`);
+  }
+  return {
+    message: gap < 0 ? Buffer.alloc(0) : raw.subarray(gap + 2),
+    env: { GIT_AUTHOR_NAME: author[1], GIT_AUTHOR_EMAIL: author[2], GIT_AUTHOR_DATE: `@${author[3]} ${author[4]}` },
+  };
+}
+
+/**
+ * 並びを古い順に載せる。オブジェクトを作るだけで、参照は変えない。
+ *
+ * @param {Git} git
+ * @param {readonly string[]} picks
+ * @param {{ sha: string, tree: string }} main
+ */
+function replay(git, picks, main) {
+  if (!gitIsEnough(git(['version']).text)) {
+    throw new Stop('old-git', `載せ直しには git ${NEEDS_GIT.join('.')} 以上が要ります（今は ${git(['version']).text}）。`);
+  }
+  let onto = main;
+  let count = 0;
+  let dropped = 0;
+  for (const sha of picks) {
+    const [commit] = readCommits(git, ['--no-walk', sha]);
+    const parent = commit.parents[0];
+    if (parent === onto.sha) { // もう載せる先の上に在る。作り直すと sha だけが変わる
+      onto = commit;
+      count += 1;
+      continue;
+    }
+    const merged = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', `--merge-base=${parent}`, onto.sha, sha],
+      { ok: [0, 1] });
+    const [tree, ...files] = merged.raw.toString('utf8').split('\0').filter(Boolean);
+    if (merged.status !== 0) {
+      throw new Stop('conflict', `${sha.slice(0, 7)} を載せるところで衝突しました。\n${files.map((f) => `  ${f}`).join('\n')}`);
+    }
+    if (tree === onto.tree) {
+      dropped += 1;
+      continue;
+    }
+    onto = { sha: commitTree(git, { tree, parent: onto.sha, ...readAuthorship(git, sha) }), tree };
+    count += 1;
+  }
+  return { ...onto, count, dropped };
+}
+
+/** 参照をまとめて変える。どれか一つでも旧の値と違えば、全部が失敗する。 */
+function updateRefs(git, commands) {
+  git(['update-ref', '-m', 'realign', '-z', '--stdin'], { input: commands.join('') });
+}
+
+/** ブランチを付け替える。作業のツリーと合わなくなっていたら、戻して止まる。 */
+function move(git, { branch, oldSha, newSha, backup }) {
+  const ref = `refs/heads/${branch}`;
+  updateRefs(git, [`create ${backup}\0${oldSha}\0`, `update ${ref}\0${newSha}\0${oldSha}\0`]);
+  let left;
+  try {
+    left = dirtyLines(git);
+  } catch (e) { // 確かめられなかったものを、付け替えられたことにしない
+    left = [String(e.message)];
+  }
+  if (left.length === 0) return;
+  try {
+    updateRefs(git, [`update ${ref}\0${oldSha}\0${newSha}\0`, `delete ${backup}\0${oldSha}\0`]);
+  } catch (e) {
+    throw new Stop(RESTORE_FAILED, `付け替えたあとに変更が見つかり、元の先頭にも戻せませんでした: ${e.message}\n  元の先頭: ${backup}`);
+  }
+  throw new Stop('moved-dirty', `付け替えている間に変更が入ったので、元の先頭に戻しました。\n${left.map((l) => `  ${l}`).join('\n')}`);
+}
+
+/** squash のメッセージ。空なら undefined。 */
+function readTitle(opts, cwd) {
+  let text = opts.title ?? '';
+  if (opts.file) {
+    try {
+      text = readFileSync(resolve(cwd, opts.file), 'utf8');
+    } catch {
+      throw new Stop('no-title', `-F の ${opts.file} を読めません。`);
+    }
+  }
+  return text.trim() ? `${text.trim()}\n` : undefined;
+}
+
+/**
+ * 調べて、`apply` なら付け替える。出す行を返す。止まるときは Stop を投げる。
+ *
+ * @param {ReturnType<typeof parseArgs>} opts
+ * @param {{ cwd: string, now: Date }} where
+ * @returns {string[]}
+ */
+export function realign(opts, { cwd, now }) {
+  const git = gitIn(cwd);
+  const { remote } = opts;
+  const dirty = dirtyLines(git);
+  const branch = git(['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] }).text.replace(/^refs\/heads\//, '') || undefined;
+  const chain = readCommits(git, ['--first-parent', `--max-count=${WALK_LIMIT}`, 'HEAD']);
+  const head = chain[0];
+  const mainSha = commitOf(git, `refs/remotes/${remote}/main`);
+  const main = mainSha && {
+    ...readCommits(git, ['--no-walk', mainSha])[0],
+    time: Number(git(['rev-list', '--no-walk', '--timestamp', mainSha]).text.split(' ')[0]),
+  };
+  const title = opts.squash ? readTitle(opts, cwd) : undefined;
+  const plan = decide({
+    dirty, branch, head, main, chain,
+    mainIsAncestor: Boolean(main) && git(['merge-base', '--is-ancestor', main.sha, head.sha], { ok: [0, 1] }).status === 0,
+    keep: opts.keep ? readKeep(git, opts.keep) : undefined,
+    squash: opts.squash,
+    hasTitle: Boolean(title),
+  });
+  if (plan.action === 'stop') throw new Stop(plan.reason, stopMessage(plan.reason, { remote, dirty }));
+
+  let next = { sha: main.sha, tree: main.tree, count: 0, dropped: 0 };
+  if (plan.action === 'replay') next = replay(git, plan.picks, main);
+  if (plan.action === 'squash') {
+    next = { sha: commitTree(git, { tree: head.tree, parent: main.sha, message: title }), tree: head.tree, count: 1, dropped: 0 };
+  }
+  if (next.sha === head.sha) {
+    return [`${branch} は ${remote}/main（${main.sha.slice(0, 7)}、${jst(main.time)} のコミット）に揃っています。`];
+  }
+  if (next.tree !== head.tree) {
+    const files = git(['diff-tree', '-r', '-z', '--name-only', head.tree, next.tree]).raw.toString('utf8').split('\0').filter(Boolean);
+    throw new Stop('tree-differs', `載せ直すと、ツリーが元の先頭と違ってしまいます。違うファイル:\n${files.map((f) => `  ${f}`).join('\n')}`);
+  }
+
+  const backup = backupRef(now, head.sha);
+  if (opts.apply) move(git, { branch, oldSha: head.sha, newSha: next.sha, backup });
+  return report({
+    apply: opts.apply, remote, branch, oldSha: head.sha, newSha: next.sha, main,
+    count: next.count, dropped: next.dropped, squash: plan.action === 'squash',
+    backup: opts.apply ? backup : `refs/realign/backup/<日時>-${head.sha.slice(0, 7)}`,
+    remoteSha: commitOf(git, `refs/remotes/${remote}/${branch}`),
+  });
+}
+
+if (isMain(import.meta.url)) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    const lines = opts.help ? [USAGE] : realign(opts, { cwd: process.cwd(), now: new Date() });
+    process.stdout.write(`${lines.join('\n')}\n`);
+  } catch (e) {
+    if (!(e instanceof Stop)) throw e;
+    process.stderr.write(`${e.reason === RESTORE_FAILED ? '止まりました' : '止まりました（何も変えていません）'}: ${e.message}\n`);
+    process.exitCode = STOP_EXIT;
+  }
+}
