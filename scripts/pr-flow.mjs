@@ -1,0 +1,478 @@
+/**
+ * 手元と GitHub の状態を 1 回で読み、「いまこうなっている。次はこれ」を 1 つ言う。
+ *
+ *   node scripts/pr-flow.mjs [--repo O/R] [--json]
+ *
+ * PR を出してマージするまでに、同じ所で何度もつまずいた。
+ *   ・draft で PR を開いたら、チェックが全部 skipped で、通ったように見えた
+ *   ・先頭のコミットに CI を飛ばす合図が在ると、PR を開いた回の CI も起きず、チェックが 0 件のままだった
+ *   ・文書だけの PR はチェックが 0 件のままで、待っても完了の通知が来ない
+ *   ・マージのあと、作業ブランチを main に合わせ直すのを忘れ、済んだコミットが残り続けた
+ *
+ * 読むだけ。PR を作る・Ready にする・マージする・push するは、しない。貼れるコマンドを出す。
+ * 読めなかったことを「0 件」や「通った」に見せない。読めなければ、そう言って 3 で終わる。
+ *
+ * 判定（`nextStep`）は純粋な関数で、git と gh を呼ぶ部分（`readLocal`、`readGithub`）と分けてある。
+ */
+import { execFileSync } from 'node:child_process';
+import { docsOnlyPush } from './docs-only-push.mjs';
+import { lookTree } from './git-tree.mjs';
+import { isMain } from './is-main.mjs';
+
+/** GitHub か owner/repo が読めなかったときの終了コード。 */
+export const UNREAD_EXIT = 3;
+
+/** 引数が読めなかったときの終了コード。 */
+const USAGE_EXIT = 2;
+
+/** GitHub が push と pull_request を起こさない合図。コミットのメッセージのどこに在っても効く。 */
+const SKIP_WORDS = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i;
+
+/** 終わったチェックのうち、落ちたと数えないもの。ここに無い結果（stale や、知らない値）は落ちたと数える。 */
+const NOT_RUN = new Set(['skipped', 'neutral']);
+
+/**
+ * @typedef {{ id: number, name: string, status: string, conclusion: string | null }} Check
+ * @typedef {{ number: number, draft: boolean, mergeable: string, head: string, ahead: boolean, checks: Check[] }} OpenPr
+ *   ahead  PR の先頭が、手元の先頭の履歴に在るか（在れば手元が先）
+ * @typedef {{ number: number, merged: boolean, unseen: boolean }} LastPr
+ *   unseen マージした結果が、手元の origin/main にまだ無いか
+ * @typedef {{ commits: number, merges: number, same: boolean, tree: string[], range: string[] }} Main
+ *   commits, merges  origin/main..HEAD のコミットの数と、その中のマージコミットの数
+ *   same             HEAD と origin/main が同じコミットか
+ *   tree             origin/main とのツリーの差分のファイル
+ *   range            分かれた所からの差分のファイル（GitHub が PR の paths-ignore を判定するときの範囲）
+ * @typedef {{ branch: string | undefined, head: string, skip: boolean, dirty: string[],
+ *   main: Main | undefined, remote: { ahead: number, behind: number } | undefined }} Local
+ *   main    origin/main が手元に無ければ undefined
+ *   remote  origin/<ブランチ> が手元に無ければ undefined
+ * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined }
+ *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
+ * @typedef {{ repo: string | undefined, local: Local, github: Github }} State
+ * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
+ *   step   機械が読む決めた値
+ *   say    次にすること
+ *   notes  そう言う根拠と、気を付けること
+ */
+
+/** コミットのメッセージに、CI を飛ばす合図が在るか。 @param {string} message */
+export function hasSkipMark(message) {
+  return SKIP_WORDS.test(message);
+}
+
+/**
+ * 文書だけか。並びは `docs-only-push.mjs` にだけ置いてあるので、その判定を呼ぶ。
+ * 合図の有無はここでは見ないので、メッセージは空で渡す。
+ *
+ * @param {readonly string[]} files
+ */
+export function docsOnly(files) {
+  return docsOnlyPush({ files, message: '' }) !== undefined;
+}
+
+/**
+ * origin の URL から owner/repo を取る。取れなければ undefined。
+ * GitHub 以外の相手を GitHub に訊かないよう、github.com か、プロキシ越しの `…/git/O/R` だけを読む。
+ *
+ * @param {string | undefined} url
+ */
+export function repoFromUrl(url) {
+  const m = /^(?:https?|ssh):\/\/(?:[^/@]*@)?(?:(?:www\.|ssh\.)?github\.com(?::\d+)?|[^/]+\/git)\/([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? '')
+    ?? /^(?:[^/@:]+@)?github\.com:([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? '');
+  return m ? `${m[1]}/${m[2]}` : undefined;
+}
+
+/**
+ * owner/repo を決める。--repo、環境変数、origin の順。
+ * --repo が読めない形なら、ほかで補わない（頼まれたのと違うリポジトリを読むことになる）。
+ *
+ * @param {{ given?: string | undefined, env?: string | undefined, url?: string | undefined }} from
+ */
+export function pickRepo({ given, env, url }) {
+  const plain = (/** @type {string | undefined} */ s) => (/^[\w-]+\/[\w.-]+$/.test(s ?? '') ? s : undefined);
+  if (given !== undefined) return plain(given);
+  return plain(env) ?? repoFromUrl(url);
+}
+
+/** シェルに貼れる形にする。普通のブランチの名前はそのまま。 @param {string} s */
+function quote(s) {
+  return /^[\w./@:=-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
+/** @param {string} branch */
+const pushCommand = (branch) => `git push -u origin ${quote(branch)}`;
+
+/** @param {string} branch */
+const pullCommand = (branch) => `git pull --no-rebase origin ${quote(branch)}`;
+
+/** @returns {Next} */
+function fetchMain(/** @type {string} */ note) {
+  return { step: 'fetch_main', say: '手元の origin/main を新しくして、もう一度見る', notes: [note], command: 'git fetch origin main' };
+}
+
+/** @param {string} repo @param {OpenPr} pr */
+function mergeCommand(repo, pr) {
+  return `gh api -X PUT repos/${repo}/pulls/${pr.number}/merge -f merge_method=squash -f sha=${pr.head}`
+    + ` -f 'commit_title=題' -f 'commit_message=本文'`;
+}
+
+const MERGE_NOTE = '題と本文は自分で渡す。CI を飛ばす合図を入れない（main に入ったコミットの CI も起きなくなる）';
+
+/** @param {OpenPr} pr @param {string[]} notes @returns {Next} */
+function conflict(pr, notes) {
+  return {
+    step: 'conflict',
+    say: 'main と衝突しているので、main を取り込んで直し、push する',
+    notes: [...notes, `mergeable_state は ${pr.mergeable}。衝突している間は、PR の CI も起きない`],
+    command: 'git fetch origin main && git merge origin/main',
+  };
+}
+
+/**
+ * open の PR のチェックを数えて、次を決める。
+ *
+ * @param {string} repo @param {Local} local @param {OpenPr} pr @returns {Next}
+ */
+function fromChecks(repo, local, pr) {
+  const done = pr.checks.filter((c) => c.status === 'completed');
+  const passed = done.filter((c) => c.conclusion === 'success');
+  const idle = done.filter((c) => NOT_RUN.has(c.conclusion ?? ''));
+  const failed = done.filter((c) => c.conclusion !== 'success' && !NOT_RUN.has(c.conclusion ?? ''));
+  if (failed.length > 0) {
+    return {
+      step: 'ci_failed',
+      say: '落ちた job のログを読んで直す',
+      notes: failed.map((c) => `落ちた: ${c.name}（${c.conclusion}）。ログ: gh api repos/${repo}/actions/jobs/${c.id}/logs`),
+      command: `gh api repos/${repo}/actions/jobs/${failed[0]?.id}/logs`,
+    };
+  }
+  if (done.length < pr.checks.length) {
+    return {
+      step: 'ci_running',
+      say: '完了の通知を待つ',
+      notes: [`チェックが回っている（${pr.checks.length} 本のうち ${done.length} 本が終わった）`],
+    };
+  }
+  if (passed.length > 0) {
+    const notes = [`チェックは通っている（success ${passed.length} 本、回っていない ${idle.length} 本）`];
+    if (pr.mergeable === 'dirty') return conflict(pr, notes);
+    if (pr.mergeable === 'clean') {
+      return { step: 'merge', say: 'マージできる', notes: [...notes, MERGE_NOTE], command: mergeCommand(repo, pr) };
+    }
+    return {
+      step: 'blocked',
+      say: `まだマージできない（mergeable_state は ${pr.mergeable}）。理由を PR の画面で見る`,
+      notes: pr.mergeable === 'unknown' ? [...notes, 'unknown は GitHub が計算している途中のことが多い。少し置いてもう一度見る'] : notes,
+    };
+  }
+  // ここから下は、success が 1 つも無い。通ったとは言わない
+  const none = [idle.length === 0
+    ? 'チェックは 0 件。CI は通っていない'
+    : `チェックは ${idle.length} 本とも skipped か neutral。1 本も回っていないので、通ったのではない`];
+  const main = local.main;
+  if (!main) return fetchMain('手元に origin/main が無いので、差分がコードか文書かを見分けられない');
+  /*
+   * GitHub は、PR が文書だけかを分かれた所からの差分（range）で見る。ツリーの差分（tree）だけで決めると、
+   * main が先に進んだ文書の PR をコードと読み、済んだコミットの残る PR を文書だけと読む（後のほうは CI が起きる）。
+   */
+  const docsPr = docsOnly(main.range);
+  const docsTree = docsOnly(main.tree);
+  if (local.skip && !docsPr && !docsTree) {
+    return {
+      step: 'ci_skipped',
+      say: 'CI を飛ばす合図の無い、コードのコミットを先頭にして push する',
+      notes: [...none, '先頭のコミットのメッセージに CI を飛ばす合図が在るので、待っても CI は起きない'],
+      command: pushCommand(local.branch ?? ''),
+    };
+  }
+  if (pr.mergeable === 'dirty') return conflict(pr, none);
+  if (docsPr || (docsTree && local.skip)) {
+    const notes = [...none, 'main との差分は文書だけなので、CI は起きない。完了の通知も来ない'];
+    if (pr.mergeable === 'clean') {
+      return { step: 'docs_only_merge', say: '文書だけの PR なので、チェックを待たずにマージできる', notes: [...notes, MERGE_NOTE], command: mergeCommand(repo, pr) };
+    }
+    return { step: 'docs_only_merge', say: `チェックは待たなくてよいが、まだマージできない（mergeable_state は ${pr.mergeable}）。少し置いてもう一度見る`, notes };
+  }
+  return {
+    step: 'wait_checks',
+    say: 'チェックが起きるのを待ち、もう一度見る',
+    notes: [...none, idle.length === 0
+      ? 'push や Ready の直後は、チェックが起きるまで少しかかる'
+      : 'draft で開いた回の結果だけが残っている形。Ready にした回か、次の push の回を待つ'],
+  };
+}
+
+/**
+ * 次の一手を 1 つ決める。上から順に見て、最初に当たったものを返す。
+ *
+ * @param {State} state
+ * @returns {Next}
+ */
+export function nextStep({ repo, local, github }) {
+  if (local.dirty.length > 0) {
+    return { step: 'commit_first', say: '変更をコミットする', notes: [`コミットしていない変更が ${local.dirty.length} ファイル在る`], command: 'git status --short' };
+  }
+  const { branch, main, remote } = local;
+  if (!branch || branch === 'main') {
+    return {
+      step: 'switch_branch',
+      say: '作業ブランチに移る',
+      notes: [branch ? '今のブランチは main' : 'ブランチの上に居ない（detached HEAD）'],
+      command: "git switch '作業ブランチ'",
+    };
+  }
+  if (!github.ok || !repo) {
+    return {
+      step: 'github_unreadable',
+      say: 'GitHub を読めるようにして、もう一度見る',
+      notes: ['PR とチェックの状態は分からない。通ったかどうかも言えない'],
+    };
+  }
+  const pr = github.open;
+  if (pr) {
+    if (pr.head !== local.head) {
+      const note = `PR の先頭は ${pr.head.slice(0, 7)} で、手元の先頭と違う`;
+      return pr.ahead
+        ? { step: 'push', say: '手元が先なので push する', notes: [note], command: pushCommand(branch) }
+        : { step: 'pull', say: 'PR に在って手元に無いコミットを取り込む', notes: [note], command: pullCommand(branch) };
+    }
+    if (pr.draft) {
+      return {
+        step: 'mark_ready',
+        say: 'Ready にする（PR の画面の Ready for review。Claude Code のクラウドのセッションなら、次のコマンド）',
+        notes: ['draft の間は Windows の job が回らない。draft で開いた回は ubuntu の job も回っていない'],
+        command: `gh api -X POST repos/${repo}/pulls/${pr.number}/ccr/ready_for_review`,
+      };
+    }
+    return fromChecks(repo, local, pr);
+  }
+  if (!main) return fetchMain('手元に origin/main が無いので、差分を比べられない');
+  if (github.last?.unseen) return fetchMain(`PR #${github.last.number} のマージが、手元の origin/main にまだ無い`);
+  if (main.tree.length === 0) {
+    if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
+    return {
+      step: 'realign',
+      say: '作業ブランチを main に合わせ直す',
+      notes: [`main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`],
+      command: 'node scripts/realign.mjs --apply',
+    };
+  }
+  if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
+  if (remote.ahead > 0) {
+    return { step: 'push', say: 'push する', notes: [`手元が origin/${branch} より ${remote.ahead} コミット先`], command: pushCommand(branch) };
+  }
+  if (remote.behind > 0) {
+    return { step: 'pull', say: 'リモートに在って手元に無いコミットを取り込む', notes: [`手元が origin/${branch} より ${remote.behind} コミット後ろ`], command: pullCommand(branch) };
+  }
+  if (main.merges > 0) {
+    return {
+      step: 'realign',
+      say: 'PR を作る前に、作業ブランチを main に合わせ直す',
+      notes: [`origin/main..HEAD の ${main.commits} 本にマージコミットが ${main.merges} 本在る。このままだと、済んだコミットが PR と確かめの範囲に残る`],
+      command: 'node scripts/realign.mjs --apply',
+    };
+  }
+  if (local.skip && !docsOnly(main.tree)) {
+    return {
+      step: 'ci_skipped',
+      say: 'CI を飛ばす合図の無い、コードのコミットを先頭にして push してから、PR を作る',
+      notes: ['先頭のコミットのメッセージに CI を飛ばす合図が在るので、このまま PR を作っても CI は起きない'],
+      command: pushCommand(branch),
+    };
+  }
+  return {
+    step: 'open_pr',
+    say: 'PR を作る',
+    notes: [`main との差分は ${main.tree.length} ファイル${docsOnly(main.tree) ? '（文書だけなので、CI は起きない）' : ''}`,
+      'draft で開かない（draft で開いた最初の回の CI は起きない）'],
+    command: `gh api repos/${repo}/pulls -f 'title=題' -f ${quote(`head=${branch}`)} -f base=main -F draft=false -F body=@本文のファイル`,
+  };
+}
+
+/** git に訊く。訊けなければ undefined。 @param {string} cwd @param {string[]} args */
+function git(cwd, args) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 変わったファイル。-z で訊く（日本語の名前が引用符付きの別の文字列になり、文書と読めなくなる）。
+ * --no-renames も付ける（コードを docs/ へ移した差分が、文書だけに見える）。
+ *
+ * @param {string} cwd @param {string} range @returns {string[] | undefined}
+ */
+function changed(cwd, range) {
+  return git(cwd, ['diff', '--name-only', '--no-renames', '-z', range, '--'])?.split('\0').filter(Boolean);
+}
+
+/** 手元の状態を読む。git のリポジトリでなければ投げる。 @param {string} cwd @returns {Local} */
+export function readLocal(cwd) {
+  const { head, dirty } = lookTree(cwd);
+  const branch = git(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() || undefined;
+  const mainSha = git(cwd, ['rev-parse', '--verify', '-q', 'refs/remotes/origin/main'])?.trim();
+  const tree = mainSha && changed(cwd, 'refs/remotes/origin/main..HEAD');
+  const pair = branch && git(cwd, ['rev-list', '--left-right', '--count', `refs/remotes/origin/${branch}...HEAD`, '--']);
+  const [behind = 0, ahead = 0] = (pair || '').trim().split(/\s+/).map(Number);
+  const count = (/** @type {string[]} */ ...more) =>
+    Number(git(cwd, ['rev-list', '--count', ...more, 'refs/remotes/origin/main..HEAD', '--']));
+  return {
+    branch,
+    head,
+    skip: hasSkipMark(git(cwd, ['log', '-1', '--format=%B']) ?? ''),
+    dirty,
+    main: mainSha && tree
+      // 分かれた所が無い（浅い clone で届かない）ときは、ツリーの差分で代える
+      ? { commits: count(), merges: count('--merges'), same: mainSha === head, tree, range: changed(cwd, 'refs/remotes/origin/main...HEAD') ?? tree }
+      : undefined,
+    remote: pair ? { ahead, behind } : undefined,
+  };
+}
+
+/**
+ * gh で GitHub の REST を読む。試験では別の関数を渡す。
+ *
+ * @param {string} path
+ * @returns {string}
+ */
+export function runGh(path) {
+  return execFileSync('gh', ['api', path], { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/** GitHub の返事が、思った形でない。 */
+class BadJson extends Error {}
+
+/**
+ * GitHub の状態を読む。一つでも読めなければ、全体を「読めなかった」にする。
+ *
+ * @param {{ repo: string, local: Local, cwd: string, gh?: (path: string) => string }} from
+ * @returns {Github}
+ */
+export function readGithub({ repo, local, cwd, gh = runGh }) {
+  /** @param {string} path @param {(v: any) => boolean} fits */
+  const get = (path, fits) => {
+    const raw = gh(path);
+    let value;
+    try { value = JSON.parse(raw); } catch { throw new BadJson(`${path} の返事が JSON でない`); }
+    if (value === null || !fits(value)) throw new BadJson(`${path} の返事が思った形でない`);
+    return value;
+  };
+  try {
+    if (!local.branch) return { ok: true, open: undefined, last: undefined };
+    const base = `repos/${repo}`;
+    const owner = repo.split('/')[0];
+    const pulls = get(`${base}/pulls?head=${owner}:${encodeURIComponent(local.branch)}&state=all&per_page=5&sort=created&direction=desc`, Array.isArray);
+    const found = pulls.find((/** @type {any} */ p) => p.state === 'open');
+    const latest = pulls[0];
+    const last = latest && !found
+      ? { number: latest.number, merged: Boolean(latest.merged_at), unseen: unseenMerge(cwd, latest) }
+      : undefined;
+    if (!found) return { ok: true, open: undefined, last };
+    const pr = get(`${base}/pulls/${found.number}`, (v) => typeof v.head?.sha === 'string' && typeof v.draft === 'boolean');
+    /** @type {Check[]} */
+    const checks = [];
+    // 1 回で読めるのは 100 本まで。数え残したまま「通った」と言わない
+    for (let page = 1, total = Infinity; checks.length < total; page++) {
+      const got = get(`${base}/commits/${pr.head.sha}/check-runs?per_page=100${page > 1 ? `&page=${page}` : ''}`,
+        (v) => Array.isArray(v.check_runs) && typeof v.total_count === 'number');
+      total = got.total_count;
+      if (checks.length < total && got.check_runs.length === 0) throw new BadJson(`チェックが ${total} 本のうち ${checks.length} 本しか読めない`);
+      for (const c of got.check_runs) checks.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion });
+    }
+    return {
+      ok: true,
+      last: undefined,
+      open: {
+        number: pr.number,
+        draft: pr.draft,
+        mergeable: pr.mergeable_state ?? 'unknown',
+        head: pr.head.sha,
+        ahead: git(cwd, ['merge-base', '--is-ancestor', pr.head.sha, 'HEAD']) !== undefined,
+        checks,
+      },
+    };
+  } catch (e) {
+    const err = /** @type {NodeJS.ErrnoException & { stderr?: unknown }} */ (e);
+    if (err instanceof BadJson) return { ok: false, reason: 'bad_json', detail: err.message };
+    if (err.code === 'ENOENT') return { ok: false, reason: 'gh_missing', detail: 'gh が見つからない' };
+    const said = String(err.stderr || err.message).trim().split('\n')[0];
+    return { ok: false, reason: 'gh_failed', detail: `gh が失敗した: ${said}` };
+  }
+}
+
+/**
+ * マージした結果が、手元の origin/main にまだ無いか。無いまま比べると、マージ済みの差分で「PR を作る」と言ってしまう。
+ * 浅い clone では古いマージも手元に無いので、origin/main の先頭より後にマージしたものだけを数える。
+ *
+ * @param {string} cwd @param {{ merged_at?: string | null, merge_commit_sha?: string | null }} pull
+ */
+function unseenMerge(cwd, pull) {
+  if (!pull.merged_at || !pull.merge_commit_sha) return false;
+  if (git(cwd, ['cat-file', '-e', `${pull.merge_commit_sha}^{commit}`]) !== undefined) return false;
+  const tip = Number(git(cwd, ['log', '-1', '--format=%ct', 'refs/remotes/origin/main', '--']) ?? 0);
+  return Date.parse(pull.merged_at) / 1000 > tip;
+}
+
+/**
+ * 手元と GitHub を読んで、次の一手まで決める。
+ *
+ * @param {{ cwd: string, given?: string | undefined, env?: string | undefined, gh?: (path: string) => string }} from
+ * @returns {State & { next: Next }}
+ */
+export function look({ cwd, given, env, gh }) {
+  const local = readLocal(cwd);
+  const repo = pickRepo({ given, env, url: git(cwd, ['remote', 'get-url', 'origin'])?.trim() });
+  /** @type {Github} */
+  const github = repo
+    ? readGithub({ repo, local, cwd, ...(gh ? { gh } : {}) })
+    : { ok: false, reason: 'no_repo', detail: 'owner/repo が分からない（--repo O/R で渡せる）' };
+  const state = { repo, local, github };
+  return { ...state, next: nextStep(state) };
+}
+
+/** 人が読む文にする。 @param {State & { next: Next }} seen */
+export function render({ local, github, next }) {
+  const pr = !github.ok ? 'PR は読めなかった'
+    : github.open ? `PR #${github.open.number}（${github.open.draft ? 'draft' : 'open'}）`
+      : github.last ? `open の PR は無い（前の PR #${github.last.number} は${github.last.merged ? 'マージ済み' : 'マージせずに閉じた'}）`
+        : local.branch ? 'PR は無い' : 'PR は見ていない';
+  return [
+    `${local.branch ?? 'detached HEAD'} ${local.head.slice(0, 7)} ${pr}`,
+    ...(github.ok ? [] : [`GitHub を読めなかった: ${github.detail}`]),
+    ...next.notes,
+    `次: ${next.say}${next.command ? `: ${next.command}` : ''}`,
+  ].join('\n');
+}
+
+/**
+ * @param {string[]} argv
+ * @param {{ cwd?: string, env?: Record<string, string | undefined>, gh?: (path: string) => string, print?: (s: string) => void }} [io]
+ * @returns {number} 終了コード
+ */
+export function main(argv, { cwd = process.cwd(), env = process.env, gh, print = console.log } = {}) {
+  let json = false;
+  /** @type {string | undefined} */
+  let given;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--json') json = true;
+    else if (argv[i] === '--repo' && argv[i + 1] !== undefined) given = argv[++i];
+    else {
+      print(`引数が読めない: ${argv[i]}\n使い方: node scripts/pr-flow.mjs [--repo O/R] [--json]`);
+      return USAGE_EXIT;
+    }
+  }
+  let seen;
+  try {
+    seen = look({ cwd, given, env: env.GITHUB_REPOSITORY, ...(gh ? { gh } : {}) });
+  } catch (e) {
+    const detail = String(/** @type {Error} */ (e).message).split('\n')[0];
+    print(json ? JSON.stringify({ error: 'git_unreadable', detail }) : `手元の git を読めなかった: ${detail}`);
+    return UNREAD_EXIT;
+  }
+  print(json ? JSON.stringify(seen, null, 2) : render(seen));
+  return seen.github.ok ? 0 : UNREAD_EXIT;
+}
+
+if (isMain(import.meta.url)) process.exitCode = main(process.argv.slice(2));
