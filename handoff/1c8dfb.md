@@ -3,9 +3,9 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-22 14:56（日本時間）
-ts: 1797918974
-left: 3
+at: 2026-12-22 15:27（日本時間）
+ts: 1797920852
+left: 4
 taken_by: 
 taken_at: 
 ---
@@ -21,23 +21,23 @@ taken_at:
 - 済んだこと: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 次の一手: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 場所: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
-- 控えを書いた時刻: 2026-12-22 14:52（日本時間）
+- 控えを書いた時刻: 2026-12-22 15:27（日本時間）
 
 ## リポジトリ
-- ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: ef6d807
-- push していないコミット: 2
-- コミットしていない変更: 0 ファイル
+- ブランチ: claude/adaptiveaistudio-long-term-jg2h0w-1797917382
+- 先頭のコミット: 7e29f08
+- push していないコミット: 31
+- コミットしていない変更: 1 ファイル（コンテナが替わると消える）
 
 ## 残っている物
 - 未実装の指示: 3 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
-- 直していないバグ: 4 件（軽い 4）
-- この 7 日にフックに差し戻された数: 35（done_check.py 18、ci_merge_gate.py 4、pr_gate.py 4、background_first.py 3、agent_budget.py 2、terms_check.py 2、ci_gate.py 1、defer_gate.py 1）
+- 直していないバグ: 5 件（軽い 4、重い 1）
+- この 7 日にフックに差し戻された数: 44（done_check.py 21、pr_gate.py 8、background_first.py 5、ci_merge_gate.py 4、agent_budget.py 2、terms_check.py 2、ci_gate.py 1、defer_gate.py 1）
 
 ## main に入っていない作業のブランチ
-- 35 本、合計 14555 コミット（main と比べた。新しい順）
-  - claude/adaptiveaistudio-long-term-jg2h0w: 先に 205 コミット、最後のコミットは 2026-12-22 14:40
+- 35 本、合計 14557 コミット（main と比べた。新しい順）
+  - claude/adaptiveaistudio-long-term-jg2h0w: 先に 207 コミット、最後のコミットは 2026-12-22 14:55
   - claude/FEAT-phone-apk: 先に 1 コミット、最後のコミットは 2026-12-02 18:24
   - claude/ciel-long-dev-routine: 先に 598 コミット、最後のコミットは 2026-09-30 04:44
   - claude/ciel-long-dev-quiet: 先に 539 コミット、最後のコミットは 2026-09-27 04:29
