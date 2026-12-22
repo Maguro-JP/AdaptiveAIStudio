@@ -21,7 +21,8 @@ const DOCS = ['docs/a.md'];
 type Over = Record<string, unknown>;
 /** main に 1 コミット足して push した、きれいな作業ブランチ。 */
 const local = (over: Over = {}): Over =>
-  ({ branch: 'work', head: HEAD, skip: false, dirty: [], main: mainOf(CODE), remote: { ahead: 0, behind: 0 }, ...over });
+  ({ branch: 'work', head: HEAD, skip: false, dirty: [], main: mainOf(CODE), remote: remoteOf(0, 0), ...over });
+const remoteOf = (ahead: number, behind: number, spent = false): Over => ({ ahead, behind, sha: OTHER, spent });
 const mainOf = (files: string[], over: Over = {}): Over =>
   ({ commits: 1, merges: 0, same: false, tree: files, range: files, ...over });
 /** 結果の並びから、チェックの一覧を作る。終わっていない状態の名前なら、終わっていないチェックにする。 */
@@ -64,11 +65,12 @@ describe('次の一手', () => {
     ['0 件で衝突していれば、待っても起きない', local(), open([], { mergeable: 'dirty' }), 'conflict'],
     ['main と同じ', local({ main: mainOf([], { commits: 0, same: true }) }), noPr, 'aligned'],
     ['差分は無いが、済んだコミットが残る', local({ main: mainOf([], { commits: 3 }) }), noPr, 'realign'],
-    ['マージが手元の origin/main にまだ無い', local(), { ok: true, last: { number: 6, merged: true, unseen: true } }, 'fetch_main'],
+    ['マージが手元の origin/main にまだ無い', local(), { ok: true, last: { number: 6, merged: true }, unseen: 6 }, 'fetch_main'],
     ['手元に origin/main が無い', local({ main: undefined }), noPr, 'fetch_main'],
     ['リモートにブランチが無い', local({ remote: undefined }), noPr, 'push'],
-    ['リモートより先', local({ remote: { ahead: 2, behind: 0 } }), noPr, 'push'],
-    ['リモートより後ろ', local({ remote: { ahead: 0, behind: 1 } }), noPr, 'pull'],
+    ['リモートより先', local({ remote: remoteOf(2, 0) }), noPr, 'push'],
+    ['リモートより後ろ', local({ remote: remoteOf(0, 1) }), noPr, 'pull'],
+    ['リモートと分かれていて、中身が残らず在るとは言えない', local({ remote: remoteOf(1, 1) }), noPr, 'diverged'],
     ['履歴に main を取り込んだマージが在る', local({ main: mainOf(CODE, { commits: 4, merges: 1 }) }), noPr, 'realign'],
     ['PR を作る前に、合図が先頭に在る', local({ skip: true }), noPr, 'ci_skipped'],
     ['合図が在っても、文書だけなら PR を作れる', local({ skip: true, main: mainOf(DOCS) }), noPr, 'open_pr'],
@@ -91,6 +93,23 @@ describe('次の一手', () => {
     const { notes } = step(local(), open(['success', 'failure']));
     assert.equal(notes.length, 1);
     assert.match(notes[0], /job-2（failure）.*repos\/O\/R\/actions\/jobs\/2\/logs/);
+  });
+
+  describe('同じ先頭で回が 2 つ起きたら、同じ名前のチェックは新しい回だけを数える', () => {
+    const run = (suite: number, results: string[]): Over[] => checksOf(...results).map((c, i) => ({ ...c, id: suite * 10 + i, suite, app: 'x' }));
+    const cases: [string, Over[], string][] = [
+      ['前の回は止められ、後の回は通った', [...run(2, ['success', 'success']), ...run(1, ['cancelled', 'cancelled'])], 'merge'],
+      ['並びが逆でも同じ', [...run(1, ['cancelled']), ...run(2, ['success'])], 'merge'],
+      ['後の回が途中', [...run(2, ['success', 'in_progress']), ...run(1, ['cancelled', 'cancelled'])], 'ci_running'],
+      ['前の回は通り、後の回は落ちた', [...run(2, ['failure']), ...run(1, ['success'])], 'ci_failed'],
+      ['後の回に無い名前の、落ちた結果は残る', [...run(2, ['success']), ...run(1, ['cancelled', 'failure'])], 'ci_failed'],
+      ['後の回の skipped は、落ちた結果を隠さない', [...run(2, ['skipped', 'success']), ...run(1, ['failure', 'success'])], 'ci_failed'],
+      ['1 つの回に同じ名前が 2 本', run(1, ['failure', 'success']).map((c) => ({ ...c, name: 'same' })), 'ci_failed'],
+      ['別のアプリの同じ名前は、別のチェック', [...run(2, ['success']), ...run(1, ['failure']).map((c) => ({ ...c, app: 'y' }))], 'ci_failed'],
+    ];
+    for (const [name, checks, want] of cases) {
+      test(`${name} → ${want}`, () => assert.equal(step(local(), open([], { checks })).step, want));
+    }
   });
 
   test('シェルが別の命令と読むブランチの名前は、引用符で包んで出す', () => {
@@ -163,12 +182,12 @@ describe('手元と GitHub を読むところから', () => {
     return { code, text };
   }
   /** open の PR #7 が在る GitHub。チェックは 1 回に 1 本ずつ返す（100 本を超えたときの、続きの読み方を通す）。 */
-  const github = (head: string, checks: Over[]) => (path: string): string => {
+  const github = (prHead: string, checks: Over[]) => (path: string): string => {
     if (path === 'repos/O/R/pulls?head=O:work&state=all&per_page=5&sort=created&direction=desc') {
       return JSON.stringify([{ number: 7, state: 'open' }]);
     }
-    if (path === 'repos/O/R/pulls/7') return JSON.stringify({ number: 7, draft: false, mergeable_state: 'clean', head: { sha: head } });
-    const m = new RegExp(`^repos/O/R/commits/${head}/check-runs\\?per_page=100(?:&page=(\\d+))?$`).exec(path);
+    if (path === 'repos/O/R/pulls/7') return JSON.stringify({ number: 7, draft: false, mergeable_state: 'clean', head: { sha: prHead } });
+    const m = new RegExp(`^repos/O/R/commits/${prHead}/check-runs\\?per_page=100(?:&page=(\\d+))?$`).exec(path);
     assert.ok(m, `思っていない経路を読んだ: ${path}`);
     const at = Number(m[1] ?? 1) - 1;
     return JSON.stringify({ total_count: checks.length, check_runs: checks.slice(at, at + 1) });
@@ -201,11 +220,117 @@ describe('手元と GitHub を読むところから', () => {
 
   test('マージのあと origin/main を取り込んでいなければ、同じ差分で PR を作れと言わない', async () => {
     const { cwd } = await repo(['src/a.ts']);
-    const merged = { number: 7, state: 'closed', merged_at: '2999-01-01T00:00:00Z', merge_commit_sha: OTHER };
+    const merged = { number: 7, state: 'closed', merged_at: '2999-01-01T00:00:00Z', merge_commit_sha: OTHER, base: { ref: 'main' } };
     assert.equal(JSON.parse(run(cwd, () => JSON.stringify([merged]), '--json').text).next.step, 'fetch_main');
     // 前からある古いマージは、浅い clone では手元に無い。ここで止め続けない
     const old = { ...merged, merged_at: '2001-01-01T00:00:00Z' };
     assert.equal(JSON.parse(run(cwd, () => JSON.stringify([old]), '--json').text).next.step, 'open_pr');
+    // main 以外へのマージは、fetch しても origin/main には来ない
+    const dev = { ...merged, number: 8, base: { ref: 'dev' } };
+    assert.equal(JSON.parse(run(cwd, () => JSON.stringify([dev]), '--json').text).next.step, 'open_pr');
+    const both = JSON.parse(run(cwd, () => JSON.stringify([dev, merged]), '--json').text);
+    assert.equal(both.next.step, 'fetch_main');
+    assert.match(both.next.notes[0], /PR #7 /);
+  });
+
+  /** 次の一手だけを読む。 */
+  const nextOf = (cwd: string, gh: (path: string) => string) => JSON.parse(run(cwd, gh, '--json').text).next;
+  const noPulls = (): string => '[]';
+
+  test('止められた前の回が残っていても、GitHub の返事から新しい回を見分ける', async () => {
+    const { cwd, head } = await repo(['src/a.ts']);
+    const check = (id: number, suite: number, conclusion: string): Over =>
+      ({ id, name: 'ubuntu-latest', status: 'completed', conclusion, app: { slug: 'github-actions' }, check_suite: { id: suite } });
+    assert.equal(nextOf(cwd, github(head, [check(20, 2, 'success'), check(10, 1, 'cancelled')])).step, 'merge');
+  });
+
+  test('先頭のコミットに合図が在り、差分にコードが在れば、PR が在っても無くても CI は起きないと言う', async () => {
+    const { cwd, git } = await repo(['src/a.ts']);
+    git('commit', '-q', '--amend', '-m', '直す\n\n[skip ci]');
+    git('update-ref', 'refs/remotes/origin/work', 'HEAD');
+    assert.equal(nextOf(cwd, github(git('rev-parse', 'HEAD'), [])).step, 'ci_skipped');
+    assert.equal(nextOf(cwd, noPulls).step, 'ci_skipped');
+  });
+
+  test('手元が先なら push、後ろなら pull。リモートのブランチと比べても、PR の先頭と比べても同じ', async () => {
+    const { cwd, head, git } = await repo(['src/a.ts']);
+    git('commit', '-q', '--allow-empty', '-m', 'more');
+    const newer = git('rev-parse', 'HEAD');
+    assert.equal(nextOf(cwd, noPulls).step, 'push');
+    assert.equal(nextOf(cwd, github(head, [])).step, 'push');
+    git('update-ref', 'refs/remotes/origin/work', newer);
+    git('reset', '-q', '--keep', head);
+    assert.equal(nextOf(cwd, noPulls).step, 'pull');
+    assert.equal(nextOf(cwd, github(newer, [])).step, 'pull');
+  });
+
+  test('main とツリーが同じでも、別のコミットなら合わせ直す。同じコミットなら揃っている', async () => {
+    const { cwd, git } = await repo(['src/a.ts']);
+    git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+    assert.equal(nextOf(cwd, noPulls).step, 'realign');
+    git('reset', '-q', '--keep', 'refs/remotes/origin/main');
+    assert.equal(nextOf(cwd, noPulls).step, 'aligned');
+  });
+
+  describe('手元とリモートが分かれているとき、断られる push を出さない', () => {
+    /** work を squash で main に入れ、手元を main に合わせ直して、1 コミット足した形。リモートの work は残っている。 */
+    async function realigned() {
+      const made = await repo(['src/a.ts']);
+      const { cwd, git } = made;
+      git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+      git('reset', '-q', '--keep', 'refs/remotes/origin/main');
+      const write = (text: string): void => {
+        writeFileSync(join(cwd, 'src/a.ts'), text);
+        git('commit', '-q', '-am', 'edit');
+      };
+      return { ...made, write };
+    }
+
+    test('リモートの中身が main に在れば、見た sha を指して手元に合わせる', async () => {
+      const { cwd, head, write } = await realigned();
+      write('next\n');
+      const next = nextOf(cwd, noPulls);
+      assert.equal(next.step, 'push');
+      assert.equal(next.command, `git push --force-with-lease=work:${head} origin work`);
+      assert.match(next.notes[0], /分かれている/);
+    });
+
+    test('main が同じ行をその後も変えていて中身では分からなくても、マージ済みの PR の先頭なら済んでいる', async () => {
+      const { cwd, head, git, write } = await realigned();
+      write('main moved\n');
+      git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+      write('next\n');
+      assert.equal(nextOf(cwd, noPulls).step, 'diverged');
+      const merged = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: OTHER, base: { ref: 'main' }, head: { sha: head } };
+      assert.match(nextOf(cwd, () => JSON.stringify([merged])).command, /--force-with-lease/);
+      // main 以外へ入った物は、main に在るとは言えない
+      assert.equal(nextOf(cwd, () => JSON.stringify([{ ...merged, base: { ref: 'dev' } }])).step, 'diverged');
+    });
+
+    test('リモートにだけ在る中身を、消すコマンドを次の一手にしない', async () => {
+      const { cwd, head, git, write } = await realigned();
+      write('next\n');
+      const mine = git('rev-parse', 'HEAD');
+      git('reset', '-q', '--keep', head);
+      writeFileSync(join(cwd, 'theirs.ts'), 'theirs\n');
+      git('add', 'theirs.ts');
+      git('commit', '-q', '-m', 'theirs');
+      git('update-ref', 'refs/remotes/origin/work', 'HEAD');
+      git('reset', '-q', '--keep', mine);
+      const next = nextOf(cwd, noPulls);
+      assert.equal(next.step, 'diverged');
+      assert.equal(next.command, 'git log --oneline HEAD..origin/work');
+    });
+  });
+
+  test('diff.relative を入れた人が、下のディレクトリで動かしても、差分を 0 件と読まない', async () => {
+    const { cwd, git } = await repo(['src/a.ts', 'sub/b.ts']);
+    git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+    writeFileSync(join(cwd, 'src/a.ts'), 'next\n');
+    git('commit', '-q', '-am', 'edit');
+    git('update-ref', 'refs/remotes/origin/work', 'HEAD');
+    git('config', 'diff.relative', 'true');
+    assert.equal(nextOf(join(cwd, 'sub'), noPulls).step, 'open_pr');
   });
 
   describe('GitHub が読めなければ、そう言って 3 で終わる。通ったとも 0 件とも言わない', () => {

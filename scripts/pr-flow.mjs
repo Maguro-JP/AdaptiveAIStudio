@@ -32,22 +32,27 @@ const SKIP_WORDS = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i;
 const NOT_RUN = new Set(['skipped', 'neutral']);
 
 /**
- * @typedef {{ id: number, name: string, status: string, conclusion: string | null }} Check
+ * @typedef {{ id: number, name: string, status: string, conclusion: string | null, app?: string, suite?: number }} Check
+ *   app, suite  チェックを出したアプリと、回の番号。同じ先頭で回が 2 つ起きると、同じ名前のチェックが回ごとに並ぶ
  * @typedef {{ number: number, draft: boolean, mergeable: string, head: string, ahead: boolean, checks: Check[] }} OpenPr
  *   ahead  PR の先頭が、手元の先頭の履歴に在るか（在れば手元が先）
- * @typedef {{ number: number, merged: boolean, unseen: boolean }} LastPr
- *   unseen マージした結果が、手元の origin/main にまだ無いか
+ * @typedef {{ number: number, merged: boolean }} LastPr
  * @typedef {{ commits: number, merges: number, same: boolean, tree: string[], range: string[] }} Main
  *   commits, merges  origin/main..HEAD のコミットの数と、その中のマージコミットの数
  *   same             HEAD と origin/main が同じコミットか
  *   tree             origin/main とのツリーの差分のファイル
  *   range            分かれた所からの差分のファイル（GitHub が PR の paths-ignore を判定するときの範囲）
+ * @typedef {{ ahead: number, behind: number, sha: string, spent: boolean }} Remote
+ *   sha    手元の origin/<ブランチ> が指すコミット
+ *   spent  origin/<ブランチ> の中身が、手元の先頭か origin/main に全部在ると分かるか（分からなければ false）
  * @typedef {{ branch: string | undefined, head: string, skip: boolean, dirty: string[],
- *   main: Main | undefined, remote: { ahead: number, behind: number } | undefined }} Local
+ *   main: Main | undefined, remote: Remote | undefined }} Local
  *   main    origin/main が手元に無ければ undefined
  *   remote  origin/<ブランチ> が手元に無ければ undefined
- * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined }
+ * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined }
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
+ *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
+ *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
  * @typedef {{ repo: string | undefined, local: Local, github: Github }} State
  * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
  *   step   機械が読む決めた値
@@ -102,6 +107,14 @@ function quote(s) {
 /** @param {string} branch */
 const pushCommand = (branch) => `git push -u origin ${quote(branch)}`;
 
+/**
+ * 手元とリモートが分かれているときの push。`scripts/realign.mjs` の出すコマンドと同じ形にする。
+ * 見た sha のままのときだけ通るので、そのあとにほかの人が push した物は消さない。
+ *
+ * @param {string} branch @param {string} sha
+ */
+const leaseCommand = (branch, sha) => `git push ${quote(`--force-with-lease=${branch}:${sha}`)} origin ${quote(branch)}`;
+
 /** @param {string} branch */
 const pullCommand = (branch) => `git pull --no-rebase origin ${quote(branch)}`;
 
@@ -129,12 +142,35 @@ function conflict(pr, notes) {
 }
 
 /**
+ * 同じ名前のチェックは、いちばん新しい回の結果だけにする。
+ * Ready にした回が起きると、走っていた前の回は止められ、同じ先頭に cancelled が残る。それを落ちたと数えない。
+ *
+ * skipped と neutral は、前の回の結果に代わらない。回っていないもので、落ちた結果を隠さない。
+ * 新しさは id で決める（まだ始まっていないチェックには、時刻が無いことがある）。
+ *
+ * @param {Check[]} checks
+ */
+export function latestChecks(checks) {
+  const key = (/** @type {Check} */ c) => JSON.stringify([c.app, c.name]);
+  const ran = (/** @type {Check} */ c) => !NOT_RUN.has(c.conclusion ?? '');
+  /** @type {Map<string, Check>} */
+  const newest = new Map();
+  for (const c of checks) {
+    const seen = newest.get(key(c));
+    if (!seen || (ran(c) === ran(seen) ? c.id > seen.id : ran(c))) newest.set(key(c), c);
+  }
+  // 1 つの回に同じ名前が 2 本在るときは、どちらも残す
+  return checks.filter((c) => newest.get(key(c))?.suite === c.suite);
+}
+
+/**
  * open の PR のチェックを数えて、次を決める。
  *
  * @param {string} repo @param {Local} local @param {OpenPr} pr @returns {Next}
  */
 function fromChecks(repo, local, pr) {
-  const done = pr.checks.filter((c) => c.status === 'completed');
+  const checks = latestChecks(pr.checks);
+  const done = checks.filter((c) => c.status === 'completed');
   const passed = done.filter((c) => c.conclusion === 'success');
   const idle = done.filter((c) => NOT_RUN.has(c.conclusion ?? ''));
   const failed = done.filter((c) => c.conclusion !== 'success' && !NOT_RUN.has(c.conclusion ?? ''));
@@ -146,11 +182,11 @@ function fromChecks(repo, local, pr) {
       command: `gh api repos/${repo}/actions/jobs/${failed[0]?.id}/logs`,
     };
   }
-  if (done.length < pr.checks.length) {
+  if (done.length < checks.length) {
     return {
       step: 'ci_running',
       say: '完了の通知を待つ',
-      notes: [`チェックが回っている（${pr.checks.length} 本のうち ${done.length} 本が終わった）`],
+      notes: [`チェックが回っている（${checks.length} 本のうち ${done.length} 本が終わった）`],
     };
   }
   if (passed.length > 0) {
@@ -247,7 +283,7 @@ export function nextStep({ repo, local, github }) {
     return fromChecks(repo, local, pr);
   }
   if (!main) return fetchMain('手元に origin/main が無いので、差分を比べられない');
-  if (github.last?.unseen) return fetchMain(`PR #${github.last.number} のマージが、手元の origin/main にまだ無い`);
+  if (github.unseen !== undefined) return fetchMain(`PR #${github.unseen} のマージが、手元の origin/main にまだ無い`);
   if (main.tree.length === 0) {
     if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
     return {
@@ -258,6 +294,25 @@ export function nextStep({ repo, local, github }) {
     };
   }
   if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
+  if (remote.ahead > 0 && remote.behind > 0) {
+    const note = `手元と origin/${branch} が分かれている（手元にだけ ${remote.ahead} コミット、リモートにだけ ${remote.behind} コミット）。普通の push は断られる`;
+    if (remote.spent || github.landed !== undefined) {
+      return {
+        step: 'push',
+        say: 'リモートを手元に合わせて push する（pull すると、済んだコミットが戻る）',
+        notes: [note, github.landed !== undefined
+          ? `リモートにだけ在るコミットは、PR #${github.landed} で main に入っている`
+          : 'リモートにだけ在るコミットの中身は、手元か main に全部在る'],
+        command: leaseCommand(branch, remote.sha),
+      };
+    }
+    return {
+      step: 'diverged',
+      say: 'リモートにだけ在るコミットを読んで、どちらにするかを決める',
+      notes: [note, `要る物なら取り込む: ${pullCommand(branch)}`, `済んだ物なら手元に合わせる: ${leaseCommand(branch, remote.sha)}`],
+      command: `git log --oneline ${quote(`HEAD..origin/${branch}`)}`,
+    };
+  }
   if (remote.ahead > 0) {
     return { step: 'push', say: 'push する', notes: [`手元が origin/${branch} より ${remote.ahead} コミット先`], command: pushCommand(branch) };
   }
@@ -301,11 +356,34 @@ function git(cwd, args) {
 /**
  * 変わったファイル。-z で訊く（日本語の名前が引用符付きの別の文字列になり、文書と読めなくなる）。
  * --no-renames も付ける（コードを docs/ へ移した差分が、文書だけに見える）。
+ * --no-relative も付ける（diff.relative を入れた人が下のディレクトリで動かすと、その外の差分が 0 件に見える）。
  *
  * @param {string} cwd @param {string} range @returns {string[] | undefined}
  */
 function changed(cwd, range) {
-  return git(cwd, ['diff', '--name-only', '--no-renames', '-z', range, '--'])?.split('\0').filter(Boolean);
+  return git(cwd, ['diff', '--name-only', '--no-renames', '--no-relative', '-z', range, '--'])?.split('\0').filter(Boolean);
+}
+
+/**
+ * ref の中身が、into に全部在るか。into に取り込んでもツリーが変わらなければ、在る。
+ * 衝突したとき（同じ行がその後も変わったなど）と、git が古くて訊けないときは、分からないので false。
+ *
+ * @param {string} cwd @param {string} ref @param {string} into
+ */
+function contained(cwd, ref, into) {
+  const merged = git(cwd, ['merge-tree', '--write-tree', into, ref])?.trim();
+  return merged !== undefined && merged === git(cwd, ['rev-parse', `${into}^{tree}`])?.trim();
+}
+
+/** origin/<ブランチ> と手元の先頭を比べる。手元に無ければ undefined。 @param {string} cwd @param {string} branch @returns {Remote | undefined} */
+function readRemote(cwd, branch) {
+  const ref = `refs/remotes/origin/${branch}`;
+  const sha = git(cwd, ['rev-parse', '--verify', '-q', ref])?.trim();
+  const pair = sha && git(cwd, ['rev-list', '--left-right', '--count', `${ref}...HEAD`, '--']);
+  if (!sha || !pair) return undefined;
+  const [behind = 0, ahead = 0] = pair.trim().split(/\s+/).map(Number);
+  const spent = ahead > 0 && behind > 0 && ['HEAD', 'refs/remotes/origin/main'].some((into) => contained(cwd, ref, into));
+  return { ahead, behind, sha, spent };
 }
 
 /** 手元の状態を読む。git のリポジトリでなければ投げる。 @param {string} cwd @returns {Local} */
@@ -314,8 +392,6 @@ export function readLocal(cwd) {
   const branch = git(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() || undefined;
   const mainSha = git(cwd, ['rev-parse', '--verify', '-q', 'refs/remotes/origin/main'])?.trim();
   const tree = mainSha && changed(cwd, 'refs/remotes/origin/main..HEAD');
-  const pair = branch && git(cwd, ['rev-list', '--left-right', '--count', `refs/remotes/origin/${branch}...HEAD`, '--']);
-  const [behind = 0, ahead = 0] = (pair || '').trim().split(/\s+/).map(Number);
   const count = (/** @type {string[]} */ ...more) =>
     Number(git(cwd, ['rev-list', '--count', ...more, 'refs/remotes/origin/main..HEAD', '--']));
   return {
@@ -327,7 +403,7 @@ export function readLocal(cwd) {
       // 分かれた所が無い（浅い clone で届かない）ときは、ツリーの差分で代える
       ? { commits: count(), merges: count('--merges'), same: mainSha === head, tree, range: changed(cwd, 'refs/remotes/origin/main...HEAD') ?? tree }
       : undefined,
-    remote: pair ? { ahead, behind } : undefined,
+    remote: branch ? readRemote(cwd, branch) : undefined,
   };
 }
 
@@ -366,10 +442,17 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
     const pulls = get(`${base}/pulls?head=${owner}:${encodeURIComponent(local.branch)}&state=all&per_page=5&sort=created&direction=desc`, Array.isArray);
     const found = pulls.find((/** @type {any} */ p) => p.state === 'open');
     const latest = pulls[0];
-    const last = latest && !found
-      ? { number: latest.number, merged: Boolean(latest.merged_at), unseen: unseenMerge(cwd, latest) }
-      : undefined;
-    if (!found) return { ok: true, open: undefined, last };
+    if (!found) {
+      // main 以外へのマージは、origin/main をいくら新しくしても来ない
+      const merged = pulls.filter((/** @type {any} */ p) => p.merged_at && p.base?.ref === 'main');
+      return {
+        ok: true,
+        open: undefined,
+        last: latest && { number: latest.number, merged: Boolean(latest.merged_at) },
+        unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number,
+        landed: merged.find((/** @type {any} */ p) => local.remote && p.head?.sha === local.remote.sha)?.number,
+      };
+    }
     const pr = get(`${base}/pulls/${found.number}`, (v) => typeof v.head?.sha === 'string' && typeof v.draft === 'boolean');
     /** @type {Check[]} */
     const checks = [];
@@ -379,7 +462,7 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
         (v) => Array.isArray(v.check_runs) && typeof v.total_count === 'number');
       total = got.total_count;
       if (checks.length < total && got.check_runs.length === 0) throw new BadJson(`チェックが ${total} 本のうち ${checks.length} 本しか読めない`);
-      for (const c of got.check_runs) checks.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion });
+      for (const c of got.check_runs) checks.push({ id: c.id, name: c.name, status: c.status, conclusion: c.conclusion, app: c.app?.slug, suite: c.check_suite?.id });
     }
     return {
       ok: true,
