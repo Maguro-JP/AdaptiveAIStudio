@@ -35,11 +35,11 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  * @typedef {{ number: number, draft: boolean, mergeable: string, head: string, ahead: boolean, checks: Check[] }} OpenPr
  *   ahead  PR の先頭が、手元の先頭の履歴に在るか（在れば手元が先）
  * @typedef {{ number: number, merged: boolean }} LastPr
- * @typedef {{ commits: number, merges: number, same: boolean, tree: string[], range: string[] }} Main
- *   commits, merges  origin/main..HEAD のコミットの数と、その中のマージコミットの数
- *   same             HEAD と origin/main が同じコミットか
- *   tree             origin/main とのツリーの差分のファイル
- *   range            分かれた所からの差分のファイル（GitHub が PR の paths-ignore を判定するときの範囲）
+ * @typedef {{ commits: number, same: boolean, tree: string[], range: string[] }} Main
+ *   commits  origin/main..HEAD のコミットの数
+ *   same     HEAD と origin/main が同じコミットか
+ *   tree     origin/main とのツリーの差分のファイル
+ *   range    分かれた所からの差分のファイル（GitHub が PR の paths-ignore を判定するときの範囲）
  * @typedef {{ ahead: number, behind: number, sha: string, spent: boolean }} Remote
  *   sha    手元の origin/<ブランチ> が指すコミット
  *   spent  origin/<ブランチ> の中身が、手元の先頭か origin/main に全部在ると分かるか（分からなければ false）
@@ -47,11 +47,14 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  *   main: Main | undefined, remote: Remote | undefined }} Local
  *   main    origin/main が手元に無ければ undefined
  *   remote  origin/<ブランチ> が手元に無ければ undefined
- * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined, gone?: boolean | undefined }
+ * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined,
+ *   stale?: number | undefined, gone?: boolean | undefined, remoteSha?: string | undefined }
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
  *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
  *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
- *   gone    origin/<ブランチ> が手元には在るのに、GitHub にはもう無い（マージした PR のブランチを消す設定で、マージのときに消えた）
+ *   stale   main へマージ済みなのに、その先頭のコミットが、手元の先頭の履歴にだけ在る PR の番号（squash でマージすると、こうなる）
+ *   gone    ブランチが GitHub に無い（まだ push していないか、マージのときに消えたか、だれかが消した）
+ *   remoteSha  GitHub に今在るブランチの先頭。分からなければ undefined
  * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined }} State
  *   fresh  新しい名前のブランチの案。リモートに在るブランチを書き換える push（force push）の代わりに使う
  * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
@@ -100,7 +103,7 @@ export function pickRepo({ given, env, url }) {
 
 /** シェルに貼れる形にする。普通のブランチの名前はそのまま。 @param {string} s */
 function quote(s) {
-  return /^[\w./@:=-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
+  return /^[\w./@:=+-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
 }
 
 /** @param {string} branch */
@@ -125,15 +128,15 @@ const SAME_NAME = '同じ名前のまま出すなら（リモートのブラン�
  * 作業ブランチを main に合わせ直す一手。
  * リモートにブランチが在れば、新しい名前のブランチに載せる（同じ名前のままだと、push に force が要る）。
  *
- * @param {string} say @param {string} note @param {{ remote: Remote | undefined, name: string }} at
+ * @param {string} say @param {string[]} why @param {{ remote: Remote | undefined, name: string }} at
  * @returns {Next}
  */
-function realignStep(say, note, { remote, name }) {
-  if (!remote) return { step: 'realign', say, notes: [note], command: 'node scripts/realign.mjs --apply' };
+function realignStep(say, why, { remote, name }) {
+  if (!remote) return { step: 'realign', say, notes: why, command: 'node scripts/realign.mjs --apply' };
   return {
     step: 'realign',
     say,
-    notes: [note, 'リモートに在るブランチは書き換えない。新しい名前のブランチに載せて、普通の push で出す',
+    notes: [...why, 'リモートに在るブランチは書き換えない。新しい名前のブランチに載せて、普通の push で出す',
       `${SAME_NAME}: node scripts/realign.mjs --apply`],
     command: `node scripts/realign.mjs --apply --new-branch ${quote(name)}`,
   };
@@ -142,9 +145,17 @@ function realignStep(say, note, { remote, name }) {
 /** @param {string} branch */
 const pullCommand = (branch) => `git pull --no-rebase origin ${quote(branch)}`;
 
+/**
+ * リモートのブランチを、手元のリモート追跡ブランチまで持ってくるコマンド。行き先まで書く。
+ * `git fetch origin <ブランチ>` だけでは、別のブランチだけを取った clone（--single-branch）で FETCH_HEAD にしか入らない。
+ *
+ * @param {string} branch
+ */
+const fetchCommand = (branch) => `git fetch origin ${quote(`+refs/heads/${branch}:refs/remotes/origin/${branch}`)}`;
+
 /** @returns {Next} */
 function fetchMain(/** @type {string} */ note) {
-  return { step: 'fetch_main', say: '手元の origin/main を新しくして、もう一度見る', notes: [note], command: 'git fetch origin main' };
+  return { step: 'fetch_main', say: '手元の origin/main を新しくして、もう一度見る', notes: [note], command: fetchCommand('main') };
 }
 
 /** @param {string} repo @param {OpenPr} pr */
@@ -309,52 +320,83 @@ export function nextStep({ repo, local, github, fresh }) {
   }
   if (!main) return fetchMain('手元に origin/main が無いので、差分を比べられない');
   if (github.unseen !== undefined) return fetchMain(`PR #${github.unseen} のマージが、手元の origin/main にまだ無い`);
-  if (remote && github.gone) {
+  if (!github.gone && github.remoteSha !== undefined && github.remoteSha !== remote?.sha) {
     return {
-      step: 'prune',
-      say: '手元に残っている古いリモート追跡ブランチを消して、もう一度見る',
-      notes: [`origin/${branch} は、GitHub にはもう無い（マージのときに消えた）。手元のリモート追跡ブランチが残っていると、リモートを書き換える push が要ると読み違える`],
-      command: `git branch -dr ${quote(`origin/${branch}`)}`,
+      step: 'fetch_branch',
+      say: 'リモートの今のブランチを取ってきて、もう一度見る',
+      notes: [`GitHub の ${branch} の先頭は ${github.remoteSha.slice(0, 7)} で、${remote
+        ? `手元の origin/${branch}（${remote.sha.slice(0, 7)}）と違う`
+        : `手元に origin/${branch} が無い`}`],
+      command: fetchCommand(branch),
     };
   }
-  if (main.tree.length === 0) {
-    if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
-    return realignStep('作業ブランチを main に合わせ直す',
-      `main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`, { remote, name });
-  }
-  if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
-  if (remote.ahead > 0 && remote.behind > 0) {
-    const note = `手元と origin/${branch} が分かれている（手元にだけ ${remote.ahead} コミット、リモートにだけ ${remote.behind} コミット）。普通の push は断られる`;
-    if (remote.spent || github.landed !== undefined) {
+  // リモート追跡ブランチにだけ在って、済んでいると言えないコミットが在るか。在るあいだは、それを捨てる一手を言わない
+  const pending = remote !== undefined && remote.behind > 0 && !remote.spent && github.landed === undefined;
+  const readTheirs = `git log --oneline ${quote(`HEAD..origin/${branch}`)}`;
+  if (remote && github.gone) {
+    if (pending) {
       return {
-        step: 'new_branch',
-        say: '新しい名前のブランチに移る（そのあとは普通の push で出せる。pull すると、済んだコミットが戻る）',
-        notes: [note, github.landed !== undefined
-          ? `リモートにだけ在るコミットは、PR #${github.landed} で main に入っている`
-          : 'リモートにだけ在るコミットの中身は、手元か main に全部在る',
-        `${SAME_NAME}: ${leaseCommand(branch, remote.sha)}`],
-        command: `git switch -c ${quote(name)}`,
+        step: 'diverged',
+        say: '手元のリモート追跡ブランチにだけ在るコミットを読んで、どちらにするかを決める',
+        notes: [`${branch} は、GitHub にはもう無い。手元の origin/${branch} にだけ在るコミットが ${remote.behind} コミット在り、済んでいるかは分からない`,
+          `要る物なら取り込む: git merge ${quote(`origin/${branch}`)}`],
+        command: readTheirs,
       };
     }
     return {
+      step: 'prune',
+      say: '手元に残っている古いリモート追跡ブランチを消して、もう一度見る',
+      notes: [`origin/${branch} は、GitHub にはもう無い。手元のリモート追跡ブランチが残っていると、リモートを書き換える push が要ると読み違える`],
+      command: `git branch -dr ${quote(`origin/${branch}`)}`,
+    };
+  }
+  if (github.stale !== undefined) {
+    return realignStep('作業ブランチを main に合わせ直す', [
+      `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`,
+      '載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す',
+    ], { remote, name });
+  }
+  const pull = () => ({ step: 'pull', say: 'リモートに在って手元に無いコミットを取り込む', notes: [`手元が origin/${branch} より ${remote?.behind} コミット後ろ`], command: pullCommand(branch) });
+  const apart = `手元と origin/${branch} が分かれている（手元にだけ ${remote?.ahead} コミット、リモートにだけ ${remote?.behind} コミット）。普通の push は断られる`;
+  if (pending) {
+    if (remote.ahead === 0) return pull();
+    return {
       step: 'diverged',
       say: 'リモートにだけ在るコミットを読んで、どちらにするかを決める',
-      notes: [note, `要る物なら取り込む: ${pullCommand(branch)}`,
+      notes: [apart, `要る物なら取り込む: ${pullCommand(branch)}`,
         `済んだ物なら、新しい名前のブランチに移って出す: git switch -c ${quote(name)}`],
-      command: `git log --oneline ${quote(`HEAD..origin/${branch}`)}`,
+      command: readTheirs,
+    };
+  }
+  if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
+  if (main.commits === 0) {
+    return {
+      step: 'behind_main',
+      say: 'main を取り込んでから、次の作業を始める',
+      notes: ['このブランチだけに在るコミットは無く、main のほうが先に進んでいる。main との差分は、main の側の変更だけ'],
+      command: 'git merge --ff-only origin/main',
+    };
+  }
+  if (main.tree.length === 0) {
+    return realignStep('作業ブランチを main に合わせ直す',
+      [`main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`], { remote, name });
+  }
+  if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
+  if (remote.ahead > 0 && remote.behind > 0) {
+    return {
+      step: 'new_branch',
+      say: '新しい名前のブランチに移る（そのあとは普通の push で出せる。pull すると、済んだコミットが戻る）',
+      notes: [apart, github.landed !== undefined
+        ? `リモートにだけ在るコミットは、PR #${github.landed} で main に入っている`
+        : 'リモートにだけ在るコミットの中身は、手元か main に全部在る',
+      `${SAME_NAME}: ${leaseCommand(branch, remote.sha)}`],
+      command: `git switch -c ${quote(name)}`,
     };
   }
   if (remote.ahead > 0) {
     return { step: 'push', say: 'push する', notes: [`手元が origin/${branch} より ${remote.ahead} コミット先`], command: pushCommand(branch) };
   }
-  if (remote.behind > 0) {
-    return { step: 'pull', say: 'リモートに在って手元に無いコミットを取り込む', notes: [`手元が origin/${branch} より ${remote.behind} コミット後ろ`], command: pullCommand(branch) };
-  }
-  if (main.merges > 0) {
-    return realignStep('PR を作る前に、作業ブランチを main に合わせ直す',
-      `origin/main..HEAD の ${main.commits} 本にマージコミットが ${main.merges} 本在る。このままだと、済んだコミットが PR と確かめの範囲に残る`,
-      { remote, name });
-  }
+  if (remote.behind > 0) return pull();
   if (local.skip && !docsOnly(main.tree)) {
     return {
       step: 'ci_skipped',
@@ -403,6 +445,11 @@ function contained(cwd, ref, into) {
   return merged !== undefined && merged === git(cwd, ['rev-parse', `${into}^{tree}`])?.trim();
 }
 
+/** sha が ref の履歴に在るか。手元に無いコミットなら false。 @param {string} cwd @param {string} sha @param {string} ref */
+function isAncestor(cwd, sha, ref) {
+  return git(cwd, ['merge-base', '--is-ancestor', sha, ref]) !== undefined;
+}
+
 /** origin/<ブランチ> と手元の先頭を比べる。手元に無ければ undefined。 @param {string} cwd @param {string} branch @returns {Remote | undefined} */
 function readRemote(cwd, branch) {
   const ref = `refs/remotes/origin/${branch}`;
@@ -410,18 +457,17 @@ function readRemote(cwd, branch) {
   const pair = sha && git(cwd, ['rev-list', '--left-right', '--count', `${ref}...HEAD`, '--']);
   if (!sha || !pair) return undefined;
   const [behind = 0, ahead = 0] = pair.trim().split(/\s+/).map(Number);
-  const spent = ahead > 0 && behind > 0 && ['HEAD', 'refs/remotes/origin/main'].some((into) => contained(cwd, ref, into));
+  const spent = behind > 0 && ['HEAD', 'refs/remotes/origin/main'].some((into) => contained(cwd, ref, into));
   return { ahead, behind, sha, spent };
 }
 
 /** 手元の状態を読む。git のリポジトリでなければ投げる。 @param {string} cwd @returns {Local} */
 export function readLocal(cwd) {
   const { head, dirty } = lookTree(cwd);
-  const branch = git(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() || undefined;
+  // --short は使わない。同じ名前のタグが在ると、heads/work のような別の名前を返す
+  const branch = git(cwd, ['symbolic-ref', '-q', 'HEAD'])?.trim().replace(/^refs\/heads\//, '') || undefined;
   const mainSha = git(cwd, ['rev-parse', '--verify', '-q', 'refs/remotes/origin/main'])?.trim();
   const tree = mainSha && changed(cwd, 'refs/remotes/origin/main..HEAD');
-  const count = (/** @type {string[]} */ ...more) =>
-    Number(git(cwd, ['rev-list', '--count', ...more, 'refs/remotes/origin/main..HEAD', '--']));
   return {
     branch,
     head,
@@ -429,7 +475,12 @@ export function readLocal(cwd) {
     dirty,
     main: mainSha && tree
       // 分かれた所が無い（浅い clone で届かない）ときは、ツリーの差分で代える
-      ? { commits: count(), merges: count('--merges'), same: mainSha === head, tree, range: changed(cwd, 'refs/remotes/origin/main...HEAD') ?? tree }
+      ? {
+        commits: Number(git(cwd, ['rev-list', '--count', 'refs/remotes/origin/main..HEAD', '--'])),
+        same: mainSha === head,
+        tree,
+        range: changed(cwd, 'refs/remotes/origin/main...HEAD') ?? tree,
+      }
       : undefined,
     remote: branch ? readRemote(cwd, branch) : undefined,
   };
@@ -479,7 +530,9 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
         last: latest && { number: latest.number, merged: Boolean(latest.merged_at) },
         unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number,
         landed: merged.find((/** @type {any} */ p) => local.remote && p.head?.sha === local.remote.sha)?.number,
-        gone: Boolean(local.remote) && branchGone(gh, base, local.branch),
+        stale: merged.find((/** @type {any} */ p) => p.head?.sha && isAncestor(cwd, p.head.sha, 'HEAD')
+          && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main'))?.number,
+        ...readBranch(gh, base, local.branch),
       };
     }
     const pr = get(`${base}/pulls/${found.number}`, (v) => typeof v.head?.sha === 'string' && typeof v.draft === 'boolean');
@@ -501,7 +554,7 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
         draft: pr.draft,
         mergeable: pr.mergeable_state ?? 'unknown',
         head: pr.head.sha,
-        ahead: git(cwd, ['merge-base', '--is-ancestor', pr.head.sha, 'HEAD']) !== undefined,
+        ahead: isAncestor(cwd, pr.head.sha, 'HEAD'),
         checks,
       },
     };
@@ -515,19 +568,27 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
 }
 
 /**
- * ブランチが GitHub にもう無いか。無いと言うのは、GitHub が 404 を返したときだけ。
+ * GitHub に今在るブランチを読む。無いと言うのは、GitHub が 404 を返したときだけ。
  * ほかの失敗は、読めなかったこととして投げ直す（消えたと読むと、在るブランチのリモート追跡ブランチを消させてしまう）。
+ * 返事から先頭のコミットが読めなければ、分からないものとして remoteSha を付けない。
  *
  * @param {(path: string) => string} gh @param {string} base @param {string} branch
+ * @returns {{ gone: boolean, remoteSha?: string }}
  */
-function branchGone(gh, base, branch) {
+function readBranch(gh, base, branch) {
+  let raw;
   try {
-    gh(`${base}/branches/${branch.split('/').map(encodeURIComponent).join('/')}`);
-    return false;
+    raw = gh(`${base}/branches/${branch.split('/').map(encodeURIComponent).join('/')}`);
   } catch (e) {
     const err = /** @type {{ stderr?: unknown, message?: unknown }} */ (e);
-    if (/\bHTTP 404\b/.test(`${String(err.stderr ?? '')}\n${String(err.message ?? '')}`)) return true;
+    if (/\bHTTP 404\b/.test(`${String(err.stderr ?? '')}\n${String(err.message ?? '')}`)) return { gone: true };
     throw e;
+  }
+  try {
+    const sha = JSON.parse(raw)?.commit?.sha;
+    return typeof sha === 'string' ? { gone: false, remoteSha: sha } : { gone: false };
+  } catch {
+    return { gone: false };
   }
 }
 
