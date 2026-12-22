@@ -22,6 +22,25 @@ const git = (...args) =>
 const changed = (from, to) => git('diff', '--name-only', '--no-renames', '-z', from, to, '--').split('\0').filter(Boolean);
 
 const [remote = 'origin', ...rest] = process.argv.slice(2);
+
+/**
+ * この push が新しく外に出すファイルだけを残す。
+ *
+ * main を取り込んだ push や、main の上に載せ直した push では、前の先頭との差分に main のコードが混ざる。
+ * それは main に在る中身そのままで、この push が新しく出すものではない。押す先頭での中身が
+ * `<remote>/main` と同じファイルを外す（合図の付いた文書を積んだだけの push を、コードの push と読んで止めていた）。
+ * main が手元に無ければ外さない（比べられないので、止める側に倒す）。
+ */
+const notFromMain = (files, to) => {
+  let differs;
+  try {
+    differs = new Set(changed(`refs/remotes/${remote}/main`, to));
+  } catch {
+    return files;
+  }
+  return files.filter((f) => differs.has(f));
+};
+
 // 押すものは一つずつ渡る（二本以上を押すと、二つ以上。前は最後の一つしか見なかった）。どれか一つでも止めるなら止める
 for (const item of rest) {
   let why;
@@ -29,11 +48,11 @@ for (const item of rest) {
     const [from, to] = item.split('..');
     if (to) {
       const push = { files: changed(from, to), message: git('log', '-1', '--format=%B', to) };
-      why = docsOnlyPush(push) ?? skippedCodePush(push);
+      why = docsOnlyPush(push) ?? skippedCodePush({ ...push, files: notFromMain(push.files, to) });
     } else {
       // 前の sha が無いので、範囲は main との分かれ目から。文書だけかは見ない（まだ PR が無いので、CI は起きない）
       const base = git('merge-base', `refs/remotes/${remote}/main`, item).trim();
-      why = skippedCodePush({ files: changed(base, item), message: git('log', '-1', '--format=%B', item) });
+      why = skippedCodePush({ files: notFromMain(changed(base, item), item), message: git('log', '-1', '--format=%B', item) });
     }
   } catch {
     // 範囲が読めないなら、止めない。止める側が勝手に止まるのがいちばん困る。

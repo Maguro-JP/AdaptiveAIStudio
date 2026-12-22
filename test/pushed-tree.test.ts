@@ -481,6 +481,47 @@ describe('CI を飛ばす合図の付いた先頭', sourceOnly, () => {
     assert.equal(last.ok, true, `通り道で押せない: ${last.text}`);
   });
 
+  test('**main を取り込んだあとに、合図の付いた文書だけを積む push は止めない。自分のコードも一緒なら止める（対）**', async () => {
+    // 前の先頭との差分には main のコードが混ざる。それは main に在る中身そのままで、この push が新しく出すものではない
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '足した');
+    const first = push(work, ['origin', 'feature']);
+    assert.equal(first.ok, true, `合図の無いコードが押せない: ${first.text}`);
+    git('checkout', '-q', 'main');
+    await commit('src/other.ts', 'ほかの人のコード');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    git('merge', '-q', '--no-edit', 'origin/main');
+    await commit('docs/a.md', '報告 [skip ci]');
+    const merged = push(work, ['origin', 'feature']);
+    assert.equal(merged.ok, true, `main から来たコードを、この push のコードと読んで止めた: ${merged.text}`);
+
+    await commit('src/c.ts', '自分のコード');
+    await commit('docs/b.md', '報告 2 [skip ci]');
+    const mine = push(work, ['origin', 'feature']);
+    assert.equal(mine.ok, false, `自分のコードが、合図の付いた先頭で押せてしまった: ${mine.text}`);
+    assert.match(mine.text, /src\/c\.ts/, `どのコードかを言っていない: ${mine.text}`);
+    assert.doesNotMatch(mine.text, /src\/other\.ts/, `main のコードを数えた: ${mine.text}`);
+  });
+
+  test('**main と自分の両方が変えたファイルは、取り込んだ結果が新しい中身なので止める**', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '自分の版');
+    assert.equal(push(work, ['origin', 'feature']).ok, true);
+    git('checkout', '-q', 'main');
+    await commit('src/b.ts', 'main の版');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    // 衝突を自分の側で解いた形。出来た中身は、前の先頭とも main とも違う
+    spawnSync('git', ['merge', '-q', '--no-edit', 'origin/main'], { cwd: work });
+    await writeFile(join(work, 'src', 'b.ts'), '解いた版\n');
+    git('add', '--', 'src/b.ts');
+    git('commit', '-q', '-m', '取り込んだ [skip ci]');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, false, `取り込んで出来た新しい中身が、合図の付いた先頭で押せてしまった: ${r.text}`);
+    assert.match(r.text, /src\/b\.ts/);
+  });
+
   test('**文書だけなら、日本語の名前でも、合図を付けて押せる（対）**', async () => {
     // git は日本語の名前を引用符付きで出すことがある。そのまま読むと docs/ の下に見えず、コードとして止める
     const { work, commit } = await started();

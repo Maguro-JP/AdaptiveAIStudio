@@ -29,14 +29,36 @@ const DOCS = [
 export const SKIP_MARK = '[skip ci]';
 
 /**
- * GitHub が push と pull_request を起こさない合図。コミットのメッセージのどこに在っても効く。
+ * GitHub が push と pull_request を起こさない合図。先頭のコミットのメッセージに在れば効く
+ * （GitHub Docs の Skipping workflow runs。2026-12-22 に読んだ）。
  * 並びはここにだけ置く（`pr-flow.mjs` もここから読む）。
  */
-const SKIP_WORDS = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i;
+const SKIP_MARKS = ['[skip ci]', '[ci skip]', '[no ci]', '[skip actions]', '[actions skip]'];
 
-/** コミットのメッセージに、CI を飛ばす合図が在るか。 @param {string} message */
+/** 同じ文書に在る、もう一つの飛ばし方。メッセージの終わりに、空行を 2 つ置いて書く。 */
+const SKIP_TRAILER = /^skip-checks:[ \t]*true[ \t]*$/im;
+
+/**
+ * GitHub が CI を飛ばすかもしれないメッセージか。**止める側**（`skippedCodePush`、`pr-flow.mjs`）が使う。
+ *
+ * 文書は、大文字と小文字を区別するかも、`skip-checks` の前の空行が足りないとどうなるかも書いていない。
+ * 分からない所は「飛ばす」と読む。「飛ばさない」と読んで外れると、コードが確かめられないまま PR に載る。
+ *
+ * @param {string} message
+ */
 export function hasSkipMark(message) {
-  return SKIP_WORDS.test(message);
+  const lower = message.toLowerCase();
+  return SKIP_MARKS.some((mark) => lower.includes(mark)) || SKIP_TRAILER.test(message);
+}
+
+/**
+ * GitHub が CI を飛ばすと文書に書いてある綴りが、そのまま在るか。**通す側**（`docsOnlyPush`）が使う。
+ * 分からない所は「飛ばさない」と読む。「飛ばす」と読んで外れると、文書だけの push で CI が起きる。
+ *
+ * @param {string} message
+ */
+export function skipsForSure(message) {
+  return SKIP_MARKS.some((mark) => message.includes(mark));
 }
 
 /** 文書か。 @param {string} file */
@@ -55,7 +77,7 @@ export function docsOnlyPush(push) {
   // 何も変わっていないなら、言うことは無い。
   if (files.length === 0) return undefined;
   if (!files.every(isDoc)) return undefined;
-  if (hasSkipMark(push.message)) return undefined;
+  if (skipsForSure(push.message)) return undefined;
   return `文書だけの push です（${files.length} ファイル）。このまま出すと CI が 1 回ぶん起きます。\n`
     + `  ・次のコードの push にまとめる\n`
     + `  ・題に ${SKIP_MARK} を足す（git commit --amend）\n`

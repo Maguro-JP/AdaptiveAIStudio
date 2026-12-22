@@ -106,7 +106,7 @@ fi
 
 if [ "$pushing_talk" = "1" ]; then
   echo "== 引き継ぎと連絡の専用のブランチ（claude/handoff-talk）なので、確かめずに通します"
-  echo "   送るのは引き継ぎと連絡の文書だけで、作業のワークツリーは送りません。"
+  echo "   main には取り込まれないブランチです。送る中身は確かめていません。"
   exit 0
 fi
 
