@@ -50,7 +50,7 @@ export function wayToSave(at: Pick<Stats, 'isFile' | 'isSymbolicLink' | 'isChara
 }
 
 /** 保存先の種類を見る。リンクは辿らない。 */
-const kindAt = (path: string): Promise<Stats | undefined> => lstat(path).catch(() => undefined);
+const kindAt = (path: string): Promise<Stats | undefined> => lstat(path).catch(() => undefined); // no-fake: ignore（見られないときは、続く読み書きの失敗が「読めない」「書けなかった」と返す）
 
 /** 保存先を見て、書き方を決める。見られないときは `replace`（書けない理由は、書くときの失敗で分かる）。 */
 export async function wayToSaveAt(path: string): Promise<SaveWay> {
@@ -177,7 +177,7 @@ export function saveMerged(
   // 文字デバイスには守る中身が無いので、錠を取らない（`/dev` に錠のファイルを作らない。root でなければ作れずに失敗する）
   return inOrder(path, () => wayToSaveAt(path)
     .then((way) => (way === 'direct' ? save() : withFileLock(path, save)))
-    .catch(() => false));
+    .catch(() => false)); // no-fake: ignore（失敗は false で呼び元に返す。握りつぶさない）
 }
 
 /** 一時ファイルに書いてから名前を付け替える（普通のファイルでない保存先は `wayToSave` のとおり）。並びは呼ぶ側が決める。 */
