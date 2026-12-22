@@ -47,10 +47,11 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  *   main: Main | undefined, remote: Remote | undefined }} Local
  *   main    origin/main が手元に無ければ undefined
  *   remote  origin/<ブランチ> が手元に無ければ undefined
- * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined }
+ * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined, gone?: boolean | undefined }
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
  *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
  *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
+ *   gone    origin/<ブランチ> が手元には在るのに、GitHub にはもう無い（マージした PR のブランチを消す設定で、マージのときに消えた）
  * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined }} State
  *   fresh  新しい名前のブランチの案。リモートに在るブランチを書き換える push（force push）の代わりに使う
  * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
@@ -308,6 +309,14 @@ export function nextStep({ repo, local, github, fresh }) {
   }
   if (!main) return fetchMain('手元に origin/main が無いので、差分を比べられない');
   if (github.unseen !== undefined) return fetchMain(`PR #${github.unseen} のマージが、手元の origin/main にまだ無い`);
+  if (remote && github.gone) {
+    return {
+      step: 'prune',
+      say: '手元に残っている古いリモート追跡ブランチを消して、もう一度見る',
+      notes: [`origin/${branch} は、GitHub にはもう無い（マージのときに消えた）。手元のリモート追跡ブランチが残っていると、リモートを書き換える push が要ると読み違える`],
+      command: `git branch -dr ${quote(`origin/${branch}`)}`,
+    };
+  }
   if (main.tree.length === 0) {
     if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
     return realignStep('作業ブランチを main に合わせ直す',
@@ -470,6 +479,7 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
         last: latest && { number: latest.number, merged: Boolean(latest.merged_at) },
         unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number,
         landed: merged.find((/** @type {any} */ p) => local.remote && p.head?.sha === local.remote.sha)?.number,
+        gone: Boolean(local.remote) && branchGone(gh, base, local.branch),
       };
     }
     const pr = get(`${base}/pulls/${found.number}`, (v) => typeof v.head?.sha === 'string' && typeof v.draft === 'boolean');
@@ -501,6 +511,23 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
     if (err.code === 'ENOENT') return { ok: false, reason: 'gh_missing', detail: 'gh が見つからない' };
     const said = String(err.stderr || err.message).trim().split('\n')[0];
     return { ok: false, reason: 'gh_failed', detail: `gh が失敗した: ${said}` };
+  }
+}
+
+/**
+ * ブランチが GitHub にもう無いか。無いと言うのは、GitHub が 404 を返したときだけ。
+ * ほかの失敗は、読めなかったこととして投げ直す（消えたと読むと、在るブランチのリモート追跡ブランチを消させてしまう）。
+ *
+ * @param {(path: string) => string} gh @param {string} base @param {string} branch
+ */
+function branchGone(gh, base, branch) {
+  try {
+    gh(`${base}/branches/${branch.split('/').map(encodeURIComponent).join('/')}`);
+    return false;
+  } catch (e) {
+    const err = /** @type {{ stderr?: unknown, message?: unknown }} */ (e);
+    if (/\bHTTP 404\b/.test(`${String(err.stderr ?? '')}\n${String(err.message ?? '')}`)) return true;
+    throw e;
   }
 }
 

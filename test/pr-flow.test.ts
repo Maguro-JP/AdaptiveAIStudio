@@ -66,6 +66,9 @@ describe('次の一手', () => {
     ['main と同じ', local({ main: mainOf([], { commits: 0, same: true }) }), noPr, 'aligned'],
     ['差分は無いが、済んだコミットが残る', local({ main: mainOf([], { commits: 3 }) }), noPr, 'realign'],
     ['マージが手元の origin/main にまだ無い', local(), { ok: true, last: { number: 6, merged: true }, unseen: 6 }, 'fetch_main'],
+    ['リモートのブランチが GitHub から消えている', local(), { ok: true, gone: true }, 'prune'],
+    ['消えていても、マージが手元の origin/main に無ければ、先に取ってくる', local(), { ok: true, gone: true, unseen: 6 }, 'fetch_main'],
+    ['手元にリモート追跡ブランチが無ければ、消えていても言うことは無い', local({ remote: undefined }), { ok: true, gone: true }, 'push'],
     ['手元に origin/main が無い', local({ main: undefined }), noPr, 'fetch_main'],
     ['リモートにブランチが無い', local({ remote: undefined }), noPr, 'push'],
     ['リモートより先', local({ remote: remoteOf(2, 0) }), noPr, 'push'],
@@ -272,6 +275,27 @@ describe('手元と GitHub を読むところから', () => {
     assert.equal(nextOf(cwd, noPulls).step, 'realign');
     git('reset', '-q', '--keep', 'refs/remotes/origin/main');
     assert.equal(nextOf(cwd, noPulls).step, 'aligned');
+  });
+
+  test('**マージのときに GitHub が消したブランチは、手元の古いリモート追跡ブランチを消してから、同じ名前のまま合わせ直す。読めなかったことを、消えたと読まない**', async () => {
+    const { cwd, git } = await repo(['src/a.ts']);
+    git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+    const gh = (status: string) => (path: string): string => {
+      if (path.includes('/branches/')) throw Object.assign(new Error('gh failed'), { stderr: `gh: Not Found (HTTP ${status})` });
+      return '[]';
+    };
+    const gone = nextOf(cwd, gh('404'));
+    assert.equal(gone.step, 'prune');
+    assert.equal(gone.command, 'git branch -dr origin/work');
+    git(...gone.command.split(' ').slice(1));
+    const after = nextOf(cwd, gh('404'));
+    assert.equal(after.step, 'realign');
+    assert.equal(after.command, 'node scripts/realign.mjs --apply');
+    // 404 のほかの失敗は、読めなかったこと。消えたと読んで、在るブランチのリモート追跡ブランチを消させない
+    git('update-ref', 'refs/remotes/origin/work', 'HEAD');
+    const broken = run(cwd, gh('500'), '--json');
+    assert.equal(broken.code, UNREAD_EXIT);
+    assert.equal(JSON.parse(broken.text).next.step, 'github_unreadable');
   });
 
   describe('手元とリモートが分かれているとき、断られる push を出さない', () => {

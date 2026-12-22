@@ -37,6 +37,7 @@ GitHub を読めなかったときは、通ったとも落ちたとも言わず�
 | `merge`、`docs_only_merge` | マージできる |
 | `conflict`、`blocked` | main と衝突している。または、まだマージできない |
 | `fetch_main` | 手元の origin/main が古い |
+| `prune` | リモートのブランチが、GitHub からもう消えている。手元に残った古いリモート追跡ブランチ（origin/<ブランチ>）を消す |
 | `realign` | マージのあと、作業ブランチを main に載せ直す |
 | `aligned` | することは無い。次の作業を始めてよい |
 | `github_unreadable` | GitHub を読めない。手元だけでは決めない |
