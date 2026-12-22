@@ -57,6 +57,22 @@ describe('設定の形', () => {
   test('**守りの一覧を文字列一つで書いたら断る**（一字ずつの型として入り、守りが黙って外れていた）', async () => {
     await assert.rejects(load('{"harness":{"protectedPaths":"secrets/**"}}'), (e) => e instanceof ConfigBroken);
   });
+  for (const [name, body] of [
+    ['agent.allowedCommands', '{"agent":{"allowedCommands":"npm"}}'],
+    ['agent.allowedCommands', '{"agent":{"allowedCommands":[1]}}'],
+    ['network.allowedHosts', '{"network":{"allowedHosts":"example.com"}}'],
+    ['network.allowedHosts', '{"network":{"allowedHosts":[null]}}'],
+    ['network', '{"network":"example.com"}'],
+  ] as const) {
+    test(`形の違う ${name} を、項目の名前を言って断る: ${body}`, async () => {
+      await assert.rejects(load(body), (e) => e instanceof ConfigBroken && e.message.startsWith(`${name} `));
+    });
+  }
+  test('正しい形と null の allowedCommands・allowedHosts は、今までどおり読む（対）', async () => {
+    const { config } = await load('{"agent":{"allowedCommands":["npm"]},"network":{"allowedHosts":["example.com"]}}');
+    assert.deepEqual([config.agent?.allowedCommands, config.network?.allowedHosts], [['npm'], ['example.com']]);
+    await load('{"agent":{"allowedCommands":null},"network":{"allowedHosts":null}}'); // 投げれば落ちる
+  });
   test('**runtime.kind の綴りの間違いを断る**', async () => {
     await assert.rejects(load('{"runtime":{"kind":"llama.cpp"}}'), (e) => e instanceof ConfigBroken && /inproc/.test(e.message));
   });

@@ -638,7 +638,7 @@ function checkShape(parsed: unknown, path: string): asserts parsed is Partial<Aa
   };
   listOf(parsed.providers, 'providers', 'object');
   listOf(parsed.candidates, 'candidates', 'string');
-  for (const key of ['agent', 'runtime', 'harness', 'initiative', 'panel', 'mcp'] as const) {
+  for (const key of ['agent', 'runtime', 'harness', 'initiative', 'panel', 'mcp', 'network'] as const) {
     if (parsed[key] !== undefined && !isObj(parsed[key])) throw new ConfigBroken(`${key} は { } で囲んだ形で書いてください。`);
   }
   const agent = parsed.agent as Record<string, unknown> | undefined;
@@ -649,6 +649,10 @@ function checkShape(parsed: unknown, path: string): asserts parsed is Partial<Aa
   }
   // 守りの一覧を文字列一つで書くと、一字ずつの型として入り、守ったつもりの道が守られなかった（黙って外れる）
   listOf((parsed.harness as Record<string, unknown> | undefined)?.protectedPaths, 'harness.protectedPaths', 'string');
+  // 文字列一つで書くと、許可するコマンドは起動の途中で TypeError になり、行き先は一字ずつの集合になってどこへも繋がらなかった。
+  // null は使う側が既定で受けているので、書いていないのと同じに扱う
+  listOf(agent?.allowedCommands ?? undefined, 'agent.allowedCommands', 'string');
+  listOf((parsed.network as Record<string, unknown> | undefined)?.allowedHosts ?? undefined, 'network.allowedHosts', 'string');
   const kind = (parsed.runtime as Record<string, unknown> | undefined)?.kind;
   // 綴りを間違えると、黙って Ollama の口へ繋ぎに行っていた（GGUF を置けば動く道に辿り着けない）。
   // `none`（手元の口をこちらで動かさない。書いた繋ぎ先にそのまま繋ぐ）は、ollama と同じ道を通る値として受ける
