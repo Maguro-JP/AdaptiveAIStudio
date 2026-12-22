@@ -417,7 +417,7 @@ describe('新しい名前のブランチに載せ直す（--new-branch）', () =
     const added = r.commit('new.txt', 'new\n', '新しい題');
     return { r, added, local: r.git('rev-parse', 'work'), remote: r.git('rev-parse', 'origin/work') };
   }
-  const remoteHead = (r: Clone, branch: string): string => r.git('ls-remote', 'origin', `refs/heads/${branch}`).split(/\s/)[0];
+  const remoteHead = (r: Clone, branch: string): string => r.git('ls-remote', 'origin', `refs/heads/${branch}`).split(/\s/)[0] ?? '';
 
   test('**元のブランチを手元もリモートも動かさずに、新しい名前で origin/main の上に載る。push は普通の push で通る**', async () => {
     const { r, added, local, remote } = await merged();
