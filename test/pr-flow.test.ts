@@ -343,6 +343,29 @@ describe('手元と GitHub を読むところから', () => {
     assert.equal(JSON.parse(broken.text).next.step, 'github_unreadable');
   });
 
+  test('**マージのあと fetch していない手元で、新しい名前のブランチへ移っても、先に main を取ってくる、と言う**（取ってくる前に合わせ直すと、何も進まない）', async () => {
+    const { cwd, head, git } = await repo(['src/a.ts']);
+    git('switch', '-q', '-c', 'nn');
+    git('commit', '-q', '--allow-empty', '-m', 'more');
+    const merged = { number: 7, state: 'closed', merged_at: '2999-01-01T00:00:00Z', merge_commit_sha: OTHER, base: { ref: 'main' }, head: { sha: head } };
+    const closed = (pull: Over) => (path: string): string => (path.includes('state=closed') ? JSON.stringify([pull]) : '[]');
+    assert.equal(nextOf(cwd, closed(merged)).step, 'fetch_main');
+    // マージの結果がもう手元に在ると読める形（古いマージ）では、合わせ直す、と言う
+    assert.equal(nextOf(cwd, closed({ ...merged, merged_at: '2001-01-01T00:00:00Z' })).step, 'realign');
+  });
+
+  test('**同じ名前のブランチのマージ済みの PR が、最近の一覧に載っていなくても、済んだコミットを見落とさない**', async () => {
+    const { cwd, head, git } = await repo(['src/a.ts']);
+    git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+    writeFileSync(join(cwd, 'src/b.ts'), 'b\n');
+    git('add', 'src/b.ts');
+    git('commit', '-q', '-m', 'more');
+    const merged = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: OTHER, base: { ref: 'main' }, head: { sha: head } };
+    // ブランチの名前で引いた一覧には在るが、最近の閉じた PR の一覧（30 件）には載っていない
+    const gh = (path: string): string => (path.includes('/pulls?head=') ? JSON.stringify([merged]) : '[]');
+    assert.equal(nextOf(cwd, gh).step, 'realign');
+  });
+
   describe('手元とリモートが分かれているとき、断られる push を出さない', () => {
     /** work を squash で main に入れ、手元を main に合わせ直して、1 コミット足した形。リモートの work は残っている。 */
     async function realigned() {

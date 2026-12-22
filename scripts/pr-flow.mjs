@@ -586,13 +586,15 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
     if (!found) {
       // main 以外へのマージは、origin/main をいくら新しくしても来ない
       const merged = pulls.filter((/** @type {any} */ p) => p.merged_at && p.base?.ref === 'main');
+      const { unseen: unseenLeft, ...left } = readStale(gh, base, local, cwd, merged);
       return {
         ok: true,
         open: undefined,
         last: latest && { number: latest.number, merged: Boolean(latest.merged_at) },
-        unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number,
+        // 別の名前のブランチへ移った手元では、名前で引いた一覧にマージが出ない。残っているコミットの PR でも見る
+        unseen: merged.find((/** @type {any} */ p) => unseenMerge(cwd, p))?.number ?? unseenLeft,
         landed: merged.find((/** @type {any} */ p) => local.remote && p.head?.sha === local.remote.sha)?.number,
-        ...readStale(gh, base, local, cwd),
+        ...left,
         ...readBranch(gh, base, local.branch),
       };
     }
@@ -633,19 +635,28 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
  * コミットの繋がりだけで見る。ブランチの名前で引くと、マージのあとに別の名前のブランチへ移った手元で見落とす。
  * 一覧の返事が思った形でなければ、残っているコミットは無いものとする。gh の失敗は、そのまま投げる。
  *
+ * 最近の一覧に載っていない古い PR を見落とさないよう、ブランチの名前で引いた一覧のマージ済みの PR（known）も候補に足す。
+ * マージの結果が手元の origin/main にまだ無い PR が在れば、その番号を unseen で返す（取ってくる前に合わせ直すと、
+ * 載せ直す先が古く、何も進まない一手を言い続ける）。
+ *
  * @param {(path: string) => string} gh @param {string} base @param {Local} local @param {string} cwd
- * @returns {{ stale?: number, keep?: string[] }}
+ * @param {readonly any[]} [known]
+ * @returns {{ stale?: number, keep?: string[], unseen?: number }}
  */
-function readStale(gh, base, local, cwd) {
+function readStale(gh, base, local, cwd, known = []) {
   const raw = gh(`${base}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30`);
   /** @type {unknown} */
-  let pulls;
-  try { pulls = JSON.parse(raw); } catch { return {}; }
-  if (!Array.isArray(pulls)) return {};
+  let recent;
+  try { recent = JSON.parse(raw); } catch { recent = []; }
+  const numbers = new Set();
+  const pulls = [...(Array.isArray(recent) ? recent : []), ...known]
+    .filter((p) => typeof p?.number === 'number' && !numbers.has(p.number) && numbers.add(p.number));
   const left = pulls.filter((p) => p?.merged_at && p.base?.ref === 'main' && typeof p.head?.sha === 'string'
     && isAncestor(cwd, p.head.sha, 'HEAD') && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main'));
   if (left.length === 0) return {};
   const stale = left[0].number;
+  const unseen = left.find((p) => unseenMerge(cwd, p))?.number;
+  if (unseen !== undefined) return { stale, unseen };
   if (!local.main?.ancestor || local.main.replayable) return { stale };
   // 残っている PR が 2 つ以上なら、どの PR のコミットも並びに入れない
   const keep = git(cwd, ['rev-list', '--reverse', '--topo-order', '--no-merges', '--abbrev-commit',
