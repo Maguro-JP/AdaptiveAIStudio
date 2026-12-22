@@ -198,7 +198,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-015 counting.ts が chooseModel に hasGpu を渡さず、コメント（GPU 無しとして選ぶ・candidates からは引かない）と実装が食い違う
 - 重さ: 軽い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-15・2026-12-16
 - Issue:
@@ -206,7 +206,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: 1GB と 4GB の 2 つで chooseModel(ms, 16e9) を呼ぶと big.gguf（largest）、hasGpu: false を渡すと small.gguf（2026-12-21 に node で確かめた）
 - 直したコミット: 4d98d48
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-22 14:52
 - 担当: 担当 b-015（Agent、opus）（2026-12-22 14:31）
 
 ## B-016 材料の無い札で、空の subject の札が保存される
@@ -235,19 +235,19 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-018 IdeaStore.save の失敗を IdeaService が無視し、残せていないのに残せたように見せる
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-17-0220
 - Issue:
 - 症状: IdeaStore.save は、読めなかった蔵（上書きしない）と書けなかったときに false を返すが、IdeaService の 11 箇所はどれも戻り値を見ない。札を残す・テーマを足すが画面では成功し、次に開くと消えている（本物と判定）
 - 再現の手順: store.json をフォルダにして読めない蔵を作り、IdeaService.registerTheme を呼ぶと、直す前は成功で返る（test/ideas.test.ts の「蔵に書けないとき」）
-- 直したコミット: このコミット（B-018 を確認待ちにしたコミット）
+- 直したコミット: 83901b9
 - 修正版:
-- 直した日: 2026-12-21
+- 直した日: 2026-12-22 14:52
 
 ## B-019 checkShape が roles・agent.allowedCommands・network.allowedHosts の形を見ない
 - 重さ: 軽い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-12・2026-12-17
 - Issue:
@@ -255,7 +255,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: parseConfigText に {"agent":{"allowedCommands":"npm"}}・{"network":{"allowedHosts":"example.com"}}・{"roles":{"id":"x"}} を渡すと、どれも断らずに通る（2026-12-21 に node で確かめた）
 - 直したコミット: 1441ad9
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-22 14:52
 - 担当: 担当 b-019（Agent、opus）（2026-12-22 14:31）
 - 根拠: roles は対象から外した。docs/DECISIONS.md の 2026-10-05 の決定（形の違う roles は読まずに理由を言い、起動は止めない）の通りに動いていて、{"roles":{"id":"x"}} は「roles: 並びではないので読みませんでした」と言って読み込む（担当が動かして確かめた。試験は test/roles-core-gaps.test.ts）
 
@@ -273,27 +273,27 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-021 gitWriteTargets が前に付く選択肢のうち -C・-c の値しか飛ばさず、git --work-tree . rm .env などが protected-paths を素通りする
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-15
 - Issue:
 - 症状: src/harness/builtin-rules.ts の gitWriteTargets が --git-dir・--work-tree・--namespace・--super-prefix・--config-env の値（次の語）をサブコマンドと読み、守っているファイルの書き換えを照らさない。git 2.43.0 で git --work-tree . rm .env が .env を消し、git --git-dir .git restore .env が戻すことを確かめた（本物と判定）
 - 再現の手順: protectedPaths(['**/.env']) の pre に run_command 'git --work-tree . rm .env' を渡すと、直す前は allow（test/guard-bypass-gaps.test.ts の「値を別の語で取る git の前の選択肢」）
-- 直したコミット: このコミット（B-021 を確認待ちにしたコミット）
+- 直したコミット: cd897f5
 - 修正版:
-- 直した日: 2026-12-21
+- 直した日: 2026-12-22 14:52
 
 ## B-022 配る形（bundle）に checks/ が入らず、配る形の試験が checks/code.json の ENOENT で落ちる
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の CI #561・#564 の見張り
 - Issue:
 - 症状: scripts/bundle.mjs の PAYLOAD に checks が無い。test/ の 10 のファイル（code-checks・phone-checks・work-checks など）が checks/*.json・*.ids を読むので、npm run check:bundle と CI の bundle / Windows で ENOENT になる（本物と判定）
 - 再現の手順: test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる」が、直す前は checks を挙げて落ちる
-- 直したコミット: このコミット（B-022 を確認待ちにしたコミット）
+- 直したコミット: 1050eaf
 - 修正版:
-- 直した日: 2026-12-21
+- 直した日: 2026-12-22 14:52
 
 ## B-023 CHANGELOG.md が無い
 - 重さ: 軽い
@@ -309,7 +309,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-024 pre-push が、引き継ぎと連絡のブランチ（claude/handoff-talk）への push を文書だけの push として止め、引き継ぎが外に出ない
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-22 14:32
 - 知った所: 2026-12-22 の開発（毎ターンの「引き継ぎ: push できない」の原因を調べた）
 - Issue: #276
@@ -317,11 +317,11 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: git push --dry-run origin refs/handoff-talk/local:refs/heads/claude/handoff-talk を打つと、pre-push が「文書だけの push です」で止める（2026-12-22 に出力で確かめた）
 - 直したコミット: 55b2b53
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-22 14:52
 
 ## B-025 CI を飛ばす合図の付いた先頭でコードを押しても push の手前で止まらず、PR の CI が起きないままコードが PR に載る
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-22 14:32
 - 知った所: 2026-12-22 の開発（PR #271 でチェックが 0 件だった原因を調べた）
 - Issue: #277
@@ -329,11 +329,11 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: コードのコミットの後ろに [skip ci] の付いた文書のコミットを積んで push し、その先頭で PR を開くと、チェックが 0 件になる（2026-12-14 の PR #271 で起きた）
 - 直したコミット: e30c106
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-22 14:52
 
 ## B-026 squash マージのあと、済んだコミットが作業ブランチに残り続け、PR の前の確かめが古いコミットメッセージを拾って PR を作れない
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-22 14:32
 - 知った所: 2026-12-22 の開発（PR を作れない原因を調べた）
 - Issue: #278
@@ -341,7 +341,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: squash マージのあとに git merge origin/main で進めると、git log origin/main..HEAD に済んだコミットが残る。precheck の commit messages が古いメッセージで落ち、pr_gate が PR の作成を止める（2026-12-21 から）
 - 直したコミット: 6068b01
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-22 14:52
 
 ## B-027 doctor の「読むモデル」と local-ready が chooseModel に速いメモリの計画（fast）を渡さず、画面と違うモデルを選びうる
 - 重さ: 軽い
