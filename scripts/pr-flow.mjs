@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import { docsOnlyPush, hasSkipMark } from './docs-only-push.mjs';
 import { lookTree } from './git-tree.mjs';
 import { isMain } from './is-main.mjs';
+import { nextBranchName } from './realign.mjs';
 
 /** GitHub か owner/repo が読めなかったときの終了コード。 */
 export const UNREAD_EXIT = 3;
@@ -50,7 +51,8 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
  *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
  *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
- * @typedef {{ repo: string | undefined, local: Local, github: Github }} State
+ * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined }} State
+ *   fresh  新しい名前のブランチの案。リモートに在るブランチを書き換える push（force push）の代わりに使う
  * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
  *   step   機械が読む決めた値
  *   say    次にすること
@@ -77,8 +79,9 @@ export function docsOnly(files) {
  * @param {string | undefined} url
  */
 export function repoFromUrl(url) {
-  const m = /^(?:https?|ssh):\/\/(?:[^/@]*@)?(?:(?:www\.|ssh\.)?github\.com(?::\d+)?|[^/]+\/git)\/([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? '')
-    ?? /^(?:[^/@:]+@)?github\.com:([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? '');
+  const text = url ?? '';
+  const m = text.match(/^(?:https?|ssh):\/\/(?:[^/@]*@)?(?:(?:www\.|ssh\.)?github\.com(?::\d+)?|[^/]+\/git)\/([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i)
+    ?? text.match(/^(?:[^/@:]+@)?github\.com:([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i);
   return m ? `${m[1]}/${m[2]}` : undefined;
 }
 
@@ -106,9 +109,34 @@ const pushCommand = (branch) => `git push -u origin ${quote(branch)}`;
  * 手元とリモートが分かれているときの push。`scripts/realign.mjs` の出すコマンドと同じ形にする。
  * 見た sha のままのときだけ通るので、そのあとにほかの人が push した物は消さない。
  *
+ * リモートに在るブランチを書き換える push なので、次の一手にはしない（権限の無い所と、自動で動く AI のセッションでは
+ * 断られる。断られたあとに main を取り込んで進めると、済んだコミットが作業ブランチに残り続ける）。
+ * 出来る所で、同じ名前のまま出したいときのために、根拠の行に添える。
+ *
  * @param {string} branch @param {string} sha
  */
 const leaseCommand = (branch, sha) => `git push ${quote(`--force-with-lease=${branch}:${sha}`)} origin ${quote(branch)}`;
+
+/** `leaseCommand` を添えるときに、頭に付ける言葉。 */
+const SAME_NAME = '同じ名前のまま出すなら（リモートのブランチを書き換える push が出来る所だけ）';
+
+/**
+ * 作業ブランチを main に合わせ直す一手。
+ * リモートにブランチが在れば、新しい名前のブランチに載せる（同じ名前のままだと、push に force が要る）。
+ *
+ * @param {string} say @param {string} note @param {{ remote: Remote | undefined, name: string }} at
+ * @returns {Next}
+ */
+function realignStep(say, note, { remote, name }) {
+  if (!remote) return { step: 'realign', say, notes: [note], command: 'node scripts/realign.mjs --apply' };
+  return {
+    step: 'realign',
+    say,
+    notes: [note, 'リモートに在るブランチは書き換えない。新しい名前のブランチに載せて、普通の push で出す',
+      `${SAME_NAME}: node scripts/realign.mjs --apply`],
+    command: `node scripts/realign.mjs --apply --new-branch ${quote(name)}`,
+  };
+}
 
 /** @param {string} branch */
 const pullCommand = (branch) => `git pull --no-rebase origin ${quote(branch)}`;
@@ -239,11 +267,12 @@ function fromChecks(repo, local, pr) {
  * @param {State} state
  * @returns {Next}
  */
-export function nextStep({ repo, local, github }) {
+export function nextStep({ repo, local, github, fresh }) {
   if (local.dirty.length > 0) {
     return { step: 'commit_first', say: '変更をコミットする', notes: [`コミットしていない変更が ${local.dirty.length} ファイル在る`], command: 'git status --short' };
   }
   const { branch, main, remote } = local;
+  const name = fresh ?? '新しいブランチの名前';
   if (!branch || branch === 'main') {
     return {
       step: 'switch_branch',
@@ -281,30 +310,28 @@ export function nextStep({ repo, local, github }) {
   if (github.unseen !== undefined) return fetchMain(`PR #${github.unseen} のマージが、手元の origin/main にまだ無い`);
   if (main.tree.length === 0) {
     if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
-    return {
-      step: 'realign',
-      say: '作業ブランチを main に合わせ直す',
-      notes: [`main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`],
-      command: 'node scripts/realign.mjs --apply',
-    };
+    return realignStep('作業ブランチを main に合わせ直す',
+      `main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`, { remote, name });
   }
   if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
   if (remote.ahead > 0 && remote.behind > 0) {
     const note = `手元と origin/${branch} が分かれている（手元にだけ ${remote.ahead} コミット、リモートにだけ ${remote.behind} コミット）。普通の push は断られる`;
     if (remote.spent || github.landed !== undefined) {
       return {
-        step: 'push',
-        say: 'リモートを手元に合わせて push する（pull すると、済んだコミットが戻る）',
+        step: 'new_branch',
+        say: '新しい名前のブランチに移る（そのあとは普通の push で出せる。pull すると、済んだコミットが戻る）',
         notes: [note, github.landed !== undefined
           ? `リモートにだけ在るコミットは、PR #${github.landed} で main に入っている`
-          : 'リモートにだけ在るコミットの中身は、手元か main に全部在る'],
-        command: leaseCommand(branch, remote.sha),
+          : 'リモートにだけ在るコミットの中身は、手元か main に全部在る',
+        `${SAME_NAME}: ${leaseCommand(branch, remote.sha)}`],
+        command: `git switch -c ${quote(name)}`,
       };
     }
     return {
       step: 'diverged',
       say: 'リモートにだけ在るコミットを読んで、どちらにするかを決める',
-      notes: [note, `要る物なら取り込む: ${pullCommand(branch)}`, `済んだ物なら手元に合わせる: ${leaseCommand(branch, remote.sha)}`],
+      notes: [note, `要る物なら取り込む: ${pullCommand(branch)}`,
+        `済んだ物なら、新しい名前のブランチに移って出す: git switch -c ${quote(name)}`],
       command: `git log --oneline ${quote(`HEAD..origin/${branch}`)}`,
     };
   }
@@ -315,12 +342,9 @@ export function nextStep({ repo, local, github }) {
     return { step: 'pull', say: 'リモートに在って手元に無いコミットを取り込む', notes: [`手元が origin/${branch} より ${remote.behind} コミット後ろ`], command: pullCommand(branch) };
   }
   if (main.merges > 0) {
-    return {
-      step: 'realign',
-      say: 'PR を作る前に、作業ブランチを main に合わせ直す',
-      notes: [`origin/main..HEAD の ${main.commits} 本にマージコミットが ${main.merges} 本在る。このままだと、済んだコミットが PR と確かめの範囲に残る`],
-      command: 'node scripts/realign.mjs --apply',
-    };
+    return realignStep('PR を作る前に、作業ブランチを main に合わせ直す',
+      `origin/main..HEAD の ${main.commits} 本にマージコミットが ${main.merges} 本在る。このままだと、済んだコミットが PR と確かめの範囲に残る`,
+      { remote, name });
   }
   if (local.skip && !docsOnly(main.tree)) {
     return {
@@ -496,17 +520,17 @@ function unseenMerge(cwd, pull) {
 /**
  * 手元と GitHub を読んで、次の一手まで決める。
  *
- * @param {{ cwd: string, given?: string | undefined, env?: string | undefined, gh?: (path: string) => string }} from
+ * @param {{ cwd: string, given?: string | undefined, env?: string | undefined, gh?: (path: string) => string, now?: Date }} from
  * @returns {State & { next: Next }}
  */
-export function look({ cwd, given, env, gh }) {
+export function look({ cwd, given, env, gh, now = new Date() }) {
   const local = readLocal(cwd);
   const repo = pickRepo({ given, env, url: git(cwd, ['remote', 'get-url', 'origin'])?.trim() });
   /** @type {Github} */
   const github = repo
     ? readGithub({ repo, local, cwd, ...(gh ? { gh } : {}) })
     : { ok: false, reason: 'no_repo', detail: 'owner/repo が分からない（--repo O/R で渡せる）' };
-  const state = { repo, local, github };
+  const state = { repo, local, github, fresh: local.branch ? nextBranchName(local.branch, now) : undefined };
   return { ...state, next: nextStep(state) };
 }
 

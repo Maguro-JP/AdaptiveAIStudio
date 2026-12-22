@@ -71,6 +71,8 @@ describe('次の一手', () => {
     ['リモートより先', local({ remote: remoteOf(2, 0) }), noPr, 'push'],
     ['リモートより後ろ', local({ remote: remoteOf(0, 1) }), noPr, 'pull'],
     ['リモートと分かれていて、中身が残らず在るとは言えない', local({ remote: remoteOf(1, 1) }), noPr, 'diverged'],
+    ['リモートと分かれていて、リモートの中身は手元か main に在る', local({ remote: remoteOf(1, 1, true) }), noPr, 'new_branch'],
+    ['リモートと分かれていて、リモートの先頭はマージ済みの PR', local({ remote: remoteOf(1, 1) }), { ok: true, landed: 6 }, 'new_branch'],
     ['履歴に main を取り込んだマージが在る', local({ main: mainOf(CODE, { commits: 4, merges: 1 }) }), noPr, 'realign'],
     ['PR を作る前に、合図が先頭に在る', local({ skip: true }), noPr, 'ci_skipped'],
     ['合図が在っても、文書だけなら PR を作れる', local({ skip: true, main: mainOf(DOCS) }), noPr, 'open_pr'],
@@ -286,13 +288,37 @@ describe('手元と GitHub を読むところから', () => {
       return { ...made, write };
     }
 
-    test('リモートの中身が main に在れば、見た sha を指して手元に合わせる', async () => {
-      const { cwd, head, write } = await realigned();
+    test('**リモートの中身が main に在れば、リモートを書き換える push ではなく、新しい名前のブランチを次の一手にする。言ったとおりにやると、普通の push に進む**', async () => {
+      const { cwd, head, git, write } = await realigned();
       write('next\n');
       const next = nextOf(cwd, noPulls);
-      assert.equal(next.step, 'push');
-      assert.equal(next.command, `git push --force-with-lease=work:${head} origin work`);
+      assert.equal(next.step, 'new_branch');
+      assert.match(next.command, /^git switch -c work-\d{10,}$/);
+      assert.doesNotMatch(next.command, /force/, '断られる push を次の一手にした');
       assert.match(next.notes[0], /分かれている/);
+      // 同じ名前のまま出したい人のために、見た sha を指す形を根拠の行に残す
+      assert.ok(next.notes.some((n: string) => n.includes(`git push --force-with-lease=work:${head} origin work`)), next.notes.join('\n'));
+
+      const tip = git('rev-parse', 'HEAD');
+      git(...next.command.split(' ').slice(1));
+      assert.equal(git('rev-parse', 'HEAD'), tip, '新しいブランチが、今の先頭と違う');
+      const after = nextOf(cwd, noPulls);
+      assert.equal(after.step, 'push');
+      assert.equal(after.command, `git push -u origin ${next.command.split(' ').at(-1)}`);
+    });
+
+    test('合わせ直す一手は、リモートにブランチが在れば新しい名前に載せ、無ければ同じ名前のまま', async () => {
+      const made = await repo(['src/a.ts']);
+      const { cwd, git } = made;
+      git('update-ref', 'refs/remotes/origin/main', git('commit-tree', 'HEAD^{tree}', '-p', 'refs/remotes/origin/main', '-m', 'squash'));
+      const there = nextOf(cwd, noPulls);
+      assert.equal(there.step, 'realign');
+      assert.match(there.command, /^node scripts\/realign\.mjs --apply --new-branch work-\d{10,}$/);
+      assert.ok(there.notes.some((n: string) => n.endsWith('node scripts/realign.mjs --apply')), there.notes.join('\n'));
+      git('update-ref', '-d', 'refs/remotes/origin/work');
+      const gone = nextOf(cwd, noPulls);
+      assert.equal(gone.step, 'realign');
+      assert.equal(gone.command, 'node scripts/realign.mjs --apply');
     });
 
     test('main が同じ行をその後も変えていて中身では分からなくても、マージ済みの PR の先頭なら済んでいる', async () => {
@@ -302,7 +328,9 @@ describe('手元と GitHub を読むところから', () => {
       write('next\n');
       assert.equal(nextOf(cwd, noPulls).step, 'diverged');
       const merged = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: OTHER, base: { ref: 'main' }, head: { sha: head } };
-      assert.match(nextOf(cwd, () => JSON.stringify([merged])).command, /--force-with-lease/);
+      const landed = nextOf(cwd, () => JSON.stringify([merged]));
+      assert.equal(landed.step, 'new_branch');
+      assert.match(landed.command, /^git switch -c work-\d{10,}$/);
       // main 以外へ入った物は、main に在るとは言えない
       assert.equal(nextOf(cwd, () => JSON.stringify([{ ...merged, base: { ref: 'dev' } }])).step, 'diverged');
     });
