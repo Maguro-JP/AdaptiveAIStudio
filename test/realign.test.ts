@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
-import { autoPicks, backupRef, decide, gitIsEnough, parseArgs, pushCommand, stopMessage } from '../scripts/realign.mjs';
+import { autoPicks, backupRef, decide, gitIsEnough, parseArgs, pushCommand, realignedFrom, stopMessage } from '../scripts/realign.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'realign.mjs');
 
@@ -78,6 +78,15 @@ describe('引数・名前・コマンド', () => {
     assert.equal(pushCommand({ remote: 'origin', branch: 'a;b', remoteSha: undefined }), "git push -u origin 'a;b'");
   });
 
+  test('付け替える前の先頭だけを reflog から拾う（reset などで動いた前の先頭は拾わない）', () => {
+    const reflog = [
+      { sha: 'd', message: 'commit: 題' }, { sha: 'c', message: 'realign' },
+      { sha: 'b', message: 'reset: moving to b' }, { sha: 'a', message: 'commit: realign' },
+    ];
+    assert.deepEqual(realignedFrom(reflog), ['b']);
+    assert.deepEqual(realignedFrom([]), []);
+  });
+
   test('git は 2.40 から足りる（merge-tree の --merge-base が入った版）', () => {
     assert.equal(gitIsEnough('git version 2.39.5'), false);
     assert.equal(gitIsEnough('git version 2.40.0'), true);
@@ -131,6 +140,23 @@ async function clone() {
     git('push', '-q', 'origin', 'main');
     git('checkout', '-q', 'work');
   };
+  /** 別の clone から、作業ブランチに 1 コミット積んで push する。手元は fetch だけする */
+  const pushTheirs = (): string => {
+    const at = join(box, 'theirs');
+    call(box, ['clone', '-q', '-b', 'work', 'origin.git', 'theirs']);
+    writeFileSync(join(at, 'theirs.txt'), 'theirs\n');
+    call(at, ['add', 'theirs.txt']);
+    call(at, ['commit', '-q', '-m', 'ほかの人の題']);
+    call(at, ['push', '-q', 'origin', 'work']);
+    git('fetch', '-q', 'origin');
+    return git('rev-parse', 'origin/work');
+  };
+  /** 出た push の行を、そのまま打つ */
+  const pushAsTold = (out: string): void => {
+    const line = /push: git (push .+)/.exec(out)?.[1];
+    assert.ok(line, out);
+    git(...line.split(' '));
+  };
   const run = (...args: string[]): { status: number | null; out: string } => {
     const r = spawnSync(process.execPath, [script, ...args], { cwd, encoding: 'utf8', env });
     return { status: r.status, out: r.stdout + r.stderr };
@@ -145,7 +171,7 @@ async function clone() {
   commit('a.txt', '1\n');
   commit('a.txt', '1\n2\n');
   commit('b.txt', 'b\n');
-  return { cwd, git, commit, squashToMain, advanceMain, run, snapshot, backups };
+  return { cwd, git, commit, squashToMain, advanceMain, pushTheirs, pushAsTold, run, snapshot, backups };
 }
 type Clone = Awaited<ReturnType<typeof clone>>;
 
@@ -240,6 +266,51 @@ describe('本物の git で付け替える', () => {
     assert.equal(got.status, 2, got.out);
     assert.ok(got.out.includes(second.slice(0, 7)) && got.out.includes('a.txt'), got.out);
     assert.equal(r.snapshot(), before);
+  });
+
+  test('**リモートに、取り込んでいないコミットが在れば止まる。取り込めば、それを消さない push になる**', async () => {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    const theirs = r.pushTheirs();
+    r.squashToMain();
+    // 同じコミットを含む別のブランチを付け替えて、スナップショットに theirs が在る形にしておく
+    r.git('checkout', '-q', '-b', 'other', 'origin/work');
+    assert.equal(r.run('--apply').status, 0);
+    assert.deepEqual(r.backups(), [theirs]);
+    r.git('checkout', '-q', 'work');
+    const mine = r.commit('mine.txt', 'mine\n');
+
+    const before = r.snapshot();
+    for (const argv of [[], ['--apply']]) {
+      const got = r.run(...argv);
+      assert.equal(got.status, 2, got.out);
+      assert.match(got.out, /取り込んでいないコミットが 1 本/);
+      assert.ok(got.out.includes(`${theirs.slice(0, 7)} ほかの人の題`), got.out);
+      assert.doesNotMatch(got.out, /git push/);
+      assert.equal(r.snapshot(), before);
+    }
+
+    // 言われたとおりに取り込めば載せ直せて、push しても theirs の中身が残る
+    r.git('merge', '-q', '--no-edit', 'origin/work');
+    const done = r.run('--apply', '--keep', `${theirs},${mine}`);
+    assert.equal(done.status, 0, done.out);
+    r.pushAsTold(done.out);
+    assert.equal(r.git('show', 'origin/work:theirs.txt'), 'theirs');
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'work'));
+  });
+
+  test('付け替えたまま push せずに、もう一度付け替える形は止めない（リモートは自分の前の先頭のまま）', async () => {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    r.squashToMain();
+    r.commit('new.txt', 'new\n');
+    assert.equal(r.run('--apply').status, 0);
+    r.squashToMain();
+    r.commit('more.txt', 'more\n');
+    const done = r.run('--apply');
+    assert.equal(done.status, 0, done.out);
+    r.pushAsTold(done.out);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'work'));
   });
 
   test('間にマージが在る形は自動では止まり、--keep の並びなら載せ直せる。済んだ変更は落とす', async () => {

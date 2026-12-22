@@ -11,6 +11,7 @@
  *   ・作業のツリーと index には触らない（ツリーが同じなので、ブランチの指す先だけを変えれば済む）
  *   ・元の先頭を refs/realign/backup/ に残す（refs/heads の外なので、ブランチの一覧に出ず、push もされない）
  *   ・push も fetch もしない。貼れる push のコマンドを出すだけ
+ *   ・そのコマンドで、手元に取り込んでいないリモートのコミットが消える形なら、何も変えずに止まる
  *
  * `--apply` なしでも、載せ直しの結果のオブジェクト（どこからも指されない）は .git の中に出来る。git gc が片づける。
  *
@@ -32,6 +33,12 @@ export const NEEDS_GIT = [2, 40];
 
 /** 付け替えたあとに戻せなかった合図。このときだけは「何も変えていません」と言わない。 */
 const RESTORE_FAILED = 'restore-failed';
+
+/** 付け替えの reflog に書くメッセージ。`realignedFrom` が、これで付け替えの行を見分ける。 */
+const MOVE_MESSAGE = 'realign';
+
+/** 取り込んでいないコミットを、並べて見せる数の上限。 */
+const SHOWN = 10;
 
 const USAGE = [
   '使い方: node scripts/realign.mjs [--apply] [--remote <名前>] [--keep <並び> | --squash (-m <題> | -F <ファイル>)]',
@@ -136,10 +143,32 @@ export function decide(state) {
   return 'reason' in auto ? stop(auto.reason) : { action: 'replay', picks: auto.picks };
 }
 
+/**
+ * 付け替える前にこのブランチが指していたコミットを、reflog から拾う。
+ *
+ * 付け替えたまま push していなければ、リモートに在るのは付け替える前のコミットで、今の HEAD からは辿れない。
+ * それを「取り込んでいないコミット」と取り違えないために使う。refs/realign/backup はどのブランチの物かが分からず、
+ * 別のブランチの物を混ぜると、このブランチに取り込んでいないコミットを見逃すので、使わない。
+ *
+ * @param {readonly { sha: string, message: string }[]} reflog 新しい順
+ * @returns {string[]}
+ */
+export function realignedFrom(reflog) {
+  return reflog.slice(1).filter((_, i) => reflog[i].message === MOVE_MESSAGE).map((entry) => entry.sha);
+}
+
 /** 止まった理由を、人に見せる文にする。 */
-export function stopMessage(reason, { remote = 'origin', dirty = [] } = {}) {
+export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [] } = {}) {
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
+  const theirs = quoted(`${remote}/${branch}`);
   const table = {
+    'remote-ahead': [
+      `${remote}/${branch} に、手元の ${branch} に取り込んでいないコミットが ${unmerged.length} 本在ります。このまま付け替えて push すると、リモートから消えます。`,
+      ...unmerged.slice(0, SHOWN).map((l) => `  ${l}`),
+      ...(unmerged.length > SHOWN ? [`  ほか ${unmerged.length - SHOWN} 本`] : []),
+      `先に git merge ${theirs} で取り込んでから、やり直してください（マージが間に入るので、--keep か --squash が要ります）。`,
+      `自分が書き直す前のコミットで、中身が要らないと確かめたときだけ、git merge -s ours ${theirs} にします。`,
+    ].join('\n'),
     dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
     detached: 'HEAD がブランチを指していません。付け替えるブランチに切り替えてください。',
     'on-main': '今のブランチが main です。作業ブランチに切り替えてください。',
@@ -328,7 +357,24 @@ function replay(git, picks, main) {
 
 /** 参照をまとめて変える。どれか一つでも旧の値と違えば、全部が失敗する。 */
 function updateRefs(git, commands) {
-  git(['update-ref', '-m', 'realign', '-z', '--stdin'], { input: commands.join('') });
+  git(['update-ref', '-m', MOVE_MESSAGE, '-z', '--stdin'], { input: commands.join('') });
+}
+
+/**
+ * リモートのブランチに在って、手元のブランチに取り込んでいないコミット。main に入っている物は、push しても消えない。
+ *
+ * @param {Git} git
+ * @param {{ branch: string, headSha: string, mainSha: string, remoteSha: string }} at
+ * @returns {string[]} 「短い sha と題」の行（新しい順）
+ */
+function unmergedOnRemote(git, { branch, headSha, mainSha, remoteSha }) {
+  // 書式の行はタブで始める。git が挟む「commit <sha>」や署名の行と見分けるため
+  const lines = (command, format, args) => git([command, `--format=%x09${format}`, ...args]).raw.toString('utf8').split('\n')
+    .filter((l) => l.startsWith('\t')).map((l) => l.slice(1));
+  // reflog のメッセージ（%gs）は、rev-list では空になる
+  const reflog = lines('log', '%H %gs', ['--no-patch', '--walk-reflogs', `refs/heads/${branch}`, '--'])
+    .map((l) => ({ sha: l.slice(0, l.indexOf(' ')), message: l.slice(l.indexOf(' ') + 1) }));
+  return lines('rev-list', '%h %s', [remoteSha, '--not', headSha, mainSha, ...new Set(realignedFrom(reflog)), '--']);
 }
 
 /** ブランチを付け替える。作業のツリーと合わなくなっていたら、戻して止まる。 */
@@ -400,6 +446,9 @@ export function realign(opts, { cwd, now }) {
   if (next.sha === head.sha) {
     return [`${branch} は ${remote}/main（${main.sha.slice(0, 7)}、${jst(main.time)} のコミット）に揃っています。`];
   }
+  const remoteSha = commitOf(git, `refs/remotes/${remote}/${branch}`);
+  const unmerged = remoteSha ? unmergedOnRemote(git, { branch, headSha: head.sha, mainSha: main.sha, remoteSha }) : [];
+  if (unmerged.length > 0) throw new Stop('remote-ahead', stopMessage('remote-ahead', { remote, branch, unmerged }));
   if (next.tree !== head.tree) {
     const files = git(['diff-tree', '-r', '-z', '--name-only', head.tree, next.tree]).raw.toString('utf8').split('\0').filter(Boolean);
     throw new Stop('tree-differs', `載せ直すと、ツリーが元の先頭と違ってしまいます。違うファイル:\n${files.map((f) => `  ${f}`).join('\n')}`);
@@ -411,7 +460,7 @@ export function realign(opts, { cwd, now }) {
     apply: opts.apply, remote, branch, oldSha: head.sha, newSha: next.sha, main,
     count: next.count, dropped: next.dropped, squash: plan.action === 'squash',
     backup: opts.apply ? backup : `refs/realign/backup/<日時>-${head.sha.slice(0, 7)}`,
-    remoteSha: commitOf(git, `refs/remotes/${remote}/${branch}`),
+    remoteSha,
   });
 }
 
