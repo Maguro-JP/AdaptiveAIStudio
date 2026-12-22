@@ -390,3 +390,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+
+## B-031 保存先に /dev/null を渡すと、書き換えの保存が /dev/null を普通のファイルに置き換える（root で動かしたとき）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-22 15:14
+- 知った所: 2026-12-22 の開発（precheck の試験 3 本が、裏でだけ落ちた原因を調べた）
+- Issue: #283
+- 症状: 置き換わったあとは、> /dev/null の出力がファイルに残る。git の設定の置き場に /dev/null を渡す試験（bug-first/test_bugs.py、content-audit/test_push_msg_gate.py、skill-sync/test_stale_branch.py）が、その中身を設定として読んで落ちる。/dev/null は mknod で戻した。src/runtime/machine.ts の MachineCache も、同じ形（一時ファイルを書いて rename）で保存する
+- 再現の手順: root で node の試験を回す。test/autopilot.test.ts と test/efficiency.test.ts は new MetricsStore('/dev/null') を使い、save が src/core/journal-file.ts の saveMerged（一時ファイルを書いて rename）を通ると、/dev/null が普通のファイルになる。2026-12-22 15:02 JST に起き、stat の birth と、ls -l の -rw-r--r-- で確かめた
+- 直したコミット: 7e29f08
+- 修正版:
+- 直した日: 2026-12-22 15:41
+- 担当: 担当 null-device（Workflow、opus）（2026-12-22 15:15）
