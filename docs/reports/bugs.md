@@ -198,15 +198,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-015 counting.ts が chooseModel に hasGpu を渡さず、コメント（GPU 無しとして選ぶ・candidates からは引かない）と実装が食い違う
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-15・2026-12-16
 - Issue:
 - 症状: src/core/counting.ts は chooseModel(found, totalmem()) と呼ぶ。hasGpu が undefined なので「GPU 無しとして選ぶ」のコメントに反して載るもののうち大きい方（why: largest）を選ぶ。土台（server.ts の #modelToRead）は hasGpu・VRAM・速いメモリで選ぶので、別の GGUF の語彙で数えて「本物」と出しうる。また「候補（candidates）からは引かない」のコメントに反して candidates の .gguf を引き、土台（#candidateModel が先、runtime.model が後）と順も逆（本物と判定）
 - 再現の手順: 1GB と 4GB の 2 つで chooseModel(ms, 16e9) を呼ぶと big.gguf（largest）、hasGpu: false を渡すと small.gguf（2026-12-21 に node で確かめた）
-- 直したコミット:
+- 直したコミット: 4d98d48
 - 修正版:
 - 直した日:
+- 担当: 担当 b-015（Agent、opus）（2026-12-22 14:31）
 
 ## B-016 材料の無い札で、空の subject の札が保存される
 - 重さ: 軽い
@@ -246,15 +247,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-019 checkShape が roles・agent.allowedCommands・network.allowedHosts の形を見ない
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 確認待ち
 - 見つけた日: 2026-12-21 09:15
 - 知った所: Issue #261 の 2026-12-12・2026-12-17
 - Issue:
 - 症状: src/config.ts の checkShape が roles・agent.allowedCommands・network.allowedHosts の形違いを ConfigBroken にしない。allowedCommands を文字列で書くと shell.ts の .map で TypeError（直せる形で断る作りから外れる）、allowedHosts を文字列で書くと network.ts の new Set が 1 字ずつの集合になり、どこへも繋がらない（本物と判定）
 - 再現の手順: parseConfigText に {"agent":{"allowedCommands":"npm"}}・{"network":{"allowedHosts":"example.com"}}・{"roles":{"id":"x"}} を渡すと、どれも断らずに通る（2026-12-21 に node で確かめた）
-- 直したコミット:
+- 直したコミット: 1441ad9
 - 修正版:
 - 直した日:
+- 担当: 担当 b-019（Agent、opus）（2026-12-22 14:31）
+- 根拠: roles は対象から外した。docs/DECISIONS.md の 2026-10-05 の決定（形の違う roles は読まずに理由を言い、起動は止めない）の通りに動いていて、{"roles":{"id":"x"}} は「roles: 並びではないので読みませんでした」と言って読み込む（担当が動かして確かめた。試験は test/roles-core-gaps.test.ts）
 
 ## B-020 自己検証ループ（verify.ts）が承認なしで作業場のテストのコマンドを動かす
 - 重さ: 軽い
@@ -300,6 +303,90 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - Issue:
 - 症状: 対象外と判定。動きの不具合ではない。リポジトリのコード・scripts・.github・docs のどこも CHANGELOG.md を読まず、求めてもいない（2026-12-21 に grep で確かめた）。置くかは利用者が決めること
 - 再現の手順: ls CHANGELOG* が無く、grep -rl CHANGELOG docs README.md scripts .github が 0 件
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-024 pre-push が、引き継ぎと連絡のブランチ（claude/handoff-talk）への push を文書だけの push として止め、引き継ぎが外に出ない
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（毎ターンの「引き継ぎ: push できない」の原因を調べた）
+- Issue: #276
+- 症状: .githooks/pre-push が、押す先が claude/handoff-talk だけの push も、作業ブランチと同じに扱っていた。文書だけの判定を抜けても、数分の確かめの間にスキルの待ち時間が切れる。2026-12-12 から続いていた
+- 再現の手順: git push --dry-run origin refs/handoff-talk/local:refs/heads/claude/handoff-talk を打つと、pre-push が「文書だけの push です」で止める（2026-12-22 に出力で確かめた）
+- 直したコミット: 55b2b53
+- 修正版:
+- 直した日:
+
+## B-025 CI を飛ばす合図の付いた先頭でコードを押しても push の手前で止まらず、PR の CI が起きないままコードが PR に載る
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（PR #271 でチェックが 0 件だった原因を調べた）
+- Issue: #277
+- 症状: GitHub は、先頭のコミットのメッセージに合図が在ると、push の回も pull_request の回も起こさない。pre-push は、文書だけの push に合図が無い形だけを止めていて、逆の形を見ていなかった
+- 再現の手順: コードのコミットの後ろに [skip ci] の付いた文書のコミットを積んで push し、その先頭で PR を開くと、チェックが 0 件になる（2026-12-14 の PR #271 で起きた）
+- 直したコミット: e30c106
+- 修正版:
+- 直した日:
+
+## B-026 squash マージのあと、済んだコミットが作業ブランチに残り続け、PR の前の確かめが古いコミットメッセージを拾って PR を作れない
+- 重さ: 重い
+- 状態: 確認待ち
+- 見つけた日: 2026-12-22 14:32
+- 知った所: 2026-12-22 の開発（PR を作れない原因を調べた）
+- Issue: #278
+- 症状: 同じ名前のまま載せ直す push（force push）が自動の権限の判定に断られる所に、リモートを書き換えずに載せ直す道が無かった。2026-12-06 に main を取り込んで進めた結果、190 コミット先なのに中身の差は 10 ファイルだけになっていた
+- 再現の手順: squash マージのあとに git merge origin/main で進めると、git log origin/main..HEAD に済んだコミットが残る。precheck の commit messages が古いメッセージで落ち、pr_gate が PR の作成を止める（2026-12-21 から）
+- 直したコミット: 6068b01
+- 修正版:
+- 直した日:
+
+## B-027 doctor の「読むモデル」と local-ready が chooseModel に速いメモリの計画（fast）を渡さず、画面と違うモデルを選びうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #279
+- 症状: doctor の「読むモデル」と local-ready が chooseModel に速いメモリの計画（fast）を渡さず、画面と違うモデルを選びうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/cli/doctor.ts、src/runtime/local-ready.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-028 server.ts の #modelToRead は fast を常に渡し、#readyToThink は名前の指定が無いときだけ渡すので、指定したモデルが手元に無いときに選ぶモデルがずれうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #280
+- 症状: server.ts の #modelToRead は fast を常に渡し、#readyToThink は名前の指定が無いときだけ渡すので、指定したモデルが手元に無いときに選ぶモデルがずれうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/ui/server.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-029 counting.ts が join(dir, file) で GGUF を開くので、前の保存先だけに在るモデルは数え方が見積もりに落ちうる（modelPath を使っていない）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:35
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #281
+- 症状: counting.ts が join(dir, file) で GGUF を開くので、前の保存先だけに在るモデルは数え方が見積もりに落ちうる（modelPath を使っていない）
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/core/counting.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-030 src/ui/state.ts と src/core/team-setup.ts の RoleRegistry に onLog が渡っておらず、形の違う roles を読まなかった理由が出ないことがありうる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-22 14:36
+- 知った所: 担当の報告（2026-12-22。コードを読んだだけで、動かして確かめていない）
+- Issue: #282
+- 症状: src/ui/state.ts と src/core/team-setup.ts の RoleRegistry に onLog が渡っておらず、形の違う roles を読まなかった理由が出ないことがありうる
+- 再現の手順: 再現はまだ。コードを読んだだけ（src/ui/state.ts:107、src/core/team-setup.ts:140）
 - 直したコミット:
 - 修正版:
 - 直した日:
