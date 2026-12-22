@@ -10,6 +10,7 @@ import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { type MachineSpec, GB } from './spec.ts';
 import { chunkReader } from '../core/text.ts';
+import { wayToSaveAt } from '../core/journal-file.ts';
 
 export interface DetectedMachine extends MachineSpec {
   gpuName?: string;
@@ -157,10 +158,13 @@ export class MachineCache {
     }
     unsureFor.delete(this.#path);
     await mkdir(dirname(this.#path), { recursive: true }).catch(() => undefined);
-    // 一時ファイルに書いてから置き換える（書きかけで落ちると、壊れた検出結果が残る）。
+    // 保存先が普通のファイルでないときは付け替えない（root で動かすと `/dev/null` を普通のファイルに置き換えた）
+    const way = await wayToSaveAt(this.#path);
+    if (way === 'refuse') return detected;
+    const text = JSON.stringify(detected, null, 2);
+    // 一時ファイルに書いてから置き換える（書きかけで落ちると、壊れた検出結果が残る）。文字デバイスには、そのまま書く。
     const tmp = `${this.#path}.${process.pid}.${++tmpSeq}.tmp`; // 同じプロセスで並んで呼ばれても名前をぶつけない
-    await writeFile(tmp, JSON.stringify(detected, null, 2), 'utf8')
-      .then(() => rename(tmp, this.#path))
+    await (way === 'direct' ? writeFile(this.#path, text, 'utf8') : writeFile(tmp, text, 'utf8').then(() => rename(tmp, this.#path)))
       .catch(() => rm(tmp, { force: true }).catch(() => undefined));
     return detected;
   }
