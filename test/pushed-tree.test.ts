@@ -410,6 +410,63 @@ describe('引き継ぎと連絡の専用のブランチ', sourceOnly, () => {
   });
 });
 
+/** 先頭のコミットに CI を飛ばす合図が在ると、押した回も PR を開いた回も起きず、コードが確かめられないまま載る。 */
+describe('CI を飛ばす合図の付いた先頭', sourceOnly, () => {
+  /** main を外へ出し、作業のブランチに移った所から始める。 */
+  async function started(): Promise<{ work: string; ran: string; commit: (file: string, message: string) => Promise<void>; git: (...a: string[]) => string }> {
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' });
+    git('push', '-q', '--no-verify', '-u', 'origin', 'main');
+    git('checkout', '-q', '-b', 'feature');
+    const commit = async (file: string, message: string): Promise<void> => {
+      await mkdir(dirname(join(work, file)), { recursive: true });
+      await writeFile(join(work, file), `${message}\n`);
+      git('add', '--', file);
+      git('commit', '-q', '-m', message);
+    };
+    return { work, ran, commit, git };
+  }
+
+  test('**コードの後ろに合図の付いた報告を積んで押すと、まだ無いブランチでも、在るブランチでも止める**', async () => {
+    const { work, ran, commit, git } = await started();
+    await commit('src/b.ts', '足した');
+    await commit('docs/a.md', '報告 [skip ci]');
+    const fresh = push(work, ['origin', 'feature']);
+    assert.equal(fresh.ok, false, `まだ無いブランチで押せてしまった: ${fresh.text}`);
+    assert.match(fresh.text, /CI が起きず/, `理由を言っていない: ${fresh.text}`);
+
+    git('push', '-q', '--no-verify', 'origin', 'main:refs/heads/feature');
+    const there = push(work, ['origin', 'feature']);
+    assert.equal(there.ok, false, `在るブランチで押せてしまった: ${there.text}`);
+    assert.match(there.text, /CI が起きず/, `理由を言っていない: ${there.text}`);
+    assert.equal(existsSync(ran), false, '止めるのに、先に確かめを走らせた（待たせている）');
+
+    // 言った通り道（コードのコミットを最後に置く）で、本当に押せる
+    await commit('src/c.ts', 'もう一つ足した');
+    const last = push(work, ['origin', 'feature']);
+    assert.equal(last.ok, true, `通り道で押せない: ${last.text}`);
+  });
+
+  test('**文書だけなら、日本語の名前でも、合図を付けて押せる（対）**', async () => {
+    // git は日本語の名前を引用符付きで出すことがある。そのまま読むと docs/ の下に見えず、コードとして止める
+    const { work, commit } = await started();
+    await commit('docs/報告.md', '報告 [skip ci]');
+    const fresh = push(work, ['origin', 'feature']);
+    assert.equal(fresh.ok, true, `まだ無いブランチで押せない: ${fresh.text}`);
+    await commit('docs/報告.txt', '続き [ci skip]');
+    const there = push(work, ['origin', 'feature']);
+    assert.equal(there.ok, true, `在るブランチで押せない: ${there.text}`);
+  });
+
+  test('手元に <remote>/main が無ければ、まだ無いブランチでは止めない（範囲が決められない）', async () => {
+    const { work, commit, git } = await started();
+    await commit('src/b.ts', '足した [skip ci]');
+    git('update-ref', '-d', 'refs/remotes/origin/main');
+    const r = push(work, ['origin', 'feature']);
+    assert.equal(r.ok, true, `押せない: ${r.text}`);
+  });
+});
+
 describe('使うものが、そろっている', sourceOnly, () => {
   test('フックが、この二つを呼んでいる', async () => {
     /*

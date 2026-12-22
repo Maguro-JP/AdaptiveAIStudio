@@ -15,7 +15,7 @@
  * 判定（`nextStep`）は純粋な関数で、git と gh を呼ぶ部分（`readLocal`、`readGithub`）と分けてある。
  */
 import { execFileSync } from 'node:child_process';
-import { docsOnlyPush } from './docs-only-push.mjs';
+import { docsOnlyPush, hasSkipMark } from './docs-only-push.mjs';
 import { lookTree } from './git-tree.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -24,9 +24,6 @@ export const UNREAD_EXIT = 3;
 
 /** 引数が読めなかったときの終了コード。 */
 const USAGE_EXIT = 2;
-
-/** GitHub が push と pull_request を起こさない合図。コミットのメッセージのどこに在っても効く。 */
-const SKIP_WORDS = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i;
 
 /** 終わったチェックのうち、落ちたと数えないもの。ここに無い結果（stale や、知らない値）は落ちたと数える。 */
 const NOT_RUN = new Set(['skipped', 'neutral']);
@@ -60,10 +57,8 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  *   notes  そう言う根拠と、気を付けること
  */
 
-/** コミットのメッセージに、CI を飛ばす合図が在るか。 @param {string} message */
-export function hasSkipMark(message) {
-  return SKIP_WORDS.test(message);
-}
+// 合図の並びは `docs-only-push.mjs` にだけ置いてある。
+export { hasSkipMark };
 
 /**
  * 文書だけか。並びは `docs-only-push.mjs` にだけ置いてあるので、その判定を呼ぶ。

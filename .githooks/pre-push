@@ -34,6 +34,7 @@ pushing_talk=1
 # （non-fast-forward で断られた push では、ref が一行も渡らない）
 saw_ref=0
 AAS_PUSH_RANGE=''
+AAS_PUSH_NEW=''
 AAS_PUSH_SENDING=''
 AAS_PUSH_CARRIES=0
 # main と同じツリーかを見るための、押すブランチの sha と、ブランチ以外が混ざったか。
@@ -76,11 +77,17 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in
     *[!0]*) AAS_PUSH_CARRIES=1 ;;
   esac
-  # ブランチを消す push（local_sha が全部 0）と、remote にまだ無いブランチは見ない。
+  # ブランチを消す push（local_sha が全部 0）は見ない。remote にまだ無いブランチは、範囲が
+  # 決められないので sha だけを溜める（main との分かれ目は、判定の側で取る）。
   case "$local_sha$remote_sha" in
     *[!0]*)
       case "$remote_sha" in
         *[!0]*) AAS_PUSH_RANGE="$AAS_PUSH_RANGE $remote_sha..$local_sha" ;;
+        *)
+          case "$remote_ref" in
+            refs/heads/*) AAS_PUSH_NEW="$AAS_PUSH_NEW $local_sha" ;;
+          esac
+          ;;
       esac
       ;;
   esac
@@ -142,8 +149,13 @@ fi
 #
 # 押す範囲は、上で読んだ remote_ref/local_sha から出す。remote にまだ
 # ブランチが無い（_remote_sha が全部 0）ときは、範囲が決められないので見ない。
-if [ -n "$AAS_PUSH_RANGE" ]; then
-  reason=$(node scripts/docs-only-check.mjs $AAS_PUSH_RANGE) || {
+#
+# 逆の形（コードを、CI を飛ばす合図の付いた先頭で押す）も、同じ所で止める。GitHub は先頭の
+# コミットに合図が在ると回を起こさないので、コードが確かめられないまま PR に載る（2026-12-14 に載った）。
+# こちらは remote にまだ無いブランチでも見る。その先頭で PR を開いた回も起きないため。
+if [ -n "$AAS_PUSH_RANGE$AAS_PUSH_NEW" ]; then
+  # shellcheck disable=SC2086
+  reason=$(node scripts/docs-only-check.mjs "${1:-origin}" $AAS_PUSH_RANGE $AAS_PUSH_NEW) || {
     echo "$reason"
     exit 1
   }
