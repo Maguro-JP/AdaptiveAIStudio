@@ -13,6 +13,10 @@
  *   ・push も fetch もしない。貼れる push のコマンドを出すだけ
  *   ・そのコマンドで、手元に取り込んでいないリモートのコミットが消える形なら、何も変えずに止まる
  *
+ * `--new-branch <名前>` を付けると、今のブランチは手元もリモートも動かさずに、載せ直した先頭に新しい名前の
+ * ブランチを作って、そこへ切り替える。リモートに在るブランチを書き換えないので、push は普通の push で済む。
+ * force push を断られる所（権限の無いリポジトリ、自動で動く AI のセッション）では、こちらを使う。
+ *
  * `--apply` なしでも、載せ直しの結果のオブジェクト（どこからも指されない）は .git の中に出来る。git gc が片づける。
  *
  * 終了コード: 0 = 揃っている・付け替えた・付け替えられる、2 = 止まった（何も変えていない）
@@ -41,12 +45,26 @@ const MOVE_MESSAGE = 'realign';
 const SHOWN = 10;
 
 const USAGE = [
-  '使い方: node scripts/realign.mjs [--apply] [--remote <名前>] [--keep <並び> | --squash (-m <題> | -F <ファイル>)]',
-  '  --apply   付け替える（付けなければ、何をするかを言うだけ）',
-  '  --remote  比べる相手（既定は origin。fetch はしない）',
-  '  --keep    載せ直すコミット。A..B か、sha をカンマで並べた形（載せる順）',
-  '  --squash  HEAD のツリーを 1 本のコミットにまとめる（main を取り込み済みのとき）',
+  '使い方: node scripts/realign.mjs [--apply] [--remote <名前>] [--new-branch <名前>] [--keep <並び> | --squash (-m <題> | -F <ファイル>)]',
+  '  --apply       付け替える（付けなければ、何をするかを言うだけ）',
+  '  --remote      比べる相手（既定は origin。fetch はしない）',
+  '  --new-branch  今のブランチは動かさずに、新しい名前のブランチを作って切り替える（push に force が要らない）',
+  '  --keep        載せ直すコミット。A..B か、sha をカンマで並べた形（載せる順）',
+  '  --squash      HEAD のツリーを 1 本のコミットにまとめる（main を取り込み済みのとき）',
 ].join('\n');
+
+/** 前に `nextBranchName` が足した時刻。次の名前を作るときに外す（名前が伸び続けないように）。 */
+const STAMP = /-\d{10,}$/;
+
+/**
+ * `--new-branch` に渡す名前の案。元の名前を頭に残すので、どのブランチの続きかが名前で分かる。
+ *
+ * @param {string} branch 今のブランチ
+ * @param {Date} now 時刻は渡してもらう
+ */
+export function nextBranchName(branch, now) {
+  return `${branch.replace(STAMP, '')}-${Math.floor(now.getTime() / 1000)}`;
+}
 
 /** 何も変えずに止まる合図。`reason` は処理の分岐に使う符丁、`message` は人に見せる文。 */
 export class Stop extends Error {
@@ -61,11 +79,11 @@ export class Stop extends Error {
  * 引数を読む。読めなければ Stop を投げる。
  *
  * @param {readonly string[]} argv
- * @returns {{ apply: boolean, remote: string, keep?: string, squash: boolean, title?: string, file?: string, help: boolean }}
+ * @returns {{ apply: boolean, remote: string, newBranch?: string, keep?: string, squash: boolean, title?: string, file?: string, help: boolean }}
  */
 export function parseArgs(argv) {
   const opts = { apply: false, remote: 'origin', squash: false, help: false };
-  const values = { '--remote': 'remote', '--keep': 'keep', '-m': 'title', '-F': 'file' };
+  const values = { '--remote': 'remote', '--new-branch': 'newBranch', '--keep': 'keep', '-m': 'title', '-F': 'file' };
   const bad = (why) => new Stop('usage', `${why}\n${USAGE}`);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -113,20 +131,28 @@ export function autoPicks(chain, main) {
  *   keep?: readonly { sha: string, parents: readonly string[] }[],
  *   squash: boolean,
  *   hasTitle: boolean,
+ *   fresh?: { name: string, valid: boolean, exists: boolean },
  * }} state
  *   dirty   追跡されているファイルと index の変更（git status --porcelain の行）
  *   branch  HEAD が指すブランチ。detached なら undefined
  *   keep    --keep で渡された並び（載せる順）。渡されていなければ undefined
+ *   fresh   --new-branch で渡された名前。valid は git がブランチの名前として受けるか、exists は手元かリモートにもう在るか
  * @returns {{ action: 'stop', reason: string } | { action: 'aligned' } | { action: 'relink' }
  *   | { action: 'replay', picks: string[] } | { action: 'squash' }}
  */
 export function decide(state) {
-  const { dirty, branch, head, main, chain, mainIsAncestor, keep, squash, hasTitle } = state;
+  const { dirty, branch, head, main, chain, mainIsAncestor, keep, squash, hasTitle, fresh } = state;
   const stop = (reason) => ({ action: 'stop', reason });
   if (dirty.length > 0) return stop('dirty');
   if (!branch) return stop('detached');
   if (branch === 'main') return stop('on-main');
   if (!main) return stop('no-main');
+  if (fresh) {
+    // main という名前のブランチを作ると、出す push のコマンドが main への直接の push になる
+    if (!fresh.valid || fresh.name === 'main') return stop('new-invalid');
+    if (fresh.name === branch) return stop('new-same');
+    if (fresh.exists) return stop('new-exists');
+  }
   if (head.sha === main.sha) return { action: 'aligned' };
   if (head.tree === main.tree) return { action: 'relink' };
   if (squash) {
@@ -158,12 +184,18 @@ export function realignedFrom(reflog) {
 }
 
 /** 止まった理由を、人に見せる文にする。 */
-export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [] } = {}) {
+export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '' } = {}) {
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
   const theirs = quoted(`${remote}/${branch}`);
+  const lost = fresh
+    ? `${fresh} には入らず、だれも見なくなる元のブランチに取り残されます。`
+    : 'このまま付け替えて push すると、リモートから消えます。';
   const table = {
+    'new-invalid': `${fresh} は、新しいブランチの名前に使えません（main と、git が受けない名前は使えません）。`,
+    'new-same': `${fresh} は今のブランチです。--new-branch には、別の名前を渡してください。`,
+    'new-exists': `${fresh} というブランチは、手元か ${remote} にもう在ります。まだ使っていない名前を渡してください。`,
     'remote-ahead': [
-      `${remote}/${branch} に、手元の ${branch} に取り込んでいないコミットが ${unmerged.length} 本在ります。このまま付け替えて push すると、リモートから消えます。`,
+      `${remote}/${branch} に、手元の ${branch} に取り込んでいないコミットが ${unmerged.length} 本在ります。${lost}`,
       ...unmerged.slice(0, SHOWN).map((l) => `  ${l}`),
       ...(unmerged.length > SHOWN ? [`  ほか ${unmerged.length - SHOWN} 本`] : []),
       `先に git merge ${theirs} で取り込んでから、やり直してください（マージが間に入るので、--keep か --squash が要ります）。`,
@@ -185,7 +217,7 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
 
 /** `git version` の出力が、要る版を満たしているか。読めなければ満たしていない側に倒す。 */
 export function gitIsEnough(text) {
-  const m = /(\d+)\.(\d+)/.exec(text);
+  const m = text.match(/(\d+)\.(\d+)/);
   if (!m) return false;
   const [major, minor] = [Number(m[1]), Number(m[2])];
   return major > NEEDS_GIT[0] || (major === NEEDS_GIT[0] && minor >= NEEDS_GIT[1]);
@@ -214,25 +246,39 @@ export function jst(seconds) {
   return `${new Date((seconds + 9 * 3600) * 1000).toISOString().slice(0, 16).replace('T', ' ')} JST`;
 }
 
-/** 付け替えの結果（または予定）を、人が読む行にする。 */
-export function report({ apply, remote, branch, oldSha, newSha, main, count, dropped, squash, backup, remoteSha }) {
+/**
+ * 付け替えの結果（または予定）を、人が読む行にする。
+ *
+ * `fresh` が在れば、新しい名前のブランチを作って切り替える形（元のブランチは動かさない）。
+ * `hint` は、同じ名前のまま付け替えると push に force が要るときに添える、新しい名前の案。
+ */
+export function report({ apply, remote, branch, fresh, hint, oldSha, newSha, main, count, dropped, squash, backup, remoteSha }) {
   const short = (sha) => sha.slice(0, 7);
+  const still = newSha === oldSha;
   // 載せ直したコミットの sha は committer の時刻で変わる。付け替えていないうちは、後で違う値になるものを言わない
   const to = apply || newSha === main.sha ? short(newSha) : `${remote}/main の上の新しいコミット（sha は付け替えたときに決まります）`;
   const works = squash ? '1 本にまとめたコミットを載せ' : `${count} コミットを載せ、${dropped} コミットを落とし`;
   const done = apply ? 'ました' : 'ます';
   const commits = count + dropped === 0
     ? `載せるコミットは在りません（中身は全部 ${remote}/main に入っています）`
-    : `${remote}/main の上に ${works}${done}${dropped > 0 ? '（落とすのは、もう main に入っている変更です）' : ''}`;
+    : still
+      ? `${count} コミットは、もう ${remote}/main の上に在ります（作り直しません）`
+      : `${remote}/main の上に ${works}${done}${dropped > 0 ? '（落とすのは、もう main に入っている変更です）' : ''}`;
+  const title = fresh === undefined
+    ? [`${branch} を付け替えました。`, `${branch} は、こうなります（まだ何も変えていません）。`]
+    : [`${fresh} を作って、切り替えました。`, `${fresh} を作って、切り替えます（まだ何も変えていません）。`];
+  const old = fresh === undefined
+    ? [`  元の先頭のスナップショット: ${backup}`, `  戻し方: git reset --hard ${backup}`]
+    : [`  元のブランチ: ${branch} は、手元もリモートも動かしません（先頭は ${short(oldSha)} のまま）`, `  戻し方: git switch ${quoted(branch)}`];
   return [
-    apply ? `${branch} を付け替えました。` : `${branch} は、こうなります（まだ何も変えていません）。`,
-    `  先頭: ${short(oldSha)} → ${to}`,
+    apply ? title[0] : title[1],
+    `  先頭: ${still ? `${short(oldSha)}（今の先頭のまま）` : `${short(oldSha)} → ${to}`}`,
     `  コミット: ${commits}`,
     `  比べた ${remote}/main: ${short(main.sha)}（${jst(main.time)} のコミット。古ければ git fetch ${remote} main のあとにやり直してください）`,
     '  ツリー: 元の先頭と同じです（ファイルの中身は変わりません）',
-    `  元の先頭のスナップショット: ${backup}`,
-    `  戻し方: git reset --hard ${backup}`,
-    `  push: ${pushCommand({ remote, branch, remoteSha })}`,
+    ...old,
+    `  push: ${pushCommand({ remote, branch: fresh ?? branch, remoteSha: fresh === undefined ? remoteSha : undefined })}`,
+    ...(hint ? [`  force push を断られる所では: --new-branch ${quoted(hint)} を足すと、新しい名前のブランチに載せて、普通の push で出せます`] : []),
     ...(apply ? [] : ['変えるには --apply を付けてください。']),
   ];
 }
@@ -306,7 +352,7 @@ function readAuthorship(git, sha) {
   const raw = git(['cat-file', 'commit', sha]).raw;
   const gap = raw.indexOf('\n\n');
   const header = raw.subarray(0, gap < 0 ? raw.length : gap).toString('utf8');
-  const author = /^author (.+) <(.*)> (\d+) ([+-]\d{4})$/m.exec(header);
+  const author = header.match(/^author (.+) <(.*)> (\d+) ([+-]\d{4})$/m);
   // 引き継げない形（別の文字コード、名前の無い author）は、違うものを書くより止まる
   if (!author || /^encoding /m.test(header)) {
     throw new Stop('author-unreadable', `${sha.slice(0, 7)} の author かメッセージの文字コードを引き継げません。`);
@@ -396,6 +442,31 @@ function move(git, { branch, oldSha, newSha, backup }) {
   throw new Stop('moved-dirty', `付け替えている間に変更が入ったので、元の先頭に戻しました。\n${left.map((l) => `  ${l}`).join('\n')}`);
 }
 
+/**
+ * 新しい名前のブランチを作って、HEAD をそこへ向ける。元のブランチは動かさない。
+ * 作業のツリーと合わなくなっていたら、HEAD を元のブランチに戻し、作ったブランチを消して止まる。
+ */
+function branchOff(git, { branch, fresh, newSha }) {
+  const ref = `refs/heads/${fresh}`;
+  const head = (to) => git(['symbolic-ref', '-m', MOVE_MESSAGE, 'HEAD', to]);
+  updateRefs(git, [`create ${ref}\0${newSha}\0`]);
+  let left;
+  try {
+    head(ref);
+    left = dirtyLines(git);
+  } catch (e) { // 確かめられなかったものを、切り替えられたことにしない
+    left = [String(e.message)];
+  }
+  if (left.length === 0) return;
+  try {
+    head(`refs/heads/${branch}`);
+    updateRefs(git, [`delete ${ref}\0${newSha}\0`]);
+  } catch (e) {
+    throw new Stop(RESTORE_FAILED, `切り替えたあとに変更が見つかり、元のブランチにも戻せませんでした: ${e.message}\n  元のブランチ: ${branch}`);
+  }
+  throw new Stop('moved-dirty', `切り替えている間に変更が入ったので、元のブランチに戻しました。\n${left.map((l) => `  ${l}`).join('\n')}`);
+}
+
 /** squash のメッセージ。空なら undefined。 */
 function readTitle(opts, cwd) {
   let text = opts.title ?? '';
@@ -429,35 +500,47 @@ export function realign(opts, { cwd, now }) {
     time: Number(git(['rev-list', '--no-walk', '--timestamp', mainSha]).text.split(' ')[0]),
   };
   const title = opts.squash ? readTitle(opts, cwd) : undefined;
+  const name = opts.newBranch;
+  const fresh = name === undefined ? undefined : {
+    name,
+    // `@{-1}` のように別の名前に開く書き方は受けない（渡された名前と、出来るブランチの名前が違ってしまう）
+    valid: git(['check-ref-format', '--branch', name], { ok: [0, 1, 128] }).text === name,
+    exists: Boolean(commitOf(git, `refs/heads/${name}`) ?? commitOf(git, `refs/remotes/${remote}/${name}`)),
+  };
   const plan = decide({
     dirty, branch, head, main, chain,
     mainIsAncestor: Boolean(main) && git(['merge-base', '--is-ancestor', main.sha, head.sha], { ok: [0, 1] }).status === 0,
     keep: opts.keep ? readKeep(git, opts.keep) : undefined,
     squash: opts.squash,
     hasTitle: Boolean(title),
+    fresh,
   });
-  if (plan.action === 'stop') throw new Stop(plan.reason, stopMessage(plan.reason, { remote, dirty }));
+  if (plan.action === 'stop') throw new Stop(plan.reason, stopMessage(plan.reason, { remote, dirty, fresh: name }));
 
   let next = { sha: main.sha, tree: main.tree, count: 0, dropped: 0 };
   if (plan.action === 'replay') next = replay(git, plan.picks, main);
   if (plan.action === 'squash') {
     next = { sha: commitTree(git, { tree: head.tree, parent: main.sha, message: title }), tree: head.tree, count: 1, dropped: 0 };
   }
-  if (next.sha === head.sha) {
+  // 新しい名前に切り替えるときは、揃っていても先へ進む（同じ名前では force が要る push を、普通の push にするため）
+  if (!fresh && next.sha === head.sha) {
     return [`${branch} は ${remote}/main（${main.sha.slice(0, 7)}、${jst(main.time)} のコミット）に揃っています。`];
   }
   const remoteSha = commitOf(git, `refs/remotes/${remote}/${branch}`);
   const unmerged = remoteSha ? unmergedOnRemote(git, { branch, headSha: head.sha, mainSha: main.sha, remoteSha }) : [];
-  if (unmerged.length > 0) throw new Stop('remote-ahead', stopMessage('remote-ahead', { remote, branch, unmerged }));
+  if (unmerged.length > 0) throw new Stop('remote-ahead', stopMessage('remote-ahead', { remote, branch, unmerged, fresh: name }));
   if (next.tree !== head.tree) {
     const files = git(['diff-tree', '-r', '-z', '--name-only', head.tree, next.tree]).raw.toString('utf8').split('\0').filter(Boolean);
     throw new Stop('tree-differs', `載せ直すと、ツリーが元の先頭と違ってしまいます。違うファイル:\n${files.map((f) => `  ${f}`).join('\n')}`);
   }
 
   const backup = backupRef(now, head.sha);
-  if (opts.apply) move(git, { branch, oldSha: head.sha, newSha: next.sha, backup });
+  if (opts.apply && fresh) branchOff(git, { branch, fresh: fresh.name, newSha: next.sha });
+  else if (opts.apply) move(git, { branch, oldSha: head.sha, newSha: next.sha, backup });
+  // 同じ名前のまま付け替えると、リモートに在るブランチを書き換える push になる。断られる所のために、新しい名前の案を添える
+  const hint = !fresh && remoteSha ? nextBranchName(branch, now) : undefined;
   return report({
-    apply: opts.apply, remote, branch, oldSha: head.sha, newSha: next.sha, main,
+    apply: opts.apply, remote, branch, fresh: name, hint, oldSha: head.sha, newSha: next.sha, main,
     count: next.count, dropped: next.dropped, squash: plan.action === 'squash',
     backup: opts.apply ? backup : `refs/realign/backup/<日時>-${head.sha.slice(0, 7)}`,
     remoteSha,

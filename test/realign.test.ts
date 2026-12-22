@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
-import { autoPicks, backupRef, decide, gitIsEnough, parseArgs, pushCommand, realignedFrom, stopMessage } from '../scripts/realign.mjs';
+import { autoPicks, backupRef, decide, gitIsEnough, nextBranchName, parseArgs, pushCommand, realignedFrom, stopMessage } from '../scripts/realign.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'realign.mjs');
 
@@ -45,6 +45,12 @@ describe('何をするかの判定', () => {
     ['--squash は、main を取り込み済みで題が在れば 1 本にする', { squash: true, mainIsAncestor: true, hasTitle: true }, { action: 'squash' }],
     ['--squash は、main を取り込んでいなければ止まる', { squash: true, hasTitle: true }, { action: 'stop', reason: 'not-merged' }],
     ['--squash は、題が無ければ止まる', { squash: true, mainIsAncestor: true }, { action: 'stop', reason: 'no-title' }],
+    ['新しい名前を git が受けなければ止まる', { fresh: { name: 'a b', valid: false, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
+    ['新しい名前に main は使わせない（出す push が main への直接の push になる）', { fresh: { name: 'main', valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
+    ['新しい名前が今のブランチなら止まる', { fresh: { name: 'work', valid: true, exists: true } }, { action: 'stop', reason: 'new-same' }],
+    ['新しい名前がもう在れば止まる', { fresh: { name: 'next', valid: true, exists: true } }, { action: 'stop', reason: 'new-exists' }],
+    ['新しい名前が使えるなら、載せる並びは同じ', { fresh: { name: 'next', valid: true, exists: false } }, { action: 'replay', picks: ['n1', 'h'] }],
+    ['新しい名前でも、汚れていれば先に止まる', { dirty: [' M a.txt'], fresh: { name: 'next', valid: true, exists: false } }, { action: 'stop', reason: 'dirty' }],
   ];
   for (const [name, change, want] of table) {
     test(name, () => {
@@ -65,6 +71,23 @@ describe('引数・名前・コマンド', () => {
       assert.throws(() => parseArgs(argv), { reason: 'usage' }, argv.join(' '));
     }
     assert.equal(parseArgs([]).apply, false);
+  });
+
+  test('--new-branch は名前を取る。名前が無ければ受けない', () => {
+    assert.equal(parseArgs(['--apply', '--new-branch', 'claude/x-2']).newBranch, 'claude/x-2');
+    assert.equal(parseArgs(['--apply']).newBranch, undefined);
+    for (const argv of [['--new-branch'], ['--new-branch', '--apply']]) {
+      assert.throws(() => parseArgs(argv), { reason: 'usage' }, argv.join(' '));
+    }
+  });
+
+  test('新しい名前の案は、元の名前に時刻を足す。前に足した時刻は外す（名前が伸び続けない）', () => {
+    const now = new Date('2026-12-22T00:00:00Z');
+    const first = nextBranchName('claude/topic-ab12cd', now);
+    assert.equal(first, 'claude/topic-ab12cd-1797897600');
+    assert.equal(nextBranchName(first, new Date(now.getTime() + 60_000)), 'claude/topic-ab12cd-1797897660');
+    // 年月日のような短い数字は、前に足した時刻と読まない
+    assert.equal(nextBranchName('fix-20261222', now), 'fix-20261222-1797897600');
   });
 
   test('スナップショットの名前は、UTC の時刻と旧 sha の頭 7 桁', () => {
@@ -378,5 +401,130 @@ describe('本物の git で付け替える', () => {
     assert.match(got.out, /元の先頭に戻しました/);
     assert.equal(r.git('rev-parse', 'work'), old);
     assert.deepEqual(r.backups(), []);
+  });
+});
+
+/**
+ * リモートに在るブランチを書き換える push（force push）を断られる所のための道。
+ * 元のブランチを手元もリモートも動かさないことを、載せ直せることと同じだけ見る。
+ */
+describe('新しい名前のブランチに載せ直す（--new-branch）', () => {
+  /** squash マージのあとに 1 コミット積んだ形。元のブランチは push してある */
+  async function merged(): Promise<{ r: Clone; added: string; local: string; remote: string }> {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    r.squashToMain();
+    const added = r.commit('new.txt', 'new\n', '新しい題');
+    return { r, added, local: r.git('rev-parse', 'work'), remote: r.git('rev-parse', 'origin/work') };
+  }
+  const remoteHead = (r: Clone, branch: string): string => r.git('ls-remote', 'origin', `refs/heads/${branch}`).split(/\s/)[0];
+
+  test('**元のブランチを手元もリモートも動かさずに、新しい名前で origin/main の上に載る。push は普通の push で通る**', async () => {
+    const { r, added, local, remote } = await merged();
+    const before = r.snapshot();
+    const dry = r.run('--new-branch', 'work-2');
+    assert.equal(dry.status, 0, dry.out);
+    assert.match(dry.out, /--apply を付けてください/);
+    assert.equal(r.snapshot(), before, '--apply なしで変わった');
+
+    const done = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work-2');
+    assert.equal(r.git('rev-parse', 'HEAD~1'), r.git('rev-parse', 'origin/main'));
+    assert.equal(r.git('log', '-1', '--format=%an|%s'), '書いた 人|新しい題');
+    assert.equal(r.git('rev-parse', 'HEAD^{tree}'), r.git('rev-parse', `${added}^{tree}`));
+    assert.equal(r.git('status', '--porcelain'), '');
+    assert.equal(r.git('rev-parse', 'work'), local, '手元の元のブランチが動いた');
+    assert.deepEqual(r.backups(), [], '元のブランチが残るのに、スナップショットを足した');
+    assert.match(done.out, /push: git push -u origin work-2$/m);
+    assert.doesNotMatch(done.out, /force-with-lease/, done.out);
+
+    r.pushAsTold(done.out);
+    assert.equal(remoteHead(r, 'work-2'), r.git('rev-parse', 'HEAD'));
+    assert.equal(remoteHead(r, 'work'), remote, 'リモートの元のブランチが動いた');
+
+    // 出した戻し方が、そのとおりに効く
+    const back = /戻し方: git (switch \S+)/.exec(done.out)?.[1];
+    assert.ok(back, done.out);
+    r.git(...back.split(' '));
+    assert.equal(r.git('rev-parse', 'HEAD'), local);
+    assert.equal(r.git('status', '--porcelain'), '');
+  });
+
+  test('同じ名前で付け替えたあとに push を断られた形（手元は載せ直し済み、リモートは元のまま）でも、作り直さずに切り替える', async () => {
+    const { r } = await merged();
+    const same = r.run('--apply');
+    assert.equal(same.status, 0, same.out);
+    // 同じ名前のままだと force が要る。そのときは、新しい名前の案を添える
+    assert.match(same.out, /force-with-lease/);
+    assert.match(same.out, /--new-branch work-\d{10,} を足すと/, same.out);
+    const head = r.git('rev-parse', 'HEAD');
+
+    const done = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work-2');
+    assert.equal(r.git('rev-parse', 'HEAD'), head, '載せ直し済みのコミットを作り直した');
+    assert.match(done.out, /今の先頭のまま/);
+    r.pushAsTold(done.out);
+    assert.equal(remoteHead(r, 'work-2'), head);
+  });
+
+  test('中身が全部 main に入っていれば、新しいブランチは origin/main そのものになる', async () => {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    r.squashToMain();
+    const done = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work-2');
+    assert.equal(r.git('rev-parse', 'HEAD'), r.git('rev-parse', 'origin/main'));
+    assert.equal(r.git('status', '--porcelain'), '');
+  });
+
+  test('**使えない名前・今の名前・もう在る名前（手元、リモート）・main では、何も変えない**', async () => {
+    const { r } = await merged();
+    r.git('branch', 'taken');
+    r.git('push', '-q', 'origin', 'work:refs/heads/remote-only');
+    const before = r.snapshot();
+    for (const name of ['a b', 'work', 'taken', 'remote-only', 'main', '@{-1}', 'x..y']) {
+      const got = r.run('--apply', '--new-branch', name);
+      assert.equal(got.status, 2, `${name}: ${got.out}`);
+      assert.match(got.out, /何も変えていません/, name);
+      assert.equal(r.snapshot(), before, `${name} で変わった`);
+    }
+  });
+
+  test('**リモートの元のブランチに、取り込んでいないコミットが在れば止まる（新しいブランチに入らず、取り残される）**', async () => {
+    const { r } = await merged();
+    r.pushTheirs();
+    const before = r.snapshot();
+    const got = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /ほかの人の題/);
+    assert.match(got.out, /取り残されます/);
+    assert.doesNotMatch(got.out, /リモートから消えます/, '消えない形なのに、消えると言った');
+    assert.equal(r.snapshot(), before);
+  });
+
+  test('**載せ直すとツリーが元と違ってしまう形では、新しいブランチも作らない**', async () => {
+    const { r, added } = await merged();
+    r.advanceMain();
+    const before = r.snapshot();
+    const got = r.run('--apply', '--new-branch', 'work-2', '--keep', added);
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /ツリーが元の先頭と違って/);
+    assert.equal(r.snapshot(), before);
+  });
+
+  test('**切り替えている間にファイルが変わったら、元のブランチに戻して、作ったブランチを消す**', async () => {
+    const { r, local } = await merged();
+    const hooks = join(r.cwd, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'reference-transaction'), '#!/bin/sh\nif [ "$1" = committed ]; then echo late > a.txt; fi\n', { mode: 0o755 });
+    const got = r.run('--apply', '--new-branch', 'work-2');
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /元のブランチに戻しました/);
+    assert.equal(r.git('symbolic-ref', 'HEAD'), 'refs/heads/work');
+    assert.equal(r.git('rev-parse', 'work'), local);
+    assert.equal(r.git('for-each-ref', 'refs/heads/work-2'), '', '作ったブランチが残った');
   });
 });
