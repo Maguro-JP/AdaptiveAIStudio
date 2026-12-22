@@ -41,6 +41,38 @@ describe('main と同じツリーなら飛ばす', () => {
   });
 });
 
+/** squash マージのあと、残りのコミットを main の上に載せ直して押す形。中身は押す先に既に在り、変わるのは履歴だけ。 */
+describe('押す先に今在るコミットと同じツリーなら飛ばす', () => {
+  const T = 't'.repeat(40);
+  const at = (trees: string[], there: (string | null | undefined)[], over: Record<string, unknown> = {}): string | undefined =>
+    sameAsMain({ trees, there, mainTree: M, other: false, remote: 'origin', ...over });
+
+  test('押す先と同じなら、押す先と同じだと言って飛ばす。main が手元に無くても飛ばす', () => {
+    for (const over of [{}, { mainTree: undefined }]) {
+      const why = at([T], [T], over);
+      assert.ok(why, '飛ばしていない');
+      assert.match(why, /押す先に今在るコミットと同じ/);
+      assert.doesNotMatch(why, /origin\/main/, `main とは違うのに、main と同じと言った: ${why}`);
+    }
+  });
+
+  test('片方が main、片方が押す先と同じなら、両方を言って飛ばす', () => {
+    const why = at([M, T], [X, T]);
+    assert.ok(why, '飛ばしていない');
+    assert.match(why, /origin\/main と同じ/);
+    assert.match(why, /押す先に今在るコミットと同じ/);
+  });
+
+  test('1 本だけ違う・タグが混ざる・押す先が読めない・比べる相手が無いなら、飛ばさない', () => {
+    assert.equal(at([T, X], [T, T]), undefined, '1 本は、main とも押す先とも違う');
+    assert.equal(at([X, T], [T, X]), undefined, 'ほかのブランチの押す先と同じでも、自分の押す先とは違う');
+    assert.equal(at([T], [T], { other: true }), undefined, 'タグが混ざっている');
+    assert.equal(at([T], [null]), undefined, '押す先が読めない');
+    assert.equal(at([M], [null]), undefined, '押す先が読めないなら、main と同じでも飛ばさない');
+    assert.equal(at([T], [undefined], { mainTree: undefined }), undefined, 'main も押す先も無い');
+  });
+});
+
 describe('フックから起こしたとき', () => {
   const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'same-as-main.mjs');
   /** origin/main を自分で置いた仮のリポジトリ。走らせる場所の clone に頼らない */
@@ -62,6 +94,9 @@ describe('フックから起こしたとき', () => {
     assert.notEqual(SKIP_EXIT, 0);
     assert.equal(run(script, cwd, head), SKIP_EXIT);
     assert.equal(run(script, cwd, '0'.repeat(40)), 3, '読めないものを飛ばした');
+    // 押す先が全部 0 は「まだ無いブランチ」、手元に無い sha は「読めない」。取り違えると、知らないコミットの上書きを飛ばす
+    assert.equal(run(script, cwd, `${head}:${'0'.repeat(40)}`), SKIP_EXIT);
+    assert.equal(run(script, cwd, `${head}:${'1'.repeat(40)}`), 3, '押す先が読めないのに飛ばした');
   });
 
   test('**リンクを通した道から起こしても、判定を走らせる**（前は一致せずに何もせず 0 で終わった）', async () => {

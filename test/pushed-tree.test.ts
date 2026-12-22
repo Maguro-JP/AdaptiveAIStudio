@@ -298,6 +298,40 @@ describe('フックが、本当に止める', sourceOnly, () => {
     assert.equal(existsSync(ran), true, 'main と違うのに確かめを飛ばした');
   });
 
+  test('**履歴だけを作り直した push は、確かめを走らせずに押せる。中身も変われば確かめる（対）**', async () => {
+    // squash マージのあと、まだ main に入っていないコミットを main の上に載せ直して押す形。
+    const { work, ran } = await sandbox('process.exit(0);\n');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' });
+    const commit = async (file: string, message: string): Promise<void> => {
+      await writeFile(join(work, 'src', file), `// ${message}\n`);
+      git('add', '--', `src/${file}`);
+      git('commit', '-q', '-m', message);
+    };
+    git('push', '-q', '--no-verify', '-u', 'origin', 'main');
+    git('checkout', '-q', '-b', 'feature');
+    await commit('b.ts', 'マージされる分');
+    const merged = git('rev-parse', 'HEAD').trim();
+    await commit('c.ts', 'まだの分');
+    git('push', '-q', '--no-verify', 'origin', 'feature');
+    git('checkout', '-q', 'main');
+    git('merge', '-q', '--squash', merged);
+    git('commit', '-q', '-m', 'squash');
+    git('push', '-q', '--no-verify', 'origin', 'main');
+    git('checkout', '-q', 'feature');
+    git('rebase', '-q', '--onto', 'main', merged);
+
+    const r = push(work, ['--force-with-lease', 'origin', 'feature']);
+    assert.equal(r.ok, true, `押せていない: ${r.text}`);
+    assert.match(r.text, /押す先に今在るコミットと同じ/, `飛ばした理由を言っていない: ${r.text}`);
+    assert.equal(existsSync(ran), false, '変わったのは履歴だけなのに確かめを走らせた');
+
+    await writeFile(join(work, 'src', 'c.ts'), '// 直した\n');
+    git('commit', '-q', '--amend', '-am', 'まだの分を直した');
+    const changed = push(work, ['--force-with-lease', 'origin', 'feature']);
+    assert.equal(changed.ok, true, `押せていない: ${changed.text}`);
+    assert.equal(existsSync(ran), true, '中身が変わったのに確かめを飛ばした');
+  });
+
   test('**ブランチをタグとして押すときは、main と同じツリーでも確かめる**', async () => {
     // 手元ではブランチでも、外ではタグ（release の合図）になる。
     const { work, ran } = await sandbox('process.exit(0);\n');

@@ -37,7 +37,7 @@ AAS_PUSH_RANGE=''
 AAS_PUSH_NEW=''
 AAS_PUSH_SENDING=''
 AAS_PUSH_CARRIES=0
-# main と同じツリーかを見るための、押すブランチの sha と、ブランチ以外が混ざったか。
+# 外に既に在るツリーと同じかを見るための、押すブランチの「押す sha:押す先に今在る sha」と、ブランチ以外が混ざったか。
 AAS_PUSH_BRANCH_SHAS=''
 AAS_PUSH_OTHER=0
 while read -r _local_ref local_sha remote_ref remote_sha; do
@@ -68,7 +68,7 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in
     *[!0]*)
       case "$_local_ref $remote_ref" in
-        'refs/heads/'*' refs/heads/'*) AAS_PUSH_BRANCH_SHAS="$AAS_PUSH_BRANCH_SHAS $local_sha" ;;
+        'refs/heads/'*' refs/heads/'*) AAS_PUSH_BRANCH_SHAS="$AAS_PUSH_BRANCH_SHAS $local_sha:$remote_sha" ;;
         *) AAS_PUSH_OTHER=1 ;;
       esac
       ;;
@@ -119,11 +119,13 @@ fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_QUARANTINE_PATH
 unset GIT_REFLOG_ACTION GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
-# 押すツリーが、外に既に在る main と同じなら、確かめを飛ばす（scripts/same-as-main.mjs）。
+# 押すツリーが、外に既に在る main か、押す先に今在るコミットと同じなら、確かめを飛ばす（scripts/same-as-main.mjs）。
 #
 # マージの後に作業のブランチを main へ合わせ直す push は、外に新しいものを何も出さない。
 # それでも 12 分の確かめを回していた。出るものが無いなら、確かめるものも無い。
-# 飛ばすのは「押すものが全部ブランチで、ツリーが全部 main と同じ」ときだけ。
+# squash マージのあと、まだ main に入っていないコミットを main の上に載せ直して押す形も同じで、
+# 押す先のブランチに同じツリーが既に在り、変わるのは履歴だけ。
+# 飛ばすのは「押すものが全部ブランチで、ツリーが全部、main か押す先と同じ」ときだけ。
 #
 # **文書だけの push を止める判断より前に置く。**main と同じツリーなら外に新しいものは出ず、
 # 開いている PR も起きない。後に置くと、main に文書だけの更新（スキルの更新など）が入った後の
