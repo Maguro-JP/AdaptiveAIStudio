@@ -10,7 +10,8 @@
  * - 読めない: 空で始めるが、**保存の前に読み直す**。読めたら、その間に増えた分を上に足して書く。
  *   まだ読めなければ書かない。
  * - 書く: 一時ファイルに書いてから名前を付け替える。同じファイルへは一列に並べる。
- * - 保存先が普通のファイルでない: 付け替えない（`wayToSave`）。
+ * - 保存先が普通のファイルでない: 付け替えない（`wayToSave`）。読む側も脇へ移さず、「無い」と同じに扱う
+ *   （ディレクトリだけは「読めない」）。
  */
 import { readFile, writeFile, rename, copyFile, unlink, lstat } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
@@ -48,12 +49,18 @@ export function wayToSave(at: Pick<Stats, 'isFile' | 'isSymbolicLink' | 'isChara
   return at.isCharacterDevice() ? 'direct' : 'refuse';
 }
 
-/** 保存先を見て、書き方を決める。リンクは辿らない。見られないときは `replace`（書けない理由は、書くときの失敗で分かる）。 */
+/** 保存先の種類を見る。リンクは辿らない。 */
+const kindAt = (path: string): Promise<Stats | undefined> => lstat(path).catch(() => undefined);
+
+/** 保存先を見て、書き方を決める。見られないときは `replace`（書けない理由は、書くときの失敗で分かる）。 */
 export async function wayToSaveAt(path: string): Promise<SaveWay> {
-  return wayToSave(await lstat(path).catch(() => undefined));
+  return wayToSave(await kindAt(path));
 }
 
 export async function readJournal(path: string, ops: JournalOps = {}): Promise<JournalRead> {
+  // 読む前に種類を見る。FIFO は、書き手がいないと読みが待ち続ける。ディレクトリは読むと EISDIR になり、「読めない」と返る
+  const at = await kindAt(path);
+  if (wayToSave(at) === 'refuse' && !at?.isDirectory()) return { kind: 'missing' };
   const read = ops.read ?? ((p: string) => readFile(p, 'utf8'));
   let text: string;
   for (let tries = 0; ; tries++) {
@@ -70,8 +77,9 @@ export async function readJournal(path: string, ops: JournalOps = {}): Promise<J
   try {
     return { kind: 'value', value: JSON.parse(text.replace(/^﻿/, '')) };
   } catch {
-    // 文字デバイス（`/dev/null`）は、読むと空なので JSON にならない。壊れた記録ではないので、脇へ移さない
-    if (await wayToSaveAt(path) === 'direct') return { kind: 'missing' };
+    // 文字デバイス（`/dev/null`）は、読むと空なので JSON にならない。壊れた記録ではないので、脇へ移さない。
+    // 読んでいる間に FIFO などへ替わっていたときも、動かさない
+    if (await wayToSaveAt(path) !== 'replace') return { kind: 'missing' };
     return await (ops.setAside ?? setAside)(path) ? { kind: 'missing', broken: true } : { kind: 'unreadable' };
   }
 }

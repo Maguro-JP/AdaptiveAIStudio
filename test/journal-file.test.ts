@@ -3,7 +3,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, readdir, mkdir, rm, lstat, symlink } from 'node:fs/promises';
+import { writeFile, readFile, readdir, mkdir, rm, lstat, symlink, open } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -274,6 +274,47 @@ describe('保存先が普通のファイルでないとき', { skip: process.pla
     assert.equal(await wayToSaveAt(join(dir, 'link')), 'replace', 'リンクは辿らない');
     assert.equal(await wayToSaveAt(join(dir, 'none')), 'replace');
     assert.equal(await wayToSaveAt(dir), 'refuse');
+  });
+
+  /** 読みが FIFO の書き手を待って止まったら、`timeout` を返す。止まった読み手は、書き手として開いて放す。 */
+  const within = async <T>(path: string, p: Promise<T>): Promise<T | 'timeout'> => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'timeout'>((r) => { timer = setTimeout(() => r('timeout'), 2000); });
+    const got = await Promise.race([p, late]);
+    clearTimeout(timer);
+    if (got === 'timeout') { await (await open(path, 'w')).close(); await p; }
+    return got;
+  };
+
+  test('**FIFO を読むと、書き手を待たずに「無い」と返し、保存は書けなかったと返す。脇へも移さない**', async () => {
+    stillDevice();
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    execFileSync('mkfifo', [path]);
+    const target = {};
+    assert.equal(await within(path, loadJournal(target, path, () => assert.fail('中身を渡した'))), 'missing');
+    assert.equal(await within(path, saveMerged(target, path, () => '[]', () => undefined)), false);
+    assert.ok((await lstat(path)).isFIFO(), 'FIFO を普通のファイルに置き換えた');
+    assert.deepEqual(await readdir(dir), ['idle.json']);
+    stillDevice();
+  });
+
+  test('ディレクトリは「読めない」と返し、脇へ移さず、保存は書けなかったと返す（対）', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    await mkdir(path);
+    assert.deepEqual(await readJournal(path), { kind: 'unreadable' });
+    assert.equal(await saveMerged({}, path, () => '[]', () => undefined), false);
+    assert.ok((await lstat(path)).isDirectory());
+    assert.deepEqual(await readdir(dir), ['idle.json']);
+  });
+
+  test('**読んだ後に保存先が FIFO に替わっていても、脇へ移さない**', async () => {
+    const dir = await tempDir('aas-journal-');
+    const path = join(dir, 'idle.json');
+    const read = async () => { execFileSync('mkfifo', [path]); return '壊れた中身'; };
+    assert.deepEqual(await readJournal(path, { read }), { kind: 'missing' });
+    assert.deepEqual(await readdir(dir), ['idle.json']);
   });
 
   test('ディレクトリは、書けなかったと返して残す（対）', async () => {
