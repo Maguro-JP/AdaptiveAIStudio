@@ -607,6 +607,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 担当: B-047（Workflow wf_7afa93fe-e29 の Agent、opus）（2026-12-23 15:56）
 
 ## B-048 配る形の試験が、配る形に入っていない .github/workflows/ci.yml と installer/ を読んで 16 件落ち、npm run check:bundle が通らない（B-022 の直しの残り）
 - 重さ: 重い
@@ -807,6 +808,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 担当: B-062（Workflow wf_7afa93fe-e29 の Agent、opus）（2026-12-23 15:56）
 
 ## B-063 package.yaml の | の本文の終わりの改行を捨てて読むので、pnpm run に渡した語が、別のコマンドとして走るのを見落とす
 - 重さ: 軽い
@@ -828,6 +830,18 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - Issue: #312
 - 症状: 作業場のフォルダが数千個在ると、規則の判定が 1 秒を超える（packages/** で 2000 個が約 1.5 秒。並びの無い所の bun run --filter は 1000 個で約 2.3 秒）
 - 再現の手順: packages/pkg-N/ の下に合計 2000 個のフォルダを作り、pnpm-workspace.yaml を - 'packages/**' にして、守っているファイルの決まりに pnpm install を渡して時間を測る（確かめ役の計測の写し。負荷の在る機械での値）。--filter の名前の照らし合わせ（nameLike）は、今も正規表現
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-065 realign --merge に、同じ PR ではないマージ済みの先頭を渡すと、止まらずに、渡さなかった PR で打ち消した変更が消える形が在る（2 本の枝が別々の PR でマージされ、どちらも手元に取り込んである形）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 16:08
+- 知った所: long-dev 2026-12-23（realign の作り直しの 2 回目の確かめ役の報告）
+- Issue: #313
+- 症状: realign --merge に、同じ PR ではないマージ済みの先頭を渡すと、止まらずに、渡さなかった PR で打ち消した変更が消える形が在る（2 本の枝が別々の PR でマージされ、どちらも手元に取り込んである形）
+- 再現の手順: 最初のコミットから s1（1 行目を 1）と s2（6 行目を 2）の枝を切り、work に両方をマージする。s1 と s2 を順に main へ squash し、work で s1 を打ち消す。realign --merge --apply --merged-head <s2 の先頭> が終了コード 0 で、1 行目が 1 に戻る（確かめ役が動かした報告の写し）。pr-flow は、先頭が 1 つに決まらないときに realign を案内しない形に直した（普通のマージを言う）
 - 直したコミット:
 - 修正版:
 - 直した日:
