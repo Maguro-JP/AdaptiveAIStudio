@@ -420,32 +420,35 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 担当: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
+- 根拠: 2026-12-23: open の PR #256（head aca890d。4 ファイル: src/ui/web/blocks.js、blocks-core.js、blocks-core.d.ts、test/blocks-core.test.ts）が、同じ所（fitView の倍率の下限 0.3 と、ホイールの下限）を直している。gh api の pulls/256 は state=open、mergeable=false、mergeable_state=dirty（main と衝突）。担当の報告では、衝突は blocks.js と test/blocks-core.test.ts の import の一覧の 2 か所。人の PR なので触っていない
 
 ## B-033 run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 09:14
 - 知った所: Issue #261 の 2026-12-22（コメント 109・110）
 - Issue:
 - 症状: run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
 - 再現の手順: 再現はまだ。run_command に、作業場の外へのリダイレクト（例: echo x > ../out.txt）を渡して、止まるかを見る
-- 直したコミット:
+- 直したコミット: f999688
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 12:31
 - 担当: 担当 B-033（Workflow、opus）（2026-12-23 09:15）
+- 根拠: node scripts/run-tests.mjs command-boundary lenient は tests 43・pass 43・fail 0（2026-12-23、親が実行）。足した「止める」側の 8 個は、3a71a07 の規則では全部通っていた。確かめ役の報告の写し: 実際の /bin/sh との突き合わせで、重い問題 0 件・軽い 8 件（軽い物は別の節に書いた）
 
 ## B-034 package.json の scripts を経由すると、守っているファイルへの書き込みが素通りする
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 09:14
 - 知った所: Issue #260 の 2026-12-11
 - Issue:
 - 症状: package.json の scripts を経由すると、守っているファイルへの書き込みが素通りする
 - 再現の手順: 再現はまだ。scripts に守っているファイルへの書き込みを入れ、npm run で動かして、止まるかを見る
-- 直したコミット:
+- 直したコミット: e38b13a
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 12:31
 - 担当: 担当 B-034（Workflow、opus）（2026-12-23 09:15）
+- 根拠: 同じ試験の実行（tests 43・pass 43・fail 0）。注釈の「/」を並べた package.json で判定が終わらない形は、直す前（c7a326b）では時間切れで落ち、直したあとは通る。確かめ役の報告の写し: 実際の npm・pnpm・yarn・bun・node を走らせた 366 件で、書いて止まらなかった物は 0 件
 
 ## B-035 docs/HANDOFF.md の中身が古い（版と配る形が、今の物と合わない）
 - 重さ: 軽い
@@ -506,3 +509,113 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+
+## B-040 守っているファイルの決まり（protected-paths）が、語の途中の引用符と括弧の中の書き込みを見落とし、命令を通すと .env に書ける
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:06
+- 知った所: long-dev 2026-12-23（B-033 の担当の報告と、親の再現）
+- Issue: #286
+- 症状: 命令を正規表現で分けて読んでいるため（commandWriteTargets）。作業場の外の決まり（workspace-boundary）は、殻の読み方で 1 字ずつ読む形に直してある（B-033）。git archive -o .env のように、外の決まりだけが読む行き先も、守っているファイルの決まりは読まない
+- 再現の手順: 作業場で、規則 protectedPaths(['**/.env']) に run_command の命令を渡す。echo x > ."e"nv ／ echo x > "."env ／ echo x > "sub"/../.env ／ (echo a > .env) ／ true && (echo a > .env) ／ cp a ."e"nv は allow になり、同じ命令を /bin/sh で走らせると .env が書かれる。echo x > .env と echo x > '.env' は deny。package.json の scripts の本文に同じ形を書いた npm run x も allow
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-040（Workflow、opus）（2026-12-23 12:08）
+
+## B-041 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:06
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #287
+- 症状: 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
+- 再現の手順: 作業場の n.lua の 1 行目が「-- see ../../docs/x」で、それを消すパッチ p.patch を作り、git apply p.patch を渡すと「../docs/x」で止まる。実際の git apply は n.lua だけを書き換える。パッチの本文の「--- 」「+++ 」の行を、ファイル名の行と読むため（確かめ役が再現）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-042 作業場の外の決まりが、同じ命令の中でリンクを消す・置き換えたあとの書き込みを、リンクの先への書き込みと読んで止める（止めすぎ）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:06
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #288
+- 症状: 作業場の外の決まりが、同じ命令の中でリンクを消す・置き換えたあとの書き込みを、リンクの先への書き込みと読んで止める（止めすぎ）
+- 再現の手順: link が外を指すリンクのとき、rm -f link && echo x > link ／ ln -sfn sub dirl; touch dirl/k は止まるが、実際には外に何も書かれない（確かめ役が再現）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-043 作業場の外の決まりが、git config a.b c --global を止める（止めすぎ）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:07
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #289
+- 症状: 作業場の外の決まりが、git config a.b c --global を止める（止めすぎ）
+- 再現の手順: git config user.name x --global は「~/.gitconfig」で止まる。git 2.43 は、最初の選択肢でない語で選択肢を読むのをやめるので、利用者のフォルダには何も書かれない（確かめ役が再現）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-044 npm uninstall と bun remove を、消す物が無くて scripts を走らせないときも止める（止めすぎ）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:07
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #290
+- 症状: npm uninstall と bun remove を、消す物が無くて scripts を走らせないときも止める（止めすぎ）
+- 再現の手順: scripts.dependencies が .env に書く本文で、依存に入れていない物を npm uninstall sub すると、直す前は何も走らずに終わり、今は止まる。bun remove sub も同じ（確かめ役が再現。本文が守っているファイルに書くときだけ起きる）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-045 作業場の外の決まりが読まない形が残っている（cd の成否・ループの 2 回目・dash の (( ))・bash の波括弧・cmd の if）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:07
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #291
+- 症状: 作業場の外の決まりが読まない形が残っている（cd の成否・ループの 2 回目・dash の (( ))・bash の波括弧・cmd の if）
+- 再現の手順: どれも外へ書けるのに通る（確かめ役が再現）: git status; cd none; echo x > ../o（フォルダを作らない命令の後ろの、無いフォルダへの cd を成功と見る）／ for i in 1 2; do touch q; cd ..; done（ループの本体を 1 回分しか追わない）／ ((touch ../q))（dash では計算でなく入れ子の括弧）／ touch {a,../q}（bash の波括弧の展開）／ cmd の if "%1"=="" del ..\x0 ／ pnpm-workspace.yaml の packages: ["sub"]（1 行の並び）を読まない。cd・touch・if・del は既定の許可リストに無い
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-046 pnpm run "/正規表現/" の照合をアプリの中で行うので、重い正規表現と長い名前の scripts で、判定が固まる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:07
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #292
+- 症状: pnpm run "/正規表現/" の照合をアプリの中で行うので、重い正規表現と長い名前の scripts で、判定が固まる
+- 再現の手順: scripts の名前を a を 30 個と ! にして、pnpm run "/^(a+)+$/" を渡すと、判定に約 7 秒かかる（確かめ役の計測。24 個で 0.6 秒、28 個で 1.8 秒）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-047 選んだ範囲を差し替えるツール（src/agent/tools/patch.ts）が、リンク越しに作業場の外へ書けないかを、確かめていない
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:07
+- 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
+- Issue: #293
+- 症状: 選んだ範囲を差し替えるツール（src/agent/tools/patch.ts）が、リンク越しに作業場の外へ書けないかを、確かめていない
+- 再現の手順: realSafeResolve だけを通り、isSymlink を見ていない（B-033 の担当がコードを読んで気づいた。動かしてはいない）。まだ無い外のファイルを指すリンクに対して、ツールを動かして確かめる
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-048 配る形の試験が、配る形に入っていない .github/workflows/ci.yml と installer/ を読んで 16 件落ち、npm run check:bundle が通らない（B-022 の直しの残り）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:31
+- 知った所: long-dev 2026-12-23（B-033・B-034 を出す前の npm run check:bundle）
+- Issue: #294
+- 症状: scripts/bundle.mjs の PAYLOAD に .github と installer が無い。B-022 で checks を足したが、同じ形の残りを、検出の試験（test/bundle-target.test.ts）が見落としている。この日の差分は、落ちた試験にも scripts/bundle.mjs にも触れていない（git diff origin/main --stat で空）
+- 再現の手順: npm run check:bundle を回すと、tests 5483・pass 5424・fail 15 で終わる（not ok は 16 行）。ENOENT: dist/check-bundle/app/.github/workflows/ci.yml（10 件: blocks-checks・code-checks・github-checks・ideas-checks・large-checks・phone-checks の試験）と、dist/check-bundle/app/installer/ の ico・nsi・icon/256.png（6 件: icon.test.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-048（Agent、opus）（2026-12-23 12:32）

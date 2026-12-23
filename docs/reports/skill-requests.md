@@ -42,3 +42,11 @@ Ciel に作ってほしい・直してほしいスキル。1 件 1 節で、Ciel
 - 例: push の出力に pre-push の文が在れば「リポジトリの pre-push が止めた: <最初の 1 行>」と出す。このリポジトリの側は、専用のブランチだけを押すときは確かめずに通す形に直した（.githooks/pre-push）
 - 完成条件: pre-push が専用のブランチへの push を止めるリポジトリで、断られた原因が 1 行で出る試験が通る
 - 状態: 未対応
+
+## 2026-12-23 code-check の V02 が、正規表現の exec を child_process の exec と取り違える
+- 何が欲しいか: code-check の vuln_scan.py の V02（JavaScript・TypeScript）が、正規表現のリテラルに続く `.exec(` を数えないようにしてほしい（`/…/.exec(x)` と、旗の付いた `/…/i.exec(x)`）
+- 場面: 正規表現の exec を使っているファイルを、足した・別のファイルへ移したとき
+- 今どう困るか: 行に `\s+` のような綴り（英字のあとの `+`）が在ると、文字列を繋いでいると読み、child_process の物かを見る前に重大にする。2026-12-23 に、足した・移した 10 行が重大になり、1 行ずつ抑止（code-check: ignore）を書いた
+- 例: `const item = /^\s*-\s+(.*)$/.exec(line);` が「V02 child_process.exec に組み立てた文字列を渡している」の重大になる
+- 完成条件: 正規表現のリテラルの `.exec(` が重大にならず、`exec('rm -rf ' + p)`（child_process の exec）は重大のまま、の試験が通る
+- 状態: 未対応

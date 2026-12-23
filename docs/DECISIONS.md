@@ -165,6 +165,8 @@
 - ブロックでつくるに「ブロックの形」を足し、AI に組んでもらうを手順の形でも出来るようにする
 - v0.14.1 は目次修正のみの保守版として出す
 - squash マージのあとの作業ブランチは、main を取り込まずに、origin/main の上に載せ直す
+- 命令（run_command）の書き込み先は、動いている OS の殻の読み方で読む
+- package.json の scripts の本文も、命令として読んで照らす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14531,3 +14533,24 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 触る場所: scripts/realign.mjs、scripts/pr-flow.mjs、scripts/docs-only-push.mjs、scripts/docs-only-check.mjs、scripts/same-as-main.mjs、.githooks/pre-push、docs/PR-FLOW.md
 - 確かめていないこと: 設定を入れたあと、消えた作業ブランチを同じ名前で作り直す push が、自動の権限の判定を通るか。Windows の Git Bash でのフックの動き。GitHub の設定「Automatically delete head branches」が、API からのマージでも効くか（文書は書いていない）。合図の付いたコミットにタグを付けて押したときの release の動き。コードの先頭に合図を足すだけの書き直し（ツリーが同じ）は、確かめを飛ばす判定を先に通るので、止まらない
 - 利用者が決めること: リポジトリの設定「Automatically delete head branches」を入れるか（入れると、マージした PR のブランチが残らない。2026-12-22 の時点では切れている）。リモートに残っている元の作業ブランチを消すか
+
+## 2026-12-23 命令（run_command）の書き込み先は、動いている OS の殻の読み方で読む
+
+- 決めたこと: 作業場の外へ書かせない規則（workspace-boundary）は、run_command の命令も見る。命令は、正規表現で引用符を消して読まず、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で 1 字ずつ読む（`src/harness/shell-words.ts`）。読むのは、リダイレクトと、ファイルを書く基本の命令（tee・cp・mv・rm・ln・touch・mkdir・sed -i・dd など）と、行き先を書いた git まで。道は cd で移った先から読み、中身を書く道はリンクを辿った先で、名前を変える・消す道はリンクそのもので決める。成否の分からない命令は成功と見て、調べる命令（grep など）は成功と失敗の両方を追う
+- 理由: 規則が引数の path しか見ていなかったので、`echo x > ../out.txt` が作業場の外へ書けた（帳簿の B-033）。正規表現の読み方のままの最初の直しは、`\"` の入った普通の命令を止め、引用符を挟んだ行き先を通した。止めてはいけない形を止めると、利用者の作業が進まない
+- 読まない物（分からない形は拾わない。2026-10-11 の決まりのまま）: ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、同じ命令の中で作ったリンクの先。実行の前の承認で見る。確かめ役が見つけて残っている形は、帳簿の B-041〜B-045
+- 選ばなかった案: sh の命令を cmd の読み方でも読む（止めてはいけない形を止める）／読めない命令は全部止める（普通の作業が進まない）
+- 確かめ: 担当と別のエージェントが、実際の `/bin/sh`（dash と bash）に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い問題 0 件・軽い 8 件）。よく打つ命令 9 個を止めず、行き先だけが外の 8 個を止めることを、試験に足した（止める側は、規則が命令を見ない頃には全部通っていた）
+- 触る場所: `src/harness/shell-words.ts`、`src/harness/command-boundary.ts`、`src/harness/command-writes.ts`、`src/agent/tools/paths.ts`（landing）、`src/harness/builtin-rules.ts`（workspaceBoundary）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows の実機の cmd.exe（cmd の読み方は、判定の関数を Linux の上で動かしただけ）。macOS の `/bin/sh` と BSD の命令
+
+## 2026-12-23 package.json の scripts の本文も、命令として読んで照らす
+
+- 決めたこと: npm・pnpm・yarn・bun・`node --run` が走らせる package.json の scripts の本文を、命令として読み、作業場の外の決まり（workspace-boundary）と、守っているファイルの決まり（protected-paths）の両方で照らす。前と後ろの scripts（pre・post）、本文に渡る語、本文の中でまた走らせる scripts、作業場のほかのパッケージ、命令を渡して走らせる形（`npx -c`・`sh -c`）も読む。読み切れないとき（package.json が 20 MB を超える、50 段を超えて繋がる、走らせる命令が 5,000 を超える）は、黙って通さずに、訳を言って止める
+- 理由: scripts に `echo BAD=1 > .env` と書いて `npm run x` を走らせると、守っているファイルを書き換えられた（帳簿の B-034）。scripts は作業場の中のファイルで、読める形なので、照らす（自律の回での決定。利用者は言っていない）
+- 合わせた版: どの命令がどの scripts を走らせるかは、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を実際に走らせて合わせた（担当の報告の写し）。ほかの版では確かめていない
+- 読まない物: `sed -i` などで書き換えたあとの package.json、依存に入れたパッケージの scripts、環境変数と設定のファイル（`.npmrc` など）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中
+- 読み方の決まり: 注釈つきの package.json（bun）と package.yaml（pnpm）は、1 字ずつ戻らずに読む。正規表現 1 本で読むと、注釈の「/」の並びで判定が終わらず、同期の処理なので、アプリごと固まった
+- 選ばなかった案: scripts を走らせる命令を全部止める（`npm test` も走らせられない）／scripts は読まずに承認に任せる（承認の文に本文が出ないので、利用者が気づけない）
+- 触る場所: `src/harness/package-calls.ts`、`src/harness/package-options.ts`、`src/harness/package-manifest.ts`、`src/harness/package-scripts.ts`、`src/harness/command-boundary.ts`（scriptRuns）、`src/harness/builtin-rules.ts`（protectedPaths）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows の実機。守っているファイルの決まりそのものの読み方には、語の途中の引用符と括弧の中を見落とす抜けが残っている（帳簿の B-040。直しの途中）

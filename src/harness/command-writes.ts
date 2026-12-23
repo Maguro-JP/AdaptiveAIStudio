@@ -1,0 +1,313 @@
+/**
+ * 命令ごとの、書き込む先の読み方。作業場の外の決まり（`command-boundary.ts`）と、守るファイルの決まり・清掃員
+ * （`builtin-rules.ts` の `commandWriteTargets`）が、別の分け方をした語の並びで、ここを使う。
+ */
+import { isAbsolute, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { COMMAND_HOME, spelled } from './shell-words.ts';
+
+/**
+ * 命令が書き込む 1 つの道。`kind` は、何が変わるか。
+ *   - `content`: 中身を書く。道がリンクなら、書かれるのは先のファイル
+ *   - `name`: 名前を作る・変える・消す。道がリンクなら、変わるのはリンクそのもの
+ *   - `into`: 在るフォルダなら、その中へ置く
+ * `from` は、道を読む前に移るフォルダ（`git -C`）。`only` は、片方の決まりだけが照らす道（守るファイルの決まりと清掃員が
+ * 照らす道は、作業場の外の決まりに合わせて変えない）。
+ */
+export interface WriteTarget {
+  path: string;
+  kind: 'content' | 'name' | 'into';
+  from?: string[];
+  only?: 'protected' | 'boundary';
+}
+
+const targets = (kind: WriteTarget['kind'], paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind }));
+/** 二つの決まりで読む道が違う所。同じ選択肢を、片方だけが読める形にする。 */
+const split = (forProtected: WriteTarget[], forBoundary: WriteTarget[]): WriteTarget[] => [
+  ...forProtected.map((w) => ({ ...w, only: 'protected' as const })), ...forBoundary.map((w) => ({ ...w, only: 'boundary' as const })),
+];
+
+export interface Options {
+  /** 選択肢でも、その値でもない語。 */
+  rest: string[];
+  has(...names: string[]): boolean;
+  values(...names: string[]): string[];
+}
+
+/**
+ * 選択肢を、命令（getopt_long と git）と同じ読み方で読む。旗をまとめた形（`-re 式`・`-qb main`）、値をくっ付けた形（`-ofile`）、
+ * 長い名前の省略（`--targ=x`）も同じ選択肢として読む。綴りごとに見ていたので、まとめた旗の値を道と取り違えていた。
+ *
+ * `short` は getopt の書き方（`:` は値を取る、`::` はくっ付けた値だけ）。`long` は空白で区切り、値を取るものに `=` を付ける。
+ * `stop` は、最初の選択肢でない語で終える（後ろは、別の命令）。`exact` は、長い名前の省略を受けない（yarn・bun）。
+ */
+export function options(args: readonly string[], short: string, long: string, stop = false, exact = false): Options {
+  const names = long.split(' ').filter(Boolean);
+  const found: Array<[name: string, value: string | undefined]> = [];
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const w = args[i]!;
+    if (w === '--') { rest.push(...args.slice(i + 1)); break; }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const given = w.slice(2, eq < 0 ? undefined : eq);
+      const name = names.find((n) => n.replace('=', '') === given) ?? (exact ? undefined : names.find((n) => n.startsWith(given))) ?? given;
+      found.push([name.replace('=', ''), eq >= 0 ? w.slice(eq + 1) : name.endsWith('=') ? args[i += 1] : undefined]);
+    } else if (w.startsWith('-') && w.length > 1) {
+      for (let k = 1; k < w.length; k += 1) {
+        const at = w[k] === ':' ? -1 : short.indexOf(w[k]!);
+        const takes = at < 0 ? '' : /^:*/.exec(short.slice(at + 1))![0]; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+        if (takes === '') { found.push([w[k]!, undefined]); continue; }
+        found.push([w[k]!, takes === '::' ? w.slice(k + 1) : w.slice(k + 1) || args[i += 1]]);
+        break;
+      }
+    } else if (stop) {
+      rest.push(...args.slice(i));
+      break;
+    } else rest.push(w);
+  }
+  return {
+    rest,
+    has: (...wanted) => found.some(([name]) => wanted.includes(name)),
+    values: (...wanted) => found.flatMap(([name, value]) => (wanted.includes(name) && value !== undefined ? [value] : [])),
+  };
+}
+
+/** GNU の命令の選択肢（macOS の命令は、この一部だけを受ける）。 */
+const OPTIONS: Record<string, [short: string, long: string]> = {
+  cp: ['abdfHilLnprRsS:t:TuvxPZ', 'archive attributes-only backup copy-contents debug dereference no-dereference force interactive link no-clobber no-preserve= no-target-directory one-file-system parents '
+    + 'preserve recursive reflink remove-destination sparse= strip-trailing-slashes suffix= symbolic-link target-directory= update verbose context keep-directory-symlink'],
+  mv: ['bfinS:t:TuvZ', 'backup context debug exchange force interactive no-clobber no-copy no-target-directory strip-trailing-slashes suffix= target-directory= update verbose'],
+  ln: ['bdFfiLnPrsS:t:Tv', 'backup directory no-dereference no-target-directory force interactive logical physical relative suffix= symbolic target-directory= verbose'],
+  install: ['bcCDdg:m:o:psS:t:TvZ', 'backup compare context debug directory group= mode= no-target-directory owner= preserve-timestamps preserve-context strip strip-program= suffix= target-directory= verbose'],
+  sed: ['bsnrzuEe:f:l:i::', 'binary debug expression= file= follow-symlinks in-place line-length= null-data quiet silent posix regexp-extended sandbox separate unbuffered zero-terminated'],
+  truncate: ['cor:s:', 'io-blocks no-create reference= size='],
+  touch: ['acd:fhmr:t:', 'date= no-create no-dereference reference= time='],
+  mkdir: ['m:pvZ', 'context mode= parents verbose'],
+};
+const NO_OPTIONS: [string, string] = ['', ''];
+const read = (head: string, args: readonly string[]): Options => options(args, ...(Object.hasOwn(OPTIONS, head) ? OPTIONS[head]! : NO_OPTIONS));
+
+const COPIES = ['cp', 'install', 'copy', 'xcopy'];
+const MOVES = ['mv', 'move'];
+const REMOVES = ['rm', 'unlink', 'del', 'erase', 'remove-item', 'ri'];
+const FOLDERS = ['mkdir', 'md', 'rmdir', 'rd'];
+/** PowerShell の書き込み。 */
+const CMDLETS = ['set-content', 'add-content', 'out-file', 'sc', 'ac'];
+/** 書き込む先を読む命令の名前。 */
+export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...REMOVES, ...FOLDERS, ...CMDLETS]);
+
+/** 語の並び（命令の名前から）を受け取り、書き込む先を返す。語への分け方は問わない。 */
+export function writesOf(words: readonly string[], root?: string): WriteTarget[] {
+  const head = (words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '');
+  const args = words.slice(1);
+  const plain = args.filter((w) => !w.startsWith('-'));
+  // git で作業ツリーのファイルを消す・動かす・戻す形（`git rm .env`・`git mv .env x`・`git checkout -- .env`）。`rm`・`mv` だけ見ていたので素通りした
+  // `git stash pop`・`git apply x.patch` も書き換える。行き先が道の語に出ないので素通りした（帳簿の B-007）
+  if (head === 'git') return gitWriteTargets(args, root);
+  if (head === 'tee') return split(targets('content', plain), targets('content', read(head, args).rest));
+  if (COPIES.includes(head) || MOVES.includes(head) || head === 'ln') {
+    const moves = MOVES.includes(head);
+    // 動かすと元は消える。元の側も書き込み先として照らす（`mv .env y` が通っていた）
+    const pair = (sources: readonly string[], to: readonly string[], whole = false): WriteTarget[] => [
+      ...(moves ? targets('name', sources) : []),
+      ...to.flatMap((path): WriteTarget[] => [{ path, kind: COPIES.includes(head) ? 'content' : 'name' }, ...(whole ? [] : targets('into', [path]))]),
+    ];
+    // `-t X`・`--target-directory=X`（書き込み先が最後の語でない形）
+    const given = args.flatMap((w, i) => (w === '-t' ? [args[i + 1] ?? ''] : w.startsWith('--target-directory=') ? [w.slice(19)] : []));
+    const guarded = pair(plain.filter((p) => !given.includes(p)), given.length > 0 ? given : moves || plain.length >= 2 ? plain.slice(-1) : []);
+    const got = read(head, args);
+    // `install -d X` は、フォルダを作る
+    if (head === 'install' && got.has('d', 'directory')) return split(guarded, targets('name', got.rest));
+    const dirs = got.values('t', 'target-directory');
+    // リンクのフォルダを、フォルダとして扱わない旗（`ln -sfn new link` は、リンクそのものを置き換える）
+    const whole = got.has('T', 'no-target-directory') || (head === 'ln' && got.has('n', 'no-dereference'));
+    return split(guarded, pair(got.rest, dirs.length > 0 ? dirs : got.rest.length >= 2 ? got.rest.slice(-1) : [], whole));
+  }
+  if (REMOVES.includes(head)) return split(targets('name', plain), targets('name', read(head, args).rest));
+  if (head === 'sed') {
+    // 空の語は、macOS の `sed -i ''` の接尾辞
+    const got = read(head, args.filter((w) => w !== ''));
+    // 式は `-e`・`-f` で渡した分か、無ければ最初の語。残りがファイル
+    const files = got.rest.slice(got.has('e', 'f', 'expression', 'file') ? 0 : 1);
+    // バックアップの名前（`-i'../bak/*'`）。`*` は、元のファイルの名前になる
+    const backups = got.values('i', 'in-place').map(spelled).filter((b) => b.includes('*'))
+      .flatMap((b) => files.map((f) => b.replaceAll('*', f.replace(/^.*\//, ''))));
+    return split(
+      args.some((w) => /^-i/.test(w) || w === '--in-place') ? targets('content', plain.slice(1)) : [],
+      got.has('i', 'in-place') ? targets('content', [...files, ...backups]) : [],
+    );
+  }
+  if (head === 'truncate') return split(targets('content', plain), targets('content', read(head, args).rest));
+  if (head === 'dd') return targets('content', args.filter((w) => w.startsWith('of=')).map((w) => w.slice(3)));
+  if (CMDLETS.includes(head)) {
+    // `-Path X`・`-FilePath X`・`-LiteralPath X`、無ければ最初の語
+    const named = args.flatMap((w, i) => (/^-(path|filepath|literalpath)$/i.test(w) ? [args[i + 1] ?? ''] : []));
+    return targets('content', named.length > 0 ? named : plain.slice(0, 1));
+  }
+  if (head === 'touch') {
+    const got = read(head, args);
+    return split([], targets(got.has('h', 'no-dereference') ? 'name' : 'content', got.rest));
+  }
+  if (FOLDERS.includes(head)) return split([], targets('name', read('mkdir', args).rest));
+  return [];
+}
+
+/** 書き換える先を読めない形を表す値（`git stash pop`・中身を読めないパッチ）。守りはこれを見たら断る。 */
+export const UNKNOWN_WRITE = '<書き換える先を確かめられない git の命令>';
+
+/**
+ * git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ全部の語。一つ目はブランチか版か道）。
+ * stash は list・show・create・store だけが読むだけで、push は道を付けたときだけ道、ほか（pop・apply・drop・clear・save・branch・道の無い push）は
+ * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`root` が無い・読めないときは UNKNOWN_WRITE）。
+ */
+/** git の前に付く選択肢のうち、値を次の語で取るもの（git 2.43 の git.c の handle_options）。 */
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+
+function gitWriteTargets(args: readonly string[], root?: string): WriteTarget[] {
+  let i = 0;
+  const from: string[] = [];
+  const boundary: WriteTarget[] = [];
+  // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす。値を次の語で取るもの（`--git-dir .git`・`--work-tree .` など）は値も飛ばす（帳簿の B-021）
+  while (i < args.length && args[i]!.startsWith('-')) {
+    const [name, given] = args[i]!.split(/=(.*)/s) as [string, string | undefined];
+    // 別のリポジトリを動かす形。外を指せば、何をする命令でも止める
+    if (['-C', '--git-dir', '--work-tree'].includes(name)) {
+      const path = given ?? args[i + 1] ?? '';
+      boundary.push({ path, kind: 'content', from: [...from] });
+      if (name === '-C') from.push(path);
+    }
+    i += GIT_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
+  }
+  const sub = (args[i] ?? '').toLowerCase();
+  boundary.push(...gitOutputs(sub, args.slice(i + 1)));
+  return [
+    ...gitTreeWrites(sub, args.slice(i + 1), root).map((w) => ({ ...w, from })),
+    ...split([], boundary.map((w) => ({ ...w, from: w.from ?? from }))),
+  ];
+}
+
+/** 行き先が命令に書いてある、作業ツリーの外にも書ける形（`git archive -o x`・`git clone a x`・`git config --file x`）の選択肢。 */
+const GIT_OPTIONS: Record<string, [short: string, long: string]> = {
+  archive: ['o:vl', 'output= format= prefix= add-file= add-virtual-file= mtime= remote= exec= list verbose worktree-attributes'],
+  'format-patch': ['o:nNkspv:qzaM::C::B::U:O:S:G:l:', 'output-directory= numbered no-numbered start-number= numbered-files signoff stdout cover-letter suffix= subject-prefix= reroll-count= '
+    + 'filename-max-length= cover-from-description= description-file= in-reply-to= to= cc= from thread attach inline base= signature= signature-file= interdiff= range-diff= creation-factor= quiet keep-subject'],
+  bundle: ['q', 'quiet progress all-progress all-progress-implied version='],
+  worktree: ['fdb:B:q', 'force detach checkout no-checkout lock reason= orphan quiet track no-track guess-remote relative-paths'],
+  init: ['qb:', 'quiet bare shared template= separate-git-dir= initial-branch= object-format= ref-format='],
+  clone: ['vqnlsj:o:b:u:c:46', 'verbose quiet progress no-checkout bare mirror local no-hardlinks shared recurse-submodules recursive jobs= template= reference= reference-if-able= dissociate origin= '
+    + 'branch= revision= upload-pack= depth= shallow-since= shallow-exclude= single-branch no-single-branch no-tags tags shallow-submodules separate-git-dir= ref-format= config= server-option= '
+    + 'ipv4 ipv6 filter= also-filter-submodules remote-submodules reject-shallow sparse bundle-uri='],
+  config: ['f:lezt:', 'global system local worktree file= blob= get get-all get-regexp get-urlmatch get-color get-colorbool list add replace-all unset unset-all rename-section remove-section edit '
+    + 'type= bool int bool-or-int bool-or-str path expiry-date null name-only includes no-includes show-origin show-scope default= fixed-value comment= value= url= all append regexp show-names'],
+};
+
+function gitOutputs(sub: string, rest: readonly string[]): WriteTarget[] {
+  const spec = Object.hasOwn(GIT_OPTIONS, sub) ? GIT_OPTIONS[sub]! : undefined;
+  if (!spec) return [];
+  if (sub === 'bundle' || sub === 'worktree') {
+    if (rest[0] !== (sub === 'bundle' ? 'create' : 'add')) return [];
+    return targets('content', options(rest.slice(1), ...spec).rest.slice(0, 1));
+  }
+  const got = options(rest, ...spec);
+  if (sub === 'archive') return targets('content', got.values('o', 'output'));
+  if (sub === 'format-patch') return targets('content', got.values('o', 'output-directory'));
+  // 行き先の無い `git init`・`git clone` は、今のフォルダに作る
+  if (sub !== 'config') return targets('content', [got.rest[sub === 'init' ? 0 : 1] ?? '.', ...got.values('separate-git-dir')]);
+  if (!configWrites(got)) return [];
+  return targets('content', [
+    ...got.values('f', 'file'),
+    ...(got.has('global') ? [`${COMMAND_HOME}/.gitconfig`] : []),
+    ...(got.has('system') ? ['/etc/gitconfig'] : []),
+  ]);
+}
+
+/** `git config` が書く形か。読むだけの形（`--get`・`--list`・`get`・`list`・値の無い鍵だけ）は書かない。 */
+function configWrites(got: Options): boolean {
+  if (got.has('l', 'list', 'get', 'get-all', 'get-regexp', 'get-urlmatch', 'get-color', 'get-colorbool')) return false;
+  if (got.has('e', 'edit', 'add', 'replace-all', 'unset', 'unset-all', 'rename-section', 'remove-section')) return true;
+  if (['get', 'list'].includes(got.rest[0] ?? '')) return false;
+  return got.rest.length >= 2 || got.rest[0] === 'edit';
+}
+
+/** 作業ツリーのファイルの書き換えと、`--output`。 */
+function gitTreeWrites(sub: string, rest: readonly string[], root?: string): WriteTarget[] {
+  const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
+  // `git diff --output=.env`・`git log -p --output .env` は、出力をその道へ書く（どのサブコマンドでも書き込み。帳簿の B-012）
+  const output = rest.flatMap((w, j) => (w.startsWith('--output=') ? [w.slice(9)] : w === '--output' ? [rest[j + 1] ?? ''] : []));
+  if (output.length > 0) {
+    return [...targets('content', output), ...gitTreeWrites(sub, rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output'), root)];
+  }
+  if (sub === 'rm' || sub === 'mv' || sub === 'restore') return targets('name', plain);
+  if (sub === 'checkout') {
+    const dash = rest.indexOf('--');
+    // `--` が無いと、一つ目の語はブランチか版か道（`git checkout .env` は道として戻す）。分からないので、一つ目の語も道として照らす（帳簿の B-013）
+    return targets('name', dash >= 0 ? rest.slice(dash + 1) : plain);
+  }
+  // 旗をまとめた形（`-um 文`）の文を道と読まないのは、作業場の外の決まりだけ（守るファイルの決まりは、読む道を減らさない）
+  if (sub === 'stash') return split(targets('name', stashWriteTargets(rest)), targets('name', stashPaths(rest)));
+  if (sub === 'apply') return targets('name', applyWriteTargets(rest, root));
+  return [];
+}
+
+function stashWriteTargets(rest: readonly string[]): string[] {
+  const action = rest[0] !== undefined && !rest[0].startsWith('-') ? rest[0].toLowerCase() : 'push';
+  if (['list', 'show', 'create', 'store'].includes(action)) return [];
+  if (action !== 'push') return [UNKNOWN_WRITE];
+  const args = rest[0]?.toLowerCase() === 'push' ? rest.slice(1) : rest;
+  if (args.some((w) => w.startsWith('--pathspec-from-file'))) return [UNKNOWN_WRITE];
+  const dash = args.indexOf('--');
+  const paths = dash >= 0
+    ? args.slice(dash + 1)
+    : args.filter((w, j) => !w.startsWith('-') && !['-m', '--message'].includes(args[j - 1] ?? ''));
+  return paths.length > 0 ? paths : [UNKNOWN_WRITE];
+}
+
+function stashPaths(rest: readonly string[]): string[] {
+  const action = rest[0] !== undefined && !rest[0].startsWith('-') ? rest[0].toLowerCase() : '';
+  if (action !== '' && action !== 'push') return [];
+  return options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
+}
+
+function applyWriteTargets(rest: readonly string[], root?: string): string[] {
+  // 当てずに見るだけの形（`--check`・`--stat`・`--numstat`・`--summary`。`--apply` を足すと当てる）
+  if (rest.some((w) => ['--check', '--stat', '--numstat', '--summary'].includes(w)) && !rest.includes('--apply')) return [];
+  let strip = 1;
+  let directory = '';
+  const patches: string[] = [];
+  for (let j = 0; j < rest.length; j += 1) {
+    const w = rest[j]!;
+    if (w === '<' || w === '-') return [UNKNOWN_WRITE];
+    if (/^-p\d+$/.test(w)) strip = Number(w.slice(2));
+    else if (w === '-p') strip = Number(rest[++j] ?? '1');
+    else if (w.startsWith('--directory=')) directory = w.slice(12);
+    else if (w === '--directory') directory = rest[++j] ?? '';
+    else if (/^--(exclude|include|whitespace)$/.test(w) || w === '-C') j += 1;
+    else if (!w.startsWith('-')) patches.push(w);
+  }
+  if (patches.length === 0 || root === undefined) return [UNKNOWN_WRITE];
+  const out: string[] = [];
+  const add = (raw: string) => {
+    const p = raw.replace(/\t.*$/, '').replace(/^"|"$/g, '').trim();
+    if (p === '' || p === '/dev/null') return;
+    const parts = p.split('/').slice(strip);
+    if (parts.length === 0) return;
+    out.push(directory ? `${directory.replace(/\/+$/, '')}/${parts.join('/')}` : parts.join('/'));
+  };
+  for (const patch of patches) {
+    let text: string;
+    try { text = readFileSync(isAbsolute(patch) ? patch : join(root, patch), 'utf8'); } catch { return [UNKNOWN_WRITE]; }
+    const before = out.length;
+    for (const line of text.split(/\r?\n/)) {
+      const git = /^diff --git (\S+) (\S+)$/.exec(line); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      if (git) { add(git[1]!); add(git[2]!); continue; }
+      const m = /^(?:---|\+\+\+) (.+)$/.exec(line);
+      if (m) { add(m[1]!); continue; }
+      // rename・copy の行は前の段を落とさない（`rename to .env`）
+      const r = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+      if (r) out.push(directory ? `${directory.replace(/\/+$/, '')}/${r[1]!}` : r[1]!);
+    }
+    if (out.length === before) return [UNKNOWN_WRITE];
+  }
+  return out;
+}

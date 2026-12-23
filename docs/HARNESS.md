@@ -52,14 +52,35 @@
 
 | 規則 | 止めるもの | なぜ |
 |---|---|---|
-| `workspace-boundary` | 作業ディレクトリの外の読み書き | 範囲外の事故 |
-| `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み | 善意で始まる事故 |
+| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令に書いてある書き込み先。`echo x > ../out.txt`・`cp a ../b`・`cd .. && touch x`・`git clone . ../x`。`npm run x` なら、package.json の scripts の本文も） | 範囲外の事故 |
+| `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み（`run_command` は、命令と、それが走らせる package.json の scripts の本文に書いてある書き込み先） | 善意で始まる事故 |
 | `test-protection` | テストの削除・skip 化 | 「通すために確認をやめる」 |
 | `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` | 不可逆な操作 |
 | `read-before-write` | 既存ファイルを読まずに全文上書き（範囲を付けた読みは、先頭から終わりまで全部が返ったときだけ、読んだと数える） | 知らない内容を消す |
 | `no-repeated-writes` | 同一内容の再書き込み | 行き詰まりの兆候 |
 | `blast-radius` | 一度の依頼で N 件を超える書き換え | 理解できていない兆候 |
 | `requires-deliberation` | 守りの仕掛けへの変更、広がりすぎた書き換え | 独りで決めさせない |
+
+`workspace-boundary` は、`run_command` の命令を、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で読む。読むのは、リダイレクトと、
+ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など）と、行き先を書いた git だけ。道は `cd` で移った先から
+読み、リンクを辿って実際に書かれる場所で見る。`&&`・`||`・`if` は殻と同じに進み、失敗した `cd` は移ったことにしない。成否の分からない命令は成功と見て、
+`grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、
+同じ命令の中で作ったリンクの先は読まない。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
+dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、まだ読まない（帳簿の B-045）。
+
+`workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
+`bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる
+scripts も読む。どの命令がどの scripts を走らせるかと、選択肢の読み方は、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を走らせて合わせた
+（`src/harness/package-calls.ts`・`package-options.ts`）。
+
+- package.json は、命令が走る場所（`cd` で移った先と、`--prefix`・`-C`・`--dir`・`--cwd` の値）の物を読み、無ければ、ツールと同じに親のフォルダへ探す。作業場のほかの
+  パッケージを選ぶ形（`-w`・`-ws`・`--filter`・`-r`・`yarn workspace`）は、選ばれた物を読む。作業場の外の package.json は読まない
+- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
+- 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
+- 本文を読み切れないとき（package.json が 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える）は、訳を言って止める
+
+読まない物は、ほかの書き換え方（`sed -i`・`echo … > package.json`）の後の package.json、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
+`.yarnrc`・`bunfig.toml`）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中。
 
 ### 実際の挙動
 
