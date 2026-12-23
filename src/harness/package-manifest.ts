@@ -440,10 +440,11 @@ export async function readPackage(dir: string, tool: string, from?: string): Pro
 
 /**
  * 読めない package.json の `text` に、`name` の scripts が在りえないか。綴りがどこにも無く、綴りを変える書き方（`\` の逃がし・数や真偽の
- * 名前）でもなければ、在りえない。
+ * 名前）でもなければ、在りえない。UTF-8 でない中身（bun は UTF-16 も読む。字の間に NUL が挟まる）は、綴りを探せないので、在りうると見る。
  */
 export function neverNames(text: string | undefined, name: string): boolean {
-  return text !== undefined && /^[A-Za-z_@./][\w@./:-]*$/.test(name) && !/^(?:null|true|false|nan|infinity)$/i.test(name) && !text.includes('\\') && !text.includes(name);
+  return text !== undefined && /^[A-Za-z_@./][\w@./:-]*$/.test(name) && !/^(?:null|true|false|nan|infinity)$/i.test(name) && !text.includes('\\')
+    && !/[\0\uFFFD]/.test(text) && !text.includes(name);
 }
 
 /** `dir` の package.json の scripts。package.json が無ければ undefined（ツールは何も走らせない）。 */

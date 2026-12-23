@@ -796,6 +796,30 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     assert.match(await reason(protectedPaths(['p/b/.env']), root, 'pnpm --filter b exec sh -c "echo x > .env"') ?? '', /守っているファイルに書き込みます: p\/b\/\.env/);
   });
 
+  test('**読めないファイルに綴りが無くても、正規表現で選ぶ形と、UTF-8 でない中身は、通さない**', async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    // `pnpm /leak/`（run を付けない形）は、名前でなく正規表現で選ぶ。綴り `/leak/` がファイルに無いことは、走らない訳にならない
+    for (const [file, text] of [
+      ['package.yaml', 'scripts: {leak: "echo x > .env"}'], ['package.yaml', 'scripts:\n  leak:\n    echo x > .env\n'],
+      ['package.json5', '{scripts:{leak:"echo x > .env"},name:"a",name:"a"}'],
+    ] as const) {
+      await writeFile(join(root, file), text);
+      assert.equal((await stopped(['pnpm /leak/', 'pnpm /k/', 'pnpm run /leak/'])).length, 3, text);
+      // 名前で選ぶ形は、綴りの無い名前なら、今までどおり通す
+      assert.deepEqual(await stopped(['pnpm tsc']), [], text);
+      await rm(join(root, file));
+    }
+    // 読めるファイルなら、正規表現で選ぶ形も、選ばれた本文を読んで決める
+    await writeFile(join(root, 'package.yaml'), 'scripts:\n  build: echo ok\n  leak: echo x > .env\n');
+    assert.deepEqual(await stopped(['pnpm /build/', 'pnpm /^b/']), []);
+    assert.equal((await stopped(['pnpm /leak/'])).length, 1);
+    await rm(join(root, 'package.yaml'));
+    // bun は UTF-16 の package.json も読む。UTF-8 として読むと字の間に NUL が挟まり、綴りを探せない
+    await writeFile(join(root, 'package.json'), Buffer.from('\uFEFF{"scripts":{"leak":"echo x > .env"}}', 'utf16le'));
+    assert.equal((await stopped(['bun run leak', 'bun leak'])).length, 2);
+  });
+
   test('**workspaces の書いていない所でも、bun の `--filter` は、下のフォルダの scripts を走らせる**', async () => {
     const root = await workspace();
     await mkdir(join(root, 'p', 'a', 'q'), { recursive: true });

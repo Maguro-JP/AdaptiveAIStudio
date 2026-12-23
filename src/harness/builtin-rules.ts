@@ -10,7 +10,7 @@ import { relative, isAbsolute, dirname, join, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { minimatch } from './glob.ts';
 import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
-import { commandWrites, outsideWrite, outsideWriteTarget, type ScriptRun } from './command-boundary.ts';
+import type { ScriptRun } from './command-boundary.ts';
 import type { ShellKind } from './shell-words.ts';
 import { UNKNOWN_WRITE, writesOf } from './command-writes.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
@@ -18,6 +18,12 @@ import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
 import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from '../agent/test-patterns.ts';
 import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from './rules.ts';
 import type { ToolCall } from '../providers/contract.ts';
+
+/**
+ * 命令を殻の読み方で読む部分（`command-boundary.ts` と、その先の package.json を読む所）は、最初の run_command の判定で読み込む。
+ * 起動で読む .ts の量を増やさないため（`test/perf-guards.test.ts`）。
+ */
+const boundary = (): Promise<typeof import('./command-boundary.ts')> => import('./command-boundary.ts');
 
 /** どの scripts の本文が当たったかを、断る文の頭に書く。 */
 const ranBy = (run: ScriptRun): string => `${run.via} が走らせる${run.name ? ` scripts（${chain(run.name)}）` : '命令'}が、`;
@@ -36,7 +42,7 @@ export const workspaceBoundary: Rule = {
   async pre(call, ctx) {
     // 命令を通した書き込みも見る。引数の `path` しか見ていなかったので、`echo x > ../out.txt` が外へ書けた（帳簿の B-033）
     if (call.name === 'run_command') {
-      const target = await outsideWrite(argString(call, 'command') ?? '', ctx.root);
+      const target = await (await boundary()).outsideWrite(argString(call, 'command') ?? '', ctx.root);
       if (target?.script?.unsure) return deny(unsure(target.script));
       if (target?.script) return deny(`${ranBy(target.script)}作業ディレクトリの外に書き込みます: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
       return target === undefined ? allow
@@ -98,7 +104,7 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
       // `npm run x` のように package.json の scripts を走らせる命令は、本文の書き込み先も、package.json の場所から読む（帳簿の B-034）
       if (call.name === 'run_command') {
         if (patterns.length === 0) return allow;
-        const { writes, scripts } = await commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
+        const { writes, scripts } = await (await boundary()).commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
         for (const { path, kind, place, same, link, script } of writes) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
           if (path === UNKNOWN_WRITE) {
@@ -731,6 +737,8 @@ export function normalize(root: string, path: string): string {
   return isAbsolute(rel) ? path : rel.split(sep).join('/');
 }
 
-export { isTestFile, outsideWriteTarget, UNKNOWN_WRITE };
+/** 命令が作業場の外に書く道（`command-boundary.ts` の同じ名前の物。読み込みを遅らせて渡す）。 */
+export const outsideWriteTarget: typeof import('./command-boundary.ts').outsideWriteTarget = async (...args) => (await boundary()).outsideWriteTarget(...args);
+export { isTestFile, UNKNOWN_WRITE };
 
 export type { Rule, RuleContext, ToolCall };

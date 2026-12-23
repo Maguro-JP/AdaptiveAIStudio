@@ -117,6 +117,8 @@ test('起動で読む .ts の量は、上限の内', async () => {
   }
   assert.ok(seen.size > 50, `辿れていません（${seen.size} 個）`);
   assert.ok(bytes <= STARTUP_TS_BYTES_MAX, `起動で ${seen.size} 個・${bytes} バイトの .ts を読みます（上限 ${STARTUP_TS_BYTES_MAX}）`);
+  // 命令を殻の読み方で読む部分は、最初の run_command の判定で読み込む（静的に辿れると、起動で読む量に入る）
+  assert.ok(!seen.has(join(root, 'src/harness/command-boundary.ts')), '命令を読む部分（src/harness/command-boundary.ts）を、起動で読んでいます');
 });
 
 test('配置の計画は、補助の口の KV を数える', () => {

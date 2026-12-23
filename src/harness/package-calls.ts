@@ -245,7 +245,7 @@ function pnpmCalls(args: readonly string[]): ScriptCall[] {
     let like: RegExp | undefined;
     try { like = pattern === undefined ? undefined : new RegExp(pattern); } catch { /* ただの名前 */ }
     if (like && flags !== '') return [];
-    return near(({ scripts }) => (like ? Object.keys(scripts).filter((n) => like.test(n)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1)))).map((c) => (fallback ? { ...c, only: name } : c));
+    return near(({ scripts }) => (like ? Object.keys(scripts).filter((n) => like.test(n)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1)))).map((c) => (fallback && !like ? { ...c, only: name } : c));
   }
   switch (given) {
     case 'install': case 'i': return installs(rest.length > 0 ? PNPM_INSTALL.slice(0, 1) : PNPM_INSTALL);
