@@ -517,6 +517,25 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     await judged(root, false, ['pnpm run ok']);
   });
 
+  test('**package.yaml の `|`・`>` の本文は、終わりの改行を pnpm と同じに残す（後ろに渡した語が、次の行の別の命令として走る。帳簿の B-063）**', async () => {
+    // 実際の pnpm 10.28.0 が読む形: `|`・`>` は改行を 1 つ残し、`+` は後ろの空行の分も残し、`-` は残さない。ファイルの終わりでも、後ろに名前が続いても同じ
+    const leak = (text: string): unknown => (parseYaml(`scripts:\n  leak: ${text}`)['scripts'] as Record<string, unknown>)['leak'];
+    assert.deepEqual(
+      [
+        '|\n    echo ok\n', '|\n    echo ok', '|\n    echo ok\n\n\n  other: x\n', '|-\n    echo ok\n', '|+\n    echo ok\n\n\n  other: x\n', '|+\n    echo ok\n\n', '|+\n    echo ok',
+        '>\n    echo\n    ok\n', '>-\n    echo ok\n', '>+\n    echo ok\n\n', '|2-\n    echo ok\n', '|-2\n    echo ok\n', '|\n  other: x\n', '|+\n\n  other: x\n',
+      ].map(leak),
+      ['echo ok\n', 'echo ok\n', 'echo ok\n', 'echo ok', 'echo ok\n\n\n', 'echo ok\n\n', 'echo ok\n', 'echo ok\n', 'echo ok', 'echo ok\n\n', 'echo ok', 'echo ok', '', '\n'],
+    );
+    const root = await workspace();
+    for (const [header, stop] of [['|', true], ['>', true], ['|+', true], ['>+', true], ['|2', true], ['| # 注釈', true], ['|-', false], ['>-', false], ['|2-', false], ['|-2', false]] as const) {
+      await writeFile(join(root, 'package.yaml'), `name: a\nscripts:\n  leak: ${header}\n    echo ok\n  other: echo o\n`);
+      await judged(root, stop, ['pnpm run leak tee .env', 'pnpm leak tee .env']);
+      // 語を渡さない形と、守っていないファイルに書く語は、どの形でも止めない
+      await judged(root, false, ['pnpm run leak', 'pnpm run leak --watch', 'pnpm run leak tee out.txt', 'pnpm run other']);
+    }
+  });
+
   test('**親のフォルダの package.json と、作業場のほかのパッケージを選ぶ形も読む**', async () => {
     const root = await workspace();
     await scripts(root, { x: 'echo BAD=1 > .env', y: 'cd sub && npm run x' });
@@ -706,10 +725,12 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
 
   test('**package.yaml も、知っている形だけを読む**', async () => {
     // `|` は、最初の行の字下げだけを外す（全部を外すと、ヒアドキュメントの終わりの語と、`\\` と空白の区別が消える）
-    assert.deepEqual(parseYaml('scripts:\n  x: |\n    a \n      b\n\n    c\n  y: >-\n    a\n    b\n')['scripts'], { x: 'a \n  b\n\nc', y: 'a b' });
+    assert.deepEqual(parseYaml('scripts:\n  x: |\n    a \n      b\n\n    c\n  y: >-\n    a\n    b\n')['scripts'], { x: 'a \n  b\n\nc\n', y: 'a b' });
     await told('package.yaml', 'pnpm run leak', [
       ['scripts: # 注釈\n  leak: echo x > .env\n', WRITES], ['scripts:\n  leak: | # 注釈\n    echo x > .env\n', WRITES], ['scripts:\n  leak: echo a\u00a0#b > .env\n', WRITES], ['a:\n  - 1\n"scripts":\n  \'leak\' : \'echo "it\'\'s" > .env\'\n', WRITES],
-      ['\uFEFF\uFEFFscripts:\n  leak: echo x > .env\n', 'BOM が 2 つあります'], ['x: "\ny: "scripts:\n  leak: echo x > .env\n', 'package.yaml の 1 行目を読めません'],
+      ['\uFEFF\uFEFFscripts:\n  leak: echo x > .env\n', 'BOM が 2 つあります'],
+      // 終わりの改行の扱いを 2 つ書いた形は、pnpm も読めない（repeat of a chomping mode identifier）
+      ['scripts:\n  leak: |+-\n    echo x > .env\n', 'package.yaml の 2 行目を読めません'], ['scripts:\n  leak: |-1+\n   echo x > .env\n', 'package.yaml の 2 行目を読めません'], ['x: "\ny: "scripts:\n  leak: echo x > .env\n', 'package.yaml の 1 行目を読めません'],
       ['scripts:\n  .x: echo ok\n  leak: echo x > .env\n', WRITES],
       // 次の行に在る値と、次の行に続く値は、空白 1 つで繋ぐ。`{…}` は、語だけの物を読む（帳簿の B-062）
       ...['scripts:\n  leak:\n    echo x > .env\n', 'scripts:\n  leak: # 注釈\n     echo\n    x > .env \n\n  y: a\n', 'scripts:\n  leak: echo ok &&\n      echo x \t\n    ; echo x > .env\ndependencies: {}\n', 'scripts: {leak: "echo x > .env"}\n', 'scripts: {\n  y: tsc, # 注釈\n# 注釈\n"leak":\'echo x > .env\' ,\n} # 注釈\n', 'scripts: { y:dev: a, leak:\n  "echo x > .env" }\n...\n'].map((text) => [text, WRITES] as const),

@@ -240,8 +240,13 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
     const at = lines[i]!.search(/[^ ]/);
     return lines[i]![at] === '\t' ? unknown() : at;
   };
-  /** `|` と `>` の本文。`indent` は、名前の字下げ。 */
-  const block = (indent: number, folded: boolean, given: number): string => {
+  /**
+   * `|` と `>` の本文。`indent` は、名前の字下げ。`chomp` は、終わりの改行の扱い（無ければ 1 つ残す、`-` は残さない、`+` は後ろの空行の分も残す）。
+   *
+   * 終わりの改行を捨てて読んでいたときは、`pnpm run 名前 語…` の語を、本文の最後の命令に渡す語と読んだ。pnpm は、語を本文の後ろに空白 1 つで
+   * 繋ぐので、改行の残る形では、語が次の行の別の命令として走る（帳簿の B-063）。
+   */
+  const block = (indent: number, folded: boolean, given: number, chomp: string): string => {
     const start = i;
     let inner = given === 0 ? 0 : indent + given;
     const body: string[] = [];
@@ -252,11 +257,14 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
       if (at >= 0 && at < inner) unknown();
       body.push(inner === 0 ? '' : lines[i]!.slice(inner));
     }
-    while (body.at(-1) === '') body.pop();
-    if (!folded) return body.join('\n');
+    // 本文の後ろの空行の数。ファイルの終わりまで読んだときの最後の 1 つは、最後の行の区切りの後ろの空の行で、空行ではない
+    let blank = i >= lines.length ? -1 : 0;
+    for (; body.at(-1) === ''; blank += 1) body.pop();
+    const tail = chomp === '-' ? '' : '\n'.repeat((body.length > 0 ? 1 : 0) + (chomp === '+' ? Math.max(blank, 0) : 0));
+    if (!folded) return body.join('\n') + tail;
     // `>` は、空行と、さらに字下げした行の所で改行を残す。1 行に繋がる形だけを読む
     if (body.some((line) => line === '' || line[0] === ' ' || line[0] === '\t')) { i = start; unknown(); }
-    return body.join(' ');
+    return body.join(' ') + tail;
   };
   /** `at` から始まる `"…"`・`'…'`・`[…]`・`{…}` を飛ばして、その後ろの場所を返す。`across` のときだけ、行をまたぐ（`i` も進む）。 */
   const enclosed = (from: number, across: boolean): number => {
@@ -421,13 +429,15 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
     for (let at = indent; at > 0; at = next()) {
       const [name, value] = (at === indent ? pairYaml(lines[i]!.slice(at)) : undefined) ?? unknown();
       if (out.has(name)) unknown('同じ名前が 2 つあります');
-      const [, style, digit] = /^[ \t]*([|>])[+-]?([1-9]?)[+-]?(?:[ \t]+#|[ \t]*$)/.exec(value) ?? []; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      const [, style, before = '', digit, after = ''] = /^[ \t]*([|>])([+-]?)([1-9]?)([+-]?)(?:[ \t]+#|[ \t]*$)/.exec(value) ?? []; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      // 終わりの改行の扱いを 2 つ書いた形（`|+-`・`|-1+`）は、pnpm も読めない
+      if (before !== '' && after !== '') unknown();
       const word = style === undefined ? wordYaml(value) : '';
       if (word === undefined) return unknown();
       i += 1;
       // 引用符つきの値と、注釈の後ろには、続きの行は来ない
       const open = word === null || !/^[ \t]*["']|[ \t]#/.test(value);
-      out.set(name, style !== undefined ? block(at, style === '>', Number(digit)) : open ? continued(word, at) : word);
+      out.set(name, style !== undefined ? block(at, style === '>', Number(digit), before || after) : open ? continued(word, at) : word);
     }
     return Object.fromEntries(out);
   };
