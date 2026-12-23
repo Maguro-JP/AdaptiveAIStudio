@@ -3,9 +3,9 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-23 10:21（日本時間）
-ts: 1797988874
-left: 1
+at: 2026-12-23 12:00（日本時間）
+ts: 1797994844
+left: 3
 taken_by: 
 taken_at: 
 ---
@@ -25,14 +25,14 @@ taken_at:
 
 ## リポジトリ
 - ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: 943447c
-- push していないコミット: 0
-- コミットしていない変更: 0 ファイル
+- 先頭のコミット: c7a326b
+- push していないコミット: 7
+- コミットしていない変更: 6 ファイル（コンテナが替わると消える）
 
 ## 残っている物
 - 未実装の指示: 0 件
 - 直していないバグ: 8 件（重い 3、軽い 5）
-- この 7 日にフックに差し戻された数: 54（done_check.py 25、pr_gate.py 9、background_first.py 7、terms_check.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2、push_msg_gate.py 2）
+- この 7 日にフックに差し戻された数: 61（done_check.py 28、background_first.py 10、pr_gate.py 9、push_msg_gate.py 3、terms_check.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2）
 
 ## main に入っていない作業のブランチ
 - 34 本、合計 14350 コミット（main と比べた。新しい順）
