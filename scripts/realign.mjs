@@ -223,7 +223,7 @@ export function realignedFrom(reflog) {
 }
 
 /** 止まった理由を、人に見せる文にする。 */
-export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '', mergedHead = '' } = {}) {
+export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '', mergedHead = '', landed = [] } = {}) {
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
   const theirs = quoted(`${remote}/${branch}`);
   const lost = fresh
@@ -257,6 +257,19 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
     'merged-head-unmerged': [
       `--merged-head の ${mergedHead} の中身が、${remote}/main に全部入っていると確かめられません。このまま基にすると、入っていない変更が消えます。`,
       `マージした PR の先頭のコミットかを見てください。${remote}/main が古ければ git fetch ${quoted(remote)} main のあとに、やり直してください。`,
+    ].join('\n'),
+    'merged-head-unclear': [
+      'マージ済みの先頭を 1 つに決められません。次のどれを基にするかで、結果が変わります。',
+      ...landed.slice(0, SHOWN).map((l) => `  ${l}`),
+      ...(landed.length > SHOWN ? [`  ほか ${landed.length - SHOWN} 本`] : []),
+      'main に入った変更をあとで打ち消した、などのときに起きます。違う物を基にすると、打ち消しが、衝突もせずに消えます。',
+      'いちばん後にマージした PR の先頭のコミットを --merged-head <sha> で渡してください（PR の画面のコミットの一覧の、いちばん後の物）。',
+    ].join('\n'),
+    'merged-head-early': [
+      `--merged-head の ${mergedHead} よりあとにも、中身が ${remote}/main に入っているコミットが ${landed.length} 本在り、どれを基にするかで結果が変わります。`,
+      ...landed.slice(0, SHOWN).map((l) => `  ${l}`),
+      ...(landed.length > SHOWN ? [`  ほか ${landed.length - SHOWN} 本`] : []),
+      '古い物を基にすると、そのあとに手元で打ち消した変更が、衝突もせずに戻ります。いちばん後にマージした PR の先頭のコミットを渡してください。',
     ].join('\n'),
     'in-progress': 'マージ・cherry-pick・revert のどれかの途中です。終えるか、取りやめて（git merge --abort など）から、やり直してください。',
     dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
@@ -422,15 +435,26 @@ function needGit(git, what) {
 }
 
 /**
+ * 基を決めて 3 者でマージする。衝突したら、ツリーの代わりに、そのファイルを返す。
+ *
+ * @param {Git} git @param {{ base: string, ours: string, theirs: string }} at
+ * @returns {{ tree?: string, files?: string[] }}
+ */
+function tryMerge(git, { base, ours, theirs }) {
+  const merged = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', `--merge-base=${base}`, ours, theirs],
+    { ok: [0, 1] });
+  const [tree, ...files] = merged.raw.toString('utf8').split('\0').filter(Boolean);
+  return merged.status === 0 ? { tree } : { files };
+}
+
+/**
  * 基を決めて 3 者でマージしたツリー。衝突したら、`where` とファイルを言って止まる。
  *
  * @param {Git} git @param {{ base: string, ours: string, theirs: string, where: string }} at
  */
 function mergeTrees(git, { base, ours, theirs, where }) {
-  const merged = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', `--merge-base=${base}`, ours, theirs],
-    { ok: [0, 1] });
-  const [tree, ...files] = merged.raw.toString('utf8').split('\0').filter(Boolean);
-  if (merged.status !== 0) throw new Stop('conflict', `${where}衝突しました。\n${files.map((f) => `  ${f}`).join('\n')}`);
+  const { tree, files } = tryMerge(git, { base, ours, theirs });
+  if (files) throw new Stop('conflict', `${where}衝突しました。\n${files.map((f) => `  ${f}`).join('\n')}`);
   return tree;
 }
 
@@ -577,30 +601,67 @@ function branchOff(git, { branch, fresh, newSha }) {
 const isAncestor = (git, sha, ref) => git(['merge-base', '--is-ancestor', sha, ref], { ok: [0, 1] }).status === 0;
 
 /**
+ * from から to までの変更が、main のコミットに全部入っているか。載せてもツリーが変わらなければ、入っている。
+ *
+ * @param {Git} git @param {{ from: string, to: string, into: { sha: string, tree: string } }} at
+ */
+const hasChanges = (git, { from, to, into }) => tryMerge(git, { base: from, ours: into.sha, theirs: to }).tree === into.tree;
+
+/**
  * マージ済みの先頭（中身が全部 main に入っているコミット）を決める。
  *
- * 渡されなければ、このブランチだけに在るコミットを新しい順に見て、分かれたあとの main のどれかとツリーが同じ物を採る。
+ * 渡されなければ、このブランチだけに在るコミットの中から、分かれたあとの main のどれかとツリーが同じ物を採る。
  * 渡された物は、分かれたあとの main のどれかに中身が全部在ることを確かめる。入っていないコミットを基にすると、
  * その変更は「main が消した」と読まれ、衝突もせずに消える。
+ *
+ * どちらの形でも、中身が main に入っているコミットがほかに在って、それを基にすると結果が変わるなら、止まる。
+ * 古い方を基にすると、手元での打ち消しが「何も変えていない」と読まれ、衝突もせずに消える。打ち消したあとのツリーは、
+ * 前の PR のマージの結果と同じになることが在るので、ツリーが同じというだけでは決められない。
  *
  * @param {Git} git @param {{ given: string | undefined, head: string, main: string, remote: string }} at
  * @returns {string}
  */
 function findMergedHead(git, { given, head, main, remote }) {
-  const stop = (reason) => new Stop(reason, stopMessage(reason, { remote, mergedHead: given }));
-  const own = (from, not) => readCommits(git, ['--first-parent', from, '--not', not]);
-  const landed = own(main, head);
-  if (given === undefined) {
-    const trees = new Set(landed.map((c) => c.tree));
-    const found = own(head, main).find((c) => trees.has(c.tree));
-    if (!found) throw stop('no-merged-head');
-    return found.sha;
+  const stop = (reason, commits = []) => new Stop(reason, stopMessage(reason, {
+    remote, mergedHead: given, landed: commits.map((c) => git(['show', '-s', '--no-show-signature', '--format=%h %s', c.sha]).text),
+  }));
+  const own = readCommits(git, ['--first-parent', head, '--not', main]);
+  const landed = readCommits(git, ['--first-parent', main, '--not', head]);
+  /** そのコミットを基にしたときの結果。衝突は、どれも同じ物と数える */
+  const outcome = (c) => tryMerge(git, { base: c.sha, ours: head, theirs: main }).tree ?? 'conflict';
+
+  if (given !== undefined) {
+    const sha = commitOf(git, given);
+    if (!sha) throw stop('merged-head-unreadable');
+    if (!isAncestor(git, sha, head)) throw stop('merged-head-apart');
+    const [from] = readCommits(git, ['--no-walk', sha]);
+    const holds = landed.map((m) => contained(git, sha, m));
+    if (!holds.includes(true)) throw stop('merged-head-unmerged');
+    // 渡された物が入る前の main は見ない（前の PR の結果と同じに戻す打ち消しを、main に入った物と取り違える）。
+    // 入る前の main に、たまたま同じ中身が在ることも在るので、新しい方から、途切れずに入っている所までを見る。main のコミットなら、全部を見る
+    const parent = from.parents[0];
+    const inside = landed.map((m, i) => holds[i] && (!parent || hasChanges(git, { from: parent, to: sha, into: m })));
+    const start = inside.includes(true) ? inside.indexOf(true) : holds.indexOf(true);
+    const before = inside.indexOf(false, start + 1);
+    const known = before < 0 || isAncestor(git, sha, main) ? landed : landed.slice(0, before);
+    const after = new Set(git(['rev-list', '--ancestry-path', `${sha}..${head}`]).text.split('\n'));
+    const result = outcome(from);
+    // 衝突するなら、黙って消えることは無い。衝突したファイルを言う方に任せる
+    if (result === 'conflict') return sha;
+    const missed = own.filter((c) => after.has(c.sha)
+      && known.some((m) => hasChanges(git, { from: sha, to: c.sha, into: m })) && outcome(c) !== result);
+    if (missed.length > 0) throw stop('merged-head-early', missed);
+    return sha;
   }
-  const sha = commitOf(git, given);
-  if (!sha) throw stop('merged-head-unreadable');
-  if (!isAncestor(git, sha, head)) throw stop('merged-head-apart');
-  if (!landed.some((c) => contained(git, sha, c))) throw stop('merged-head-unmerged');
-  return sha;
+
+  const found = own.find((c) => landed.some((m) => m.tree === c.tree));
+  if (!found) throw stop('no-merged-head');
+  // 打ち消しで、前の main と同じツリーに戻っただけの物かもしれない。それより後に main に入った中身を、ほかのコミットから探す
+  const later = landed.slice(0, landed.findIndex((m) => m.tree === found.tree));
+  const result = outcome(found);
+  const rivals = own.filter((c) => later.some((m) => hasChanges(git, { from: found.sha, to: c.sha, into: m })) && outcome(c) !== result);
+  if (rivals.length > 0) throw stop('merged-head-unclear', own.filter((c) => c === found || rivals.includes(c)));
+  return found.sha;
 }
 
 /**
@@ -621,7 +682,8 @@ function joinMain(git, { apply, remote, branch, head, main, given, message }) {
   const tree = mergeTrees(git, { base: merged, ours: head.sha, theirs: main.sha, where: `${remote}/main を取り込むところで` });
   if (apply) {
     const made = commitTree(git, { tree, parents: [head.sha, main.sha], message });
-    git(['merge', '-q', '--ff-only', made]);
+    // 既定の git merge は、.gitignore に当たる手元のファイルを、main が足した同じ名前のファイルで、言わずに上書きする
+    git(['merge', '-q', '--ff-only', '--no-overwrite-ignore', made]);
     // 言う前に、出来た物を読む。違っていたら、変えたあとなので「何も変えていません」とは言わない
     const lost = [head.sha, main.sha].filter((sha) => !isAncestor(git, sha, 'HEAD'));
     if (lost.length > 0) throw new Stop(RESTORE_FAILED, `取り込んだあとの履歴に ${lost.map(short).join('、')} が在りません。`);
