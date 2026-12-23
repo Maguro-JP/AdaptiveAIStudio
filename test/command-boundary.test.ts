@@ -717,7 +717,7 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       ['scripts:\n  leak: echo x > .env\n  leak: echo ok\n', '同じ名前が 2 つあります'],
       ...([
         ['scripts: {leak: echo x > .env}\n', 1], ['{"scripts": {"leak": "echo x > .env"}}', 1], ['scripts: &a\n  leak: echo x > .env\n', 1], ['a: &a\n  leak: echo x > .env\nscripts: *a\n', 3],
-        ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1], 
+        ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1],
         // `{…}` の、引用符の無い名前の後ろの `:` は、空白が無いと語の中の字になる。数の名前は、別の綴りになる
         ['scripts: {leak:"echo x > .env"}\n', 1], ['scripts: {leak}\n', 1], ['scripts: {y: a, leak: }\n', 1], ['scripts: {\n  leak: {a: "echo x > .env"}}\n', 2], ['scripts: {0x10: "echo x > .env"}\n', 1], ['scripts: {y: a\n  leak: "echo x > .env"}\n', 2], ['scripts: {"leak"\n  : "echo x > .env"}\n', 1],
         ...["'echo x > .env'", '"echo x > .env"', '- a', '-a', '? a', '& a', '*a', '!a', '| a', '> a', '%a', '@a', '`a`', '{a}', '[a]', 'a: b', 'a:', 'a # b', '\ta'].flatMap((next) => [[`scripts:\n  leak:\n    ${next}\n`, 3], [`scripts:\n  leak: echo x\n    ${next}\n`, 3]] as const),
