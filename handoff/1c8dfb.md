@@ -3,8 +3,8 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-23 12:00（日本時間）
-ts: 1797994844
+at: 2026-12-23 12:33（日本時間）
+ts: 1797996783
 left: 3
 taken_by: 
 taken_at: 
@@ -21,18 +21,18 @@ taken_at:
 - 済んだこと: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 次の一手: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 場所: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
-- 控えを書いた時刻: 2026-12-23 10:13（日本時間）
+- 控えを書いた時刻: 2026-12-23 12:12（日本時間）
 
 ## リポジトリ
 - ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: c7a326b
-- push していないコミット: 7
-- コミットしていない変更: 6 ファイル（コンテナが替わると消える）
+- 先頭のコミット: c09e15e
+- push していないコミット: 9
+- コミットしていない変更: 3 ファイル（コンテナが替わると消える）
 
 ## 残っている物
 - 未実装の指示: 0 件
-- 直していないバグ: 8 件（重い 3、軽い 5）
-- この 7 日にフックに差し戻された数: 61（done_check.py 28、background_first.py 10、pr_gate.py 9、push_msg_gate.py 3、terms_check.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2）
+- 直していないバグ: 15 件（重い 3、軽い 12）
+- この 7 日にフックに差し戻された数: 64（done_check.py 30、background_first.py 10、pr_gate.py 9、terms_check.py 4、push_msg_gate.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2）
 
 ## main に入っていない作業のブランチ
 - 34 本、合計 14350 コミット（main と比べた。新しい順）
