@@ -118,6 +118,50 @@ describe('やり残しを、こちらから拾う', () => {
     } finally { await s.stop(); await fake.close(); }
   });
 
+  /*
+   * 断った命令をもう一度求めて打ち切った回を completed で返していたので、頼んだことが終わっていないのに「完了」と出て、
+   * 打ち切った理由も画面に出ず、やり残しにも残らなかった（B-039）
+   */
+  test('断った命令をもう一度求めて打ち切った依頼は、済んだとせず、理由と一緒にやり残しに残す', async () => {
+    await ownState('denied');
+    const root = await tempDir('aas-resume-root-denied-');
+    const call = { name: 'run_command', args: { command: 'node a.js' } };
+    const fake = await startFakeServer({ kind: 'steps', calls: [call, call], then: '終わりました。' });
+    const c = config(fake, root);
+    const s = new UiServer({ config: { ...c, agent: { ...c.agent, approval: 'ask' } }, port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const ends: { type?: string; reason?: string; detail?: string }[] = [];
+    const cast = s.broadcast.bind(s);
+    s.broadcast = (ev, at) => {
+      const e = ev.type === 'session' ? ev.event as typeof ends[number] : {};
+      if (e.type === 'finished' || e.type === 'settled') ends.push(e);
+      cast(ev, at);
+    };
+    const denied = new Set<string>();
+    let open = true;
+    const denying = (async () => {
+      while (open) {
+        const { approvals } = await (await fetch(`${base}/api/approvals`)).json() as { approvals: { id: string }[] };
+        for (const a of approvals) {
+          denied.add(a.id);
+          await fetch(`${base}/api/approve`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, approved: false }),
+          });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    try {
+      const mine = await ask(base, 'a.js を動かして結果を教えて');
+      assert.equal(denied.size, 1, `断った命令をもう一度聞いた: ${denied.size} 回`);
+      const { list } = await (await fetch(`${base}/api/unfinished`)).json() as { list: { id: string; why: string }[] };
+      assert.equal(list.find((u) => u.id === mine.id)?.why, 'noProgress');
+      // 画面は、completed でない finished の detail だけを会話に出す（panels.js）
+      assert.deepEqual(ends.map((e) => [e.type, e.reason]), [['finished', 'noProgress'], ['settled', 'noProgress']]);
+      assert.match(ends[0]!.detail ?? '', /断った命令（node a\.js）/);
+    } finally { open = false; await denying; await s.stop(); await fake.close(); }
+  });
+
   test('**続きのやりとりは、元の会話のファイルへ書く**（いま本体に載っている別の会話へ書かない）', async () => {
     const state = await ownState('conv');
     const root = await tempDir('aas-resume-root-conv-');

@@ -512,7 +512,9 @@ export class Agent {
           answered.add(call.id);
           for (const left of calls.slice(at + 1)) { history.push({ role: 'tool', toolCallId: left.id, content: 'ERROR: 実行していません' }); answered.add(left.id); }
           yield { type: 'toolEnd', call, result: `ERROR: 利用者が断った命令です: ${command}`, isError: true };
-          yield { type: 'finished', reason: 'completed', detail: `利用者が断った命令（${command}）をもう一度求めたので、ここで終えます。` };
+          // 断られて打ち切っただけで、モデルは終わったと言っていない。completed で返すと、呼ぶ側（やり残し・段取り・スマホの頼み・画面）が
+          // 済んだと扱い、打ち切った理由も画面に出なかった
+          yield { type: 'finished', reason: 'noProgress', detail: `利用者が断った命令（${command}）をもう一度求めたので、ここで終えます。` };
           return;
         } else {
           // ツールが投げても、結果の無い呼び出しを残さない（残すと、以後の依頼を相手が 400 で断る）
