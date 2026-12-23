@@ -13,6 +13,7 @@ import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { workspaceBoundary, protectedPaths, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
 import { commandWrites, type ScriptRun } from '../src/harness/command-boundary.ts';
+import { parseYaml } from '../src/harness/package-manifest.ts';
 import { Harness } from '../src/harness/harness.ts';
 import { AuditLog } from '../src/harness/audit.ts';
 import { createRunCommandTool } from '../src/agent/tools/shell.ts';
@@ -633,19 +634,21 @@ describe('作業の途中でよく打つ命令と、外や守っているファ�
 describe('package.json を読む所（bun の注釈つきの形と、pnpm の package.yaml）', () => {
   const guard = protectedPaths(['**/.env']);
 
-  test('**注釈の `/` を並べた package.json と、空白の長い行の package.yaml でも、読み終える**', () => {
+  test('**注釈の `/` を並べた package.json と、空白の長い行・項目の多い並びの package.yaml でも、読み終える**', () => {
     // 読み終えない読み方では、試験ごと止まる。別のプロセスで動かして、時間で打ち切る
     const code = [
       'const { parseLoose, parseYaml } = await import(process.argv[1]);',
       'const loose = parseLoose(\'{"name":"a",\' + "/".repeat(5000) + \'\\n"scripts":{"test":"echo ok",},}\');',
-      'const yaml = parseYaml("scripts:\\n  a" + " ".repeat(100000) + "b\\n  x: echo ok # n\\n");',
-      'process.stdout.write(JSON.stringify([loose.scripts, yaml.scripts]));',
+      'const blank = " ".repeat(100000);',
+      'const yaml = parseYaml("scripts:\\n  x: echo" + blank + "ok" + blank + "# n\\nworkspaces:\\n" + "  - a\\n".repeat(200000));',
+      'const fails = ["scripts:\\n  a" + blank + "b\\n", "scripts:\\n  a: |" + blank + "b\\n", "a" + blank + "b"].map((text) => { try { return parseYaml(text); } catch (e) { return e.line; } });',
+      'process.stdout.write(JSON.stringify([loose.scripts, yaml.scripts.x.length, yaml.workspaces.length, fails]));',
     ].join('\n');
     const module = new URL('../src/harness/package-manifest.ts', import.meta.url).href;
     const r = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', code, module], { encoding: 'utf8', timeout: 30_000 });
     assert.equal(r.error, undefined, `読み終えない（${String(r.error)}）`);
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout, JSON.stringify([{ test: 'echo ok' }, { x: 'echo ok' }]));
+    assert.equal(r.stdout, JSON.stringify([{ test: 'echo ok' }, 100_006, 200_000, [2, 2, 1]]));
   });
 
   test('注釈の前のカンマを、末尾のカンマと取り違えない（bun は読むので、読めないことにして通さない）', async () => {
@@ -661,6 +664,102 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     await writeFile(join(root, 'package.yaml'), 'name: a\rscripts:\r  ok: echo ok\r  leak: echo x > .env\r');
     assert.match(await reason(guard, root, 'pnpm run leak') ?? '', /scripts（leak）が、守っているファイルに書き込みます: \.env/);
     assert.equal(await reason(guard, root, 'pnpm run ok'), undefined);
+  });
+
+  /** 中身ごとに、`command` の判定を見る。`want` は、止める訳に入る語（止めないなら undefined）。 */
+  async function told(file: string, command: string, cases: ReadonlyArray<readonly [text: string, want: string | undefined]>): Promise<void> {
+    const root = await workspace();
+    await mkdir(join(root, 'packages', 'a'), { recursive: true });
+    await writeFile(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo x > .env' } }));
+    const wrong: string[] = [];
+    for (const [text, want] of cases) {
+      await writeFile(join(root, file), text);
+      const why = await reason(guard, root, command);
+      if (want === undefined ? why !== undefined : !why?.includes(want)) wrong.push(`${JSON.stringify(text)}  → ${why ?? '通した'}`);
+    }
+    assert.deepEqual(wrong, []);
+  }
+  const WRITES = '守っているファイルに書き込みます';
+
+  test('**pnpm-workspace.yaml は、知っている形だけを読み、ほかの形は、訳を言って止める**', async () => {
+    await told('pnpm-workspace.yaml', 'pnpm -r run leak', [
+      ['packages: ["packages/*"]\n', WRITES], ["packages: [x, 'packages/*',] # 注釈\n", WRITES], ['packages: # 注釈\n  - packages/*\n', WRITES], ['---\n"packages" :\n  # 注釈\n  - packages/* # 注釈\n', WRITES],
+      // 読まない型（`{a,b}` など）は、当たりうるフォルダを広く見る
+      ...['packages/{a,b}', '{packages,x}/*', 'packages/[ab]', 'packages/@(a|b)', 'x/../packages/*'].map((like) => [`packages:\n  - '${like}'\n`, WRITES] as const),
+      ...([
+        ['packages: [\n  "packages/*"\n  ]\n', 1], ['{"packages": ["packages/*"]}', 1], ['  packages:\n    - packages/*\n', 1], ['packages:\n  -\n    packages/*\n', 2], ['packages:\n  - "packages\\x2f*"\n', 2],
+        ['packages: &p\n  - packages/*\n', 1], ['packages: !!seq\n  - packages/*\n', 1], ['packages:\n  - &p packages/*\n', 2], ['--- {packages: [packages/*]}\n', 1], ['x: 1\n---\npackages:\n  - packages/*\n', 2],
+        ['%YAML 1.2\n---\npackages:\n  - packages/*\n', 1], ['packages:\n\t- packages/*\n', 2], ['packages:\n  - x\npackages:\n  - packages/*\n', 3], ['packages:\n  - x\n    - packages/*\n', 3], ['? packages\n: - packages/*\n', 1],
+      ] as const).map(([text, line]) => [text, `pnpm-workspace.yaml の ${line} 行目を読めません`] as const),
+    ]);
+  });
+
+  test('**package.yaml も、知っている形だけを読む**', async () => {
+    // `|` は、最初の行の字下げだけを外す（全部を外すと、ヒアドキュメントの終わりの語と、`\\` と空白の区別が消える）
+    assert.deepEqual(parseYaml('scripts:\n  x: |\n    a \n      b\n\n    c\n  y: >-\n    a\n    b\n')['scripts'], { x: 'a \n  b\n\nc', y: 'a b' });
+    await told('package.yaml', 'pnpm run leak', [
+      ['scripts: # 注釈\n  leak: echo x > .env\n', WRITES], ['scripts:\n  leak: | # 注釈\n    echo x > .env\n', WRITES], ['scripts:\n  leak: echo a\u00a0#b > .env\n', WRITES], ['a:\n  - 1\n"scripts":\n  \'leak\' : \'echo "it\'\'s" > .env\'\n', WRITES],
+      ['scripts:\n  leak: echo x > .env\n  leak: echo ok\n', '同じ名前が 2 つあります'],
+      ...([
+        ['scripts: {leak: echo x > .env}\n', 1], ['{"scripts": {"leak": "echo x > .env"}}', 1], ['scripts: &a\n  leak: echo x > .env\n', 1], ['a: &a\n  leak: echo x > .env\nscripts: *a\n', 3],
+        ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1], ['scripts:\n  leak:\n    echo x > .env\n', 3],
+        ['scripts:\n  leak: "echo x\n    > .env"\n', 2], ['scripts:\n  leak: echo x;\n\n    echo x > .env\n', 4], ['scripts:\n  leak: "echo x > .en\\x76"\n', 2], ['scripts:\n  leak: echo x > .env\n  z:\n    leak: echo ok\n', 4],
+        ['scripts:\n  leak: !!str echo x > .env\n', 2], ['scripts:\n  "l\\x65ak": echo x > .env\n', 2], ['scripts:\n  leak: >\n    # a\n\n    echo x > .env\n', 3], ['scripts:\n  z:\n    leak: echo ok\n', 3], ['scripts:\n  leak: |\n      echo a\n    echo x > .env\n', 4], ['a: 1\n\tscripts:\n  leak: echo x > .env\n', 2], ['scripts:\n  0x10: echo x > .env\n', 2],
+      ] as const).map(([text, line]) => [text, `package.yaml の ${line} 行目を読めません`] as const),
+    ]);
+  });
+
+  test('**bun の package.json と、pnpm の package.json5 も、ツールの読む形を黙って通さない**', async () => {
+    const body = '"scripts":{"leak":"echo x > .env"}';
+    const twice = '同じ名前が 2 つあります';
+    await told('package.json', 'bun run leak', [
+      ...['\r', '\u2028', '\u2029'].map((end) => [`{ // 注釈${end}${body}}`, WRITES] as const),
+      [`{${body}},`, WRITES], [`{${body}} x`, WRITES], [`{${body},"scripts":{"leak":"echo ok"}}`, twice], ['{"scripts":{"leak":"echo x > .env","leak":1}}', twice],
+      [`{"v":- 1,${body}}`, 'package.json の 1 行目を読めません'], ['{\n"scripts":{"leak":"echo x > .en\\x76"}}', 'package.json の 2 行目を読めません'],
+      ['{"a":{"b":1,"b":2},"scripts":{"leak":"echo ok"}}', undefined],
+    ]);
+    // 厳しい JSON だけを読むツールは、読めない package.json では何も走らせない
+    await told('package.json', 'npm run leak', [[`{${body}} x`, undefined], [`{${body},}`, undefined], [`{"scripts":{},${body}}`, WRITES]]);
+    await told('package.json5', 'pnpm run leak', [
+      ["{scripts:{leak:\"echo \\'x\\' > .env\"}}", WRITES], ['{scripts:{leak:"echo\tx > .env"}}', WRITES], ['{scripts:{leak:"echo x \\\r> .env"}}', WRITES], ['{scripts:{leak:"echo x \\\r\n> .env"}}', WRITES], ['{scripts:{leak:"echo x \\\u2028> .env"}}', WRITES],
+      ['{名:1,scripts:{leak:"echo x > .env"}}', 'package.json5 の 1 行目を読めません'], ['{scripts:{leak:"echo x > .en\\x76"}}', 'package.json5 の 1 行目を読めません'],
+    ]);
+  });
+
+  test('**普通の書き方と、scripts を走らせない命令は止めない**', async () => {
+    const root = await workspace();
+    await mkdir(join(root, 'packages', 'a'), { recursive: true });
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    for (const dir of ['', 'packages/a']) await writeFile(join(root, dir, 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', scripts: { build: 'echo ok', postinstall: 'echo ok' }, dependencies: { b: '^1' }, config: [1.5e3, null, true] }, null, 2));
+    for (const text of [
+      "packages:\n  - 'packages/*'\n  - \"!**/test/**\"\n", "# 注釈\npackages:\n  # 注釈\n  - packages/* # 注釈\n\ncatalog:\n  react: ^18.3.1\nonlyBuiltDependencies:\n  - '@swc/core'\nallowBuilds: { esbuild: true }\n",
+      "nodeLinker: isolated\ncatalogs:\n  a:\n    'b@1>c': 2\nnote: |\n  a: b\n   - c\npackages: ['packages/*', \"apps/*\"]\n", '\uFEFFpackages:\r\n  - packages/*\r\n', 'catalog:\n  a: ^1\n',
+    ]) {
+      await writeFile(join(root, 'pnpm-workspace.yaml'), text);
+      assert.deepEqual(await stopped(['pnpm -r run build', 'pnpm install', 'pnpm --filter a build', 'npm run build', 'yarn build', 'bun run build', 'bun install']), [], text);
+    }
+    await writeFile(join(root, 'package.json'), '// 注釈\n{\n  "scripts": { "build": "echo ok", /* 注釈 */ },\n  "trustedDependencies": ["a",],\n}\n');
+    assert.deepEqual(await stopped(['bun run build', 'bun install']), []);
+    await rm(join(root, 'package.json'));
+    await writeFile(join(root, 'package.yaml'), "name: '@s/a'\nversion: 1.0.0\ndescription: >\n  long\n  text\nscripts:\n  build: tsc -p . && echo \"ok\" # 注釈\n  build:dev: 'echo ok'\n  z: >-\n    echo a\n    b\ndependencies:\n  '@a/b': workspace:*\n  7zip-bin: ^5\nengines: {node: '>=18'}\n");
+    assert.deepEqual(await stopped(['pnpm run build', 'pnpm install']), []);
+
+    // 読めないファイルが在っても、scripts を走らせない命令は通す
+    const quiet = ['pnpm ls', 'pnpm --version', 'pnpm why a', 'bun --version', 'bun pm ls', 'git status', 'npm ls', 'bun pm pkg set scripts.x="echo ok"'];
+    await writeFile(join(root, 'pnpm-workspace.yaml'), '{packages: [packages/*]}');
+    await writeFile(join(root, 'package.yaml'), '{name: a}');
+    assert.deepEqual(await stopped(quiet), []);
+    await writeFile(join(root, 'package.json'), '{"scripts":{"x":1,"x":2}}');
+    assert.deepEqual(await stopped(quiet), []);
+    assert.equal((await stopped(['bun pm pkg set scripts.x="echo ok" && bun run x'])).length, 1);
+    // 作業場でない親のフォルダの package.yaml は、pnpm も見ない
+    await rm(join(root, 'package.json'));
+    await rm(join(root, 'pnpm-workspace.yaml'));
+    assert.deepEqual(await stopped(['cd packages/a && pnpm install']), []);
+  });
+
+  test('大きすぎる pnpm-workspace.yaml も、訳を言って止める', async () => {
+    await told('pnpm-workspace.yaml', 'pnpm -r run leak', [[`packages:\n  - packages/*\n#${'x'.repeat(20_000_000)}`, 'pnpm-workspace.yaml が大きすぎて、読めません']]);
   });
 });
 

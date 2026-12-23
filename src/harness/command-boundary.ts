@@ -228,7 +228,7 @@ class Walk {
   private readonly seen = new Set<string>();
   /** 読んだ package.json と、同じ命令の前の方が書き換えた物（写した元の道と、足した scripts）。 */
   private readonly packages = new Map<string, Package | undefined>();
-  /** 在るのに読めない package.json の場所（ツールも、そこで止まる）。 */
+  /** 在るのに読めない package.json の場所（ツールも、そこで止まる物。ツールは読む物なら、`giveUp` で止める）。 */
   private readonly broken = new Set<string>();
   private readonly replaced = new Map<string, string>();
   private readonly added = new Map<string, Record<string, string>>();
@@ -579,6 +579,11 @@ class Walk {
     this.scripts.push({ via: '', name: '', dir: '', ...run, body: '', unsure });
   }
 
+  /** 命令が使う `dir` のファイルを、ツールは読むのに、ここでは読めない。 */
+  private unreadable(why: string, dir: string, via: string): void {
+    this.giveUp(why, { via: this.reading?.via ?? via, name: this.reading?.name ?? '', dir: relative(this.realRoot, dir), body: '' });
+  }
+
   /** 命令に渡した語を、殻が同じ語に読む綴りにする。 */
   private quoted(word: string): string {
     if (/^[\w@%+=:,./-]+$/.test(word)) return word;
@@ -608,13 +613,17 @@ class Walk {
   }
 
   /** `dir` の package.json。作業場の外の物（リンクで外を指すものも）は読まない。 */
-  private async packageAt(dir: string, tool: string, via: string): Promise<Package | undefined> {
+  private async packageAt(dir: string, { tool, edit }: ScriptCall, via: string): Promise<Package | undefined> {
     const key = JSON.stringify([dir, tool === 'pnpm' || tool === 'bun' ? tool : '']);
     if (!this.packages.has(key)) {
       const from = this.replaced.get(dir);
       let got = await this.escapes(dir, 'package.json', 'content') ? undefined : (from && await readPackage(dir, tool, from)) || await readPackage(dir, tool);
-      if (got === 'large') this.giveUp('package.json が大きすぎて、読めません', { via: this.reading?.via ?? via, name: this.reading?.name ?? '', dir: relative(this.realRoot, dir), body: '' });
-      if (typeof got === 'string') { this.broken.add(dir); got = undefined; }
+      if (got !== undefined && got !== 'stopped' && 'unread' in got) {
+        // scripts を書き換えるだけの命令（`bun pm pkg set`）は、何も走らせない。後ろで走らせる所で止める
+        if (!edit) this.unreadable(got.unread, dir, via);
+        return undefined;
+      }
+      if (got === 'stopped') { this.broken.add(dir); got = undefined; }
       this.packages.set(key, got && { ...got, scripts: { ...got.scripts, ...this.added.get(dir) } });
     }
     return this.packages.get(key);
@@ -628,7 +637,7 @@ class Walk {
     while (parents.at(-1) !== this.realRoot && parents.at(-1) !== dirname(parents.at(-1)!)) parents.push(dirname(parents.at(-1)!));
     let near: Package | undefined;
     for (const dir of call.up ? parents : [start]) {
-      near = await this.packageAt(dir, call.tool, via);
+      near = await this.packageAt(dir, call, via);
       // npm は、node_modules の在るフォルダで探すのをやめる
       if (near || this.gaveUp || this.broken.has(dir) || (call.tool === 'npm' && await isFolder(join(dir, 'node_modules')))) break;
     }
@@ -639,9 +648,11 @@ class Walk {
     let folders: string[] = [];
     let listed = false;
     for (const dir of parents.slice(near ? parents.indexOf(near.dir) : 0)) {
-      const pkg = await this.packageAt(dir, call.tool, via);
-      const patterns = await workspacePatterns(pkg, dir, call.tool);
+      // pnpm の並びは pnpm-workspace.yaml に在る。それの無い親のフォルダの package.json は、pnpm も見ない
+      const patterns = await workspacePatterns(call.tool === 'pnpm' ? undefined : await this.packageAt(dir, call, via), dir, call.tool);
       if (!patterns) continue;
+      if ('unread' in patterns) { this.unreadable(patterns.unread, dir, via); break; }
+      const pkg = await this.packageAt(dir, call, via);
       folders = await workspaceFolders(dir, patterns);
       listed = !near || near.dir === dir || folders.includes(near.dir);
       if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: patterns };
@@ -652,7 +663,7 @@ class Walk {
     root ??= { dir: start, name: undefined, scripts: {}, deps: [], workspaces: undefined };
     const members: Package[] = [];
     for (const dir of folders) {
-      const pkg = await this.packageAt(dir, call.tool, via);
+      const pkg = await this.packageAt(dir, call, via);
       if (pkg && pkg.dir !== root.dir) members.push(pkg);
     }
     if (this.gaveUp) return [];
