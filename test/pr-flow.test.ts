@@ -824,11 +824,32 @@ describe('手元と GitHub を読むところから', () => {
         const empty = (path: string): string => (listsPull(path) ? '[]' : hub(path));
         const next = stuck(mine.cwd, empty);
         assert.equal(next.step, 'join_main');
+        assert.equal(next.command, 'node scripts/realign.mjs --merge --apply');
+        assert.equal(stuck(mine.cwd, hub).command, next.command);
         obeyRealign(next);
         const push = stuck(mine.cwd, hub);
         assert.equal(push.step, 'push');
         obey(mine.git, push);
         assert.equal(stuck(mine.cwd, hub).step, 'aligned');
+      });
+
+      test('**先頭が 1 つに決まらないときと、GitHub を読めないときは、先頭を入れる場所と調べ方を言う。realign は、そのまま打っても止まる**', async () => {
+        const { mine, head, hub, obeyRealign } = await mergedAway('main.ts');
+        const other = mine.git('commit-tree', '-p', 'origin/main~2', '-m', 'side', `${head}^{tree}`);
+        mine.git('merge', '-q', '-s', 'ours', '--no-edit', other);
+        const two = (path: string): string => {
+          const [pull] = listsPull(path) ? JSON.parse(hub(path)) : [];
+          return pull ? JSON.stringify([pull, { ...pull, number: 8, head: { sha: other } }]) : hub(path);
+        };
+        const next = stuck(mine.cwd, two);
+        assert.equal(next.step, 'join_main');
+        assert.ok(next.command.endsWith("--merge --apply --merged-head '<マージした PR の先頭>'"), next.command);
+        assert.match(next.notes.join('\n'), /PR の画面に出る最後のコミット/);
+        assert.throws(() => obeyRealign({ command: "node scripts/realign.mjs --merge --merged-head '<先頭>'" }), { reason: 'merged-head-unreadable' });
+
+        const down = stuck(mine.cwd, () => { throw new Error('x'); });
+        assert.equal(down.step, 'github_unreadable');
+        assert.match(down.notes.join('\n'), /--merged-head '<マージした PR の先頭>'[^]*PR の画面に出る最後のコミット/);
       });
 
       test('**先に載せ直してしまって、リモートに元のコミットが残る形は、履歴だけを繋げば普通の push で出せる**', async () => {

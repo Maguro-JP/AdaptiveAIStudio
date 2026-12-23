@@ -158,26 +158,44 @@ function realignStep(say, why, { remote, name, keep = [], other }) {
   };
 }
 
-/** 書き換える push も、新しい名前のブランチの push もできない所での道。載せ直しを勧める所に添える。 @param {string | undefined} [head] */
-const otherWay = (head) => `${NO_REWRITE}、履歴を書き換えずに main を取り込む: npm run realign -- --merge --apply${mergedHead(head)}`;
 const NO_REWRITE = '書き換える push も、新しい名前のブランチの push もできない所では';
 
-/** マージ済みの先頭の渡し方。分からなければ渡さない（realign が自分で探す）。 @param {string | undefined} head */
-const mergedHead = (head) => (head ? ` --merged-head ${head}` : '');
+/**
+ * 履歴を書き換えずに main を取り込むときに、`realign --merge` へ渡すマージ済みの先頭と、その説明。
+ * realign は先頭を自分では探さないので、GitHub の記録から分かる物を渡す。分からなければ、入れる場所と調べ方を言う。
+ *
+ * @param {{ same: boolean, head?: string | undefined }} at same は、HEAD と main のツリーが同じか（先頭が要らない）
+ * @returns {{ args: string, notes: string[] }}
+ */
+function mergedHead({ same, head }) {
+  if (same) return { args: '', notes: [] };
+  if (head) return { args: ` --merged-head ${head}`, notes: [] };
+  return {
+    args: " --merged-head '<マージした PR の先頭>'",
+    notes: ['--merged-head には、いちばん後にマージした PR の画面に出る最後のコミットの sha を入れる'],
+  };
+}
+
+/** 載せ直しを勧める所に添える、履歴を書き換えない道。 @param {Parameters<typeof mergedHead>[0]} at */
+function otherWay(at) {
+  const { args, notes } = mergedHead(at);
+  return [`${NO_REWRITE}、履歴を書き換えずに main を取り込む: npm run realign -- --merge --apply${args}`, ...notes].join('。');
+}
 
 /**
  * 履歴を書き換えずに、main を取り込む一手（--no-rewrite のとき）。
  * `merge_main` は載せ直す前の準備の、普通の git merge。こちらは、済んだ変更で衝突しない形のマージを、ツールが作る。
  *
- * @param {string} why @param {string | undefined} [head] マージ済みの先頭
+ * @param {string} why @param {Parameters<typeof mergedHead>[0]} at
  * @returns {Next}
  */
-function joinMainStep(why, head) {
+function joinMainStep(why, at) {
+  const { args, notes } = mergedHead(at);
   return {
     step: 'join_main',
     say: '履歴を書き換えずに、main を取り込む',
-    notes: [why, '取り込むマージコミットを 1 つ置く。そのあとは普通の push で出せて、main との差分は、まだ入っていない変更だけになる'],
-    command: `node scripts/realign.mjs --merge --apply${mergedHead(head)}`,
+    notes: [why, '取り込むマージコミットを 1 つ置く。そのあとは普通の push で出せて、main との差分は、まだ入っていない変更だけになる', ...notes],
+    command: `node scripts/realign.mjs --merge --apply${args}`,
   };
 }
 
@@ -346,7 +364,8 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
     return {
       step: 'github_unreadable',
       say: 'GitHub を読めるようにして、もう一度見る',
-      notes: ['PR とチェックの状態は分からない。通ったかどうかも言えない'],
+      notes: ['PR とチェックの状態は分からない。通ったかどうかも言えない',
+        ...(noRewrite && remote && main && !main.ancestor ? [otherWay({ same: main.tree.length === 0 }), '新しくマージした PR が無ければ、普通の git merge origin/main で足りる'] : [])],
     };
   }
   const pr = github.open;
@@ -415,14 +434,15 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
   }
   if (github.stale !== undefined) {
     const left = `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`;
+    const at = { same: main.tree.length === 0, head: github.staleHead };
     // リモートにブランチが無ければ、載せ直しても普通の push で出せる
-    if (noRewrite && remote) return joinMainStep(left, github.staleHead);
+    if (noRewrite && remote) return joinMainStep(left, at);
     if (!main.ancestor && !main.replayable) {
       return {
         step: 'merge_main',
         say: '先に main を取り込んで、もう一度見る',
         notes: [left, 'main に、このブランチに入っていないコミットが在り、このままでは realign が止まる。取り込んだあとに main との差分が在れば、そのまま出せる。無ければ、作業ブランチを main に合わせ直す',
-          ...(remote ? [otherWay(github.staleHead)] : [])],
+          ...(remote ? [otherWay(at)] : [])],
         command: 'git merge origin/main',
       };
     }
@@ -432,7 +452,7 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
         ? ['間にマージなどが在り、載せ直す並びを自動では決められないので、main にも済んだ PR にも無いコミットを --keep で渡す',
           'その並びを載せ直してツリーが変わるなら、realign は何も変えずに止まる。そのときは、--keep の代わりに --squash -m <題> を付けて 1 本にまとめる']
         : ['載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す']),
-    ], { remote, name, keep: github.keep, other: otherWay(github.staleHead) });
+    ], { remote, name, keep: github.keep, other: otherWay(at) });
   }
   if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
   if (main.commits === 0) {
@@ -445,8 +465,8 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
   }
   if (main.tree.length === 0 && !(noRewrite && remote && main.ancestor)) {
     const left = `main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`;
-    if (noRewrite && remote) return joinMainStep(left);
-    const other = main.ancestor ? `${NO_REWRITE}、main は取り込み済みなので、このまま次の作業を積んでよい` : otherWay();
+    if (noRewrite && remote) return joinMainStep(left, { same: true });
+    const other = main.ancestor ? `${NO_REWRITE}、main は取り込み済みなので、このまま次の作業を積んでよい` : otherWay({ same: true });
     return realignStep('作業ブランチを main に合わせ直す', [left], { remote, name, other });
   }
   if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };

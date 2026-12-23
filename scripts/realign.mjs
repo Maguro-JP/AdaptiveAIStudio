@@ -24,6 +24,8 @@
  * 書き換える push も、新しい名前のブランチの push も断られる所で使う。普通の `git merge` は、分かれた所を基にするので、
  * 済んだ変更を両側の変更と読み、同じファイルで衝突する。ここでは、マージ済みの先頭（中身が全部 main に入っているコミット）を
  * 基にするので、手元の側の差分は、そのあとに積んだ物だけになる。先頭が進むだけなので、スナップショットは要らない。
+ * その先頭は `--merged-head <sha>` で渡してもらう。GitHub の記録から先頭を入れたコマンドは、scripts/pr-flow.mjs の
+ * `--no-rewrite` が言う。ここでは、渡された物が使えるかを確かめるだけで、自分では探さない。
  *
  * `--apply` なしでも、載せ直しの結果のオブジェクト（どこからも指されない）は .git の中に出来る。git gc が片づける。
  *
@@ -79,7 +81,7 @@ const USAGE = [
   '  --keep        載せ直すコミット。A..B か、sha をカンマで並べた形（載せる順）',
   '  --squash      HEAD のツリーを 1 本のコミットにまとめる（main を取り込み済みのとき）',
   '  --merge       載せ直さずに、main を取り込むマージコミットを 1 つ置く（履歴を書き換えないので、push は普通の push で済む）',
-  '  --merged-head マージした PR の先頭のコミット（--merge のとき。渡さなければ、main と同じツリーのコミットを探す）',
+  '  --merged-head いちばん後にマージした PR の先頭のコミット（--merge のとき。main とツリーが同じなら要らない）',
 ].join('\n');
 
 /** 前に `nextBranchName` が足した時刻。次の名前を作るときに外す（名前が伸び続けないように）。 */
@@ -223,7 +225,7 @@ export function realignedFrom(reflog) {
 }
 
 /** 止まった理由を、人に見せる文にする。 */
-export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '', mergedHead = '', landed = [] } = {}) {
+export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '', mergedHead = '', commit = '' } = {}) {
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
   const theirs = quoted(`${remote}/${branch}`);
   const lost = fresh
@@ -247,29 +249,29 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
       `要る物なら、先に git merge ${theirs} で取り込んでから、やり直してください。`,
       `載せ直す前の自分のコミットなどで、中身が要らないと確かめたときだけ、git merge -s ours ${theirs} にします（ファイルは変わらず、履歴だけが繋がります）。`,
     ].join('\n'),
-    'no-merged-head': [
-      `${remote}/main と同じツリーのコミットが、このブランチだけに在るコミットの中に見つからず、マージ済みの先頭を決められません。`,
-      'マージした PR の先頭のコミットを --merged-head <sha> で渡してください（PR の画面のコミットの一覧の、いちばん後の物）。',
-      `マージした PR のコミットが残っていないなら、普通の git merge ${quoted(`${remote}/main`)} で足ります。`,
+    'needs-merged-head': [
+      'マージ済みの PR の先頭が要ります（--merged-head <sha>）。',
+      'npm run pr-flow -- --no-rewrite が、GitHub の記録から先頭を入れたコマンドを言います（マージした PR の画面に出る、最後のコミットです）。',
+      `前に取り込んだあとで新しくマージした PR が無いなら、普通の git merge ${quoted(`${remote}/main`)} で足ります。`,
     ].join('\n'),
     'merged-head-unreadable': `--merged-head の ${mergedHead} をコミットとして読めません。`,
     'merged-head-apart': `--merged-head の ${mergedHead} は、今のブランチの履歴に在りません。`,
     'merged-head-unmerged': [
-      `--merged-head の ${mergedHead} の中身が、${remote}/main に全部入っていると確かめられません。このまま基にすると、入っていない変更が消えます。`,
+      `${mergedHead} の中身は、まだ取り込んでいない main のコミットのどれにも入っていません（マージしていないか、もう取り込み済みです）。`,
       `マージした PR の先頭のコミットかを見てください。${remote}/main が古ければ git fetch ${quoted(remote)} main のあとに、やり直してください。`,
     ].join('\n'),
-    'merged-head-unclear': [
-      'マージ済みの先頭を 1 つに決められません。次のどれを基にするかで、結果が変わります。',
-      ...landed.slice(0, SHOWN).map((l) => `  ${l}`),
-      ...(landed.length > SHOWN ? [`  ほか ${landed.length - SHOWN} 本`] : []),
-      'main に入った変更をあとで打ち消した、などのときに起きます。違う物を基にすると、打ち消しが、衝突もせずに消えます。',
-      'いちばん後にマージした PR の先頭のコミットを --merged-head <sha> で渡してください（PR の画面のコミットの一覧の、いちばん後の物）。',
+    'merged-head-undone': [
+      `${mergedHead} より前の ${commit} は main に入っていますが、そのあと ${mergedHead} までの変更は入っていません。このまま基にすると、その変更が消えます。`,
+      'いちばん後にマージした PR の先頭のコミットを渡してください（PR の画面に出る、最後のコミットです）。',
     ].join('\n'),
     'merged-head-early': [
-      `--merged-head の ${mergedHead} よりあとにも、中身が ${remote}/main に入っているコミットが ${landed.length} 本在り、どれを基にするかで結果が変わります。`,
-      ...landed.slice(0, SHOWN).map((l) => `  ${l}`),
-      ...(landed.length > SHOWN ? [`  ほか ${landed.length - SHOWN} 本`] : []),
-      '古い物を基にすると、そのあとに手元で打ち消した変更が、衝突もせずに戻ります。いちばん後にマージした PR の先頭のコミットを渡してください。',
+      `${mergedHead} よりあとの ${commit} も main に入っていて、どちらを基にするかで結果が変わります。`,
+      '古い物を基にすると、そのあとの打ち消しが、衝突もせずに消えます。いちばん後にマージした PR の先頭のコミットを渡してください。',
+      `渡した物がその先頭なら、git merge ${quoted(`${remote}/main`)} で取り込み、手で直してください。`,
+    ].join('\n'),
+    'merged-head-behind': [
+      `${mergedHead} よりあとに ${remote}/main を取り込んでいて、そのあとの main の打ち消しなどと合わせると、どれを残すかを決められません。`,
+      `git merge ${quoted(`${remote}/main`)} で取り込み、結果を見て、手で直してください。`,
     ].join('\n'),
     'in-progress': 'マージ・cherry-pick・revert のどれかの途中です。終えるか、取りやめて（git merge --abort など）から、やり直してください。',
     dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
@@ -600,75 +602,115 @@ function branchOff(git, { branch, fresh, newSha }) {
 /** sha が ref の履歴に在るか。 @param {Git} git @param {string} sha @param {string} ref */
 const isAncestor = (git, sha, ref) => git(['merge-base', '--is-ancestor', sha, ref], { ok: [0, 1] }).status === 0;
 
-/**
- * from から to までの変更が、main のコミットに全部入っているか。載せてもツリーが変わらなければ、入っている。
- *
- * @param {Git} git @param {{ from: string, to: string, into: { sha: string, tree: string } }} at
- */
-const hasChanges = (git, { from, to, into }) => tryMerge(git, { base: from, ours: into.sha, theirs: to }).tree === into.tree;
+/** 見せる行にする。「短い sha と題」。 @param {Git} git @param {string} sha */
+const titleOf = (git, sha) => git(['show', '-s', '--no-show-signature', '--format=%h %s', sha]).text;
 
 /**
- * マージ済みの先頭（中身が全部 main に入っているコミット）を決める。
+ * 何組ものマージの結果のツリーを、git を 1 回だけ起こして訊く（1 組ずつ起こすと、数百のコミットで十数秒かかる）。
  *
- * 渡されなければ、このブランチだけに在るコミットの中から、分かれたあとの main のどれかとツリーが同じ物を採る。
- * 渡された物は、分かれたあとの main のどれかに中身が全部在ることを確かめる。入っていないコミットを基にすると、
- * その変更は「main が消した」と読まれ、衝突もせずに消える。
+ * @param {Git} git
+ * @param {readonly { base?: string, ours: string, theirs: string }[]} pairs base が無ければ、基は git が決める
+ * @returns {(string | undefined)[]} 渡した順。衝突した組は undefined
+ */
+function mergedTrees(git, pairs) {
+  if (pairs.length === 0) return [];
+  const input = pairs.map(({ base, ours, theirs }) => `${base ? `${base} -- ` : ''}${ours} ${theirs}\n`).join('');
+  const { text } = git(['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages'], { input });
+  // 1 組は「1（衝突なら 0）・ツリー・衝突したファイル…・空」の並び。どれも NUL で終わる
+  const fields = text.split('\0');
+  let at = 0;
+  return pairs.map(() => {
+    const [clean, tree] = [fields[at], fields[at + 1]];
+    for (at += 2; fields[at]; at++);
+    at += 1;
+    if (!tree || (clean !== '0' && clean !== '1')) throw new Stop('git-failed', 'git merge-tree の出力を読めません。');
+    return clean === '1' ? tree : undefined;
+  });
+}
+
+/**
+ * 渡された先頭が、いちばん後にマージした PR の先頭として使えるかを確かめて、その sha を返す。使えなければ止まる。
  *
- * どちらの形でも、中身が main に入っているコミットがほかに在って、それを基にすると結果が変わるなら、止まる。
- * 古い方を基にすると、手元での打ち消しが「何も変えていない」と読まれ、衝突もせずに消える。打ち消したあとのツリーは、
- * 前の PR のマージの結果と同じになることが在るので、ツリーが同じというだけでは決められない。
+ * 入っていないコミットを基にすると、その変更は「main が消した」と読まれ、衝突もせずに消える。古いコミットを基にすると、
+ * そのあとの打ち消しが「何も変えていない」と読まれ、同じように消える。先頭は自分では探さない。打ち消しが在ると、
+ * 同じツリーのコミットが履歴に何本も出来て、ツリーからは決められない。
  *
- * @param {Git} git @param {{ given: string | undefined, head: string, main: string, remote: string }} at
+ * まだ取り込んでいない main のコミット S に取り込んでもツリーが変わらないコミットを、「S の時点で入っている」と数える。
+ * 後の main で打ち消されていても、入った時点が在ればよい。
+ *
+ * @param {Git} git @param {{ given: string, head: string, main: string, remote: string }} at
  * @returns {string}
  */
-function findMergedHead(git, { given, head, main, remote }) {
-  const stop = (reason, commits = []) => new Stop(reason, stopMessage(reason, {
-    remote, mergedHead: given, landed: commits.map((c) => git(['show', '-s', '--no-show-signature', '--format=%h %s', c.sha]).text),
-  }));
-  const own = readCommits(git, ['--first-parent', head, '--not', main]);
-  const landed = readCommits(git, ['--first-parent', main, '--not', head]);
-  /** そのコミットを基にしたときの結果。衝突は、どれも同じ物と数える */
-  const outcome = (c) => tryMerge(git, { base: c.sha, ours: head, theirs: main }).tree ?? 'conflict';
+function checkMergedHead(git, { given, head, main, remote }) {
+  const stop = (reason, commit) => new Stop(reason, stopMessage(reason, { remote, mergedHead: given, commit: commit && titleOf(git, commit) }));
+  const sha = commitOf(git, given);
+  if (!sha) throw stop('merged-head-unreadable');
+  if (!isAncestor(git, sha, head)) throw stop('merged-head-apart');
 
-  if (given !== undefined) {
-    const sha = commitOf(git, given);
-    if (!sha) throw stop('merged-head-unreadable');
-    if (!isAncestor(git, sha, head)) throw stop('merged-head-apart');
-    const [from] = readCommits(git, ['--no-walk', sha]);
-    const holds = landed.map((m) => contained(git, sha, m));
-    if (!holds.includes(true)) throw stop('merged-head-unmerged');
-    // 渡された物が入る前の main は見ない（前の PR の結果と同じに戻す打ち消しを、main に入った物と取り違える）。
-    // 入る前の main に、たまたま同じ中身が在ることも在るので、新しい方から、途切れずに入っている所までを見る。main のコミットなら、全部を見る
-    const parent = from.parents[0];
-    const inside = landed.map((m, i) => holds[i] && (!parent || hasChanges(git, { from: parent, to: sha, into: m })));
-    const start = inside.includes(true) ? inside.indexOf(true) : holds.indexOf(true);
-    const before = inside.indexOf(false, start + 1);
-    const known = before < 0 || isAncestor(git, sha, main) ? landed : landed.slice(0, before);
-    const after = new Set(git(['rev-list', '--ancestry-path', `${sha}..${head}`]).text.split('\n'));
-    const result = outcome(from);
-    // 衝突するなら、黙って消えることは無い。衝突したファイルを言う方に任せる
-    if (result === 'conflict') return sha;
-    const missed = own.filter((c) => after.has(c.sha)
-      && known.some((m) => hasChanges(git, { from: sha, to: c.sha, into: m })) && outcome(c) !== result);
-    if (missed.length > 0) throw stop('merged-head-early', missed);
-    return sha;
+  const shas = (args) => git(['rev-list', ...args]).text.split('\n').filter(Boolean);
+  const baseOf = (a, b) => git(['merge-base', a, b], { ok: [0, 1] }).text.split('\n')[0];
+  const [joined, fork] = [baseOf(head, main), baseOf(sha, main)];
+  if (!joined || !fork) throw stop('merged-head-unmerged');
+  // 0 番は、前に取り込んだ所の main。1 番から後ろが、まだ取り込んでいない main のコミット（古い順）
+  const landed = [...readCommits(git, ['--no-walk', joined]), ...readCommits(git, ['--first-parent', '--reverse', main, '--not', head])];
+  const every = landed.map((_, at) => at);
+  // 第二の親の側も見る（マージした PR の先頭が、そちらに在ることが在る）。後ろは、渡された物から伸びた物だけにする
+  // （-s ours で繋いだ、載せ直す前の古いコミットを、後から入った物と取り違えない）
+  const after = [...new Set([['--first-parent'], ['--ancestry-path']].flatMap((way) => shas([...way, `${sha}..${head}`, '--not', main])))];
+  const before = shas([`${sha}^@`, '--not', main]);
+  const since = new Set(shas(['--ancestry-path', `${fork}..${sha}`]));
+
+  /** 組の main のコミット（at 番）に載せても、ツリーが変わらないか。base が在れば、base から commit までの変更だけを載せる */
+  const inside = (pairs) => mergedTrees(git, pairs.map(({ base, at, commit }) => ({ base, ours: landed[at].sha, theirs: commit })))
+    .map((tree, i) => tree === landed[pairs[i].at].tree);
+  const all = [sha, ...after, ...before];
+  const hits = inside(all.flatMap((commit) => every.map((at) => ({ at, commit }))));
+  /** そのコミットが入っている main の番号（古い順） @type {Map<string, number[]>} */
+  const spots = new Map(all.map((commit, i) => [commit, every.filter((at) => hits[i * landed.length + at])]));
+  const firstNew = (commit) => spots.get(commit).find((at) => at > 0);
+  if (firstNew(sha) === undefined) throw stop('merged-head-unmerged');
+
+  /** 渡された物より前の中身に戻しただけのコミットか */
+  const past = new Set(readCommits(git, ['--no-walk', fork, ...before]).map((c) => c.tree));
+  const returned = (commit) => past.has(readCommits(git, ['--no-walk', commit])[0].tree);
+
+  // 入った変更を打ち消したコミットは、分かれた所と同じ中身なので、上の見方では「入っている」になる。
+  // 渡された物より前に入ったコミットからの変更も、main に在ることを見る。前のコミットの方が後に入って見えるのは、
+  // main があとで途中の中身に戻したときで、渡された物が前の中身に戻しただけの物でなければ、入った時点と数える
+  // 前に main を取り込んだ所より前のコミットは、そこでもう入っていたなら、その取り込みの中に在るので見ない
+  const earlier = before.filter((commit) => spots.get(commit)[0] > 0 || (spots.get(commit)[0] === 0 && since.has(commit)));
+  const kept = inside(spots.get(sha).flatMap((at) => earlier.map((base) => ({ base, at, commit: sha }))));
+  const back = returned(sha);
+  const entered = spots.get(sha).find((at, n) => earlier.every((commit, i) => (spots.get(commit)[0] <= at ? kept[n * earlier.length + i] : !back)));
+  if (entered === undefined) throw stop('merged-head-undone', earlier[0]);
+  if (entered === 0) throw stop('merged-head-unmerged');
+
+  // 渡された物より後ろのコミットを基にすると、結果が変わるか。衝突する方は undefined
+  const [mine, ...others] = mergedTrees(git, [sha, ...after].map((base) => ({ base, ours: head, theirs: main })));
+  const differs = after.filter((commit, i) => spots.get(commit).length > 0 && (mine === undefined || others[i] !== mine));
+  // そのコミットが、渡された物より後に main に入ったか、同じ時に入った（同じ PR の途中のコミットを渡した形）なら、渡された物は古い
+  const together = inside(differs.map((commit) => ({ base: sha, at: entered, commit })));
+  // 先に入ったのに後ろに在る物は、渡された物より前の中身に戻しただけの、手元の打ち消しなら数えない。
+  // そうでなければ、main があとで途中の中身に戻っていて、渡された物は、その途中のコミット
+  const rival = differs.find((commit, i) => firstNew(commit) > firstNew(sha) || together[i]
+    || (mine !== undefined && spots.get(commit)[0] < entered && !returned(commit)));
+  if (rival) throw stop('merged-head-early', rival);
+
+  // 渡された物よりあとに main を取り込んでいると、その main の変更を手元の変更と読む。main が打ち消していても戻ってしまうので、
+  // 取り込んだ main も合わせた物を基にして、結果が変わらないことを見る
+  if (mine !== undefined && !isAncestor(git, joined, sha)) {
+    const { tree } = tryMerge(git, { base: fork, ours: sha, theirs: joined });
+    const both = tree && commitTree(git, { tree, parents: [sha, joined], message: '' });
+    if (!both || tryMerge(git, { base: both, ours: head, theirs: main }).tree !== mine) throw stop('merged-head-behind');
   }
-
-  const found = own.find((c) => landed.some((m) => m.tree === c.tree));
-  if (!found) throw stop('no-merged-head');
-  // 打ち消しで、前の main と同じツリーに戻っただけの物かもしれない。それより後に main に入った中身を、ほかのコミットから探す
-  const later = landed.slice(0, landed.findIndex((m) => m.tree === found.tree));
-  const result = outcome(found);
-  const rivals = own.filter((c) => later.some((m) => hasChanges(git, { from: found.sha, to: c.sha, into: m })) && outcome(c) !== result);
-  if (rivals.length > 0) throw stop('merged-head-unclear', own.filter((c) => c === found || rivals.includes(c)));
-  return found.sha;
+  return sha;
 }
 
 /**
  * 履歴を書き換えずに、main を取り込むマージコミットを 1 つ置く。`apply` でなければ、結果だけを言う。
  *
  * @param {Git} git
- * @param {{ apply: boolean, remote: string, branch: string, head: { sha: string }, main: { sha: string, time: number },
+ * @param {{ apply: boolean, remote: string, branch: string, head: { sha: string, tree: string }, main: { sha: string, tree: string, time: number },
  *   given: string | undefined, message: string }} at
  * @returns {string[]}
  */
@@ -678,8 +720,11 @@ function joinMain(git, { apply, remote, branch, head, main, given, message }) {
   const remoteSha = commitOf(git, `refs/remotes/${remote}/${branch}`);
   const unmerged = remoteSha ? unmergedOnRemote(git, { branch, headSha: head.sha, mainSha: main.sha, remoteSha, all: true }) : [];
   if (unmerged.length > 0) throw new Stop('remote-apart', stopMessage('remote-apart', { remote, branch, unmerged }));
-  const merged = findMergedHead(git, { given, head: head.sha, main: main.sha, remote });
-  const tree = mergeTrees(git, { base: merged, ours: head.sha, theirs: main.sha, where: `${remote}/main を取り込むところで` });
+  const same = head.tree === main.tree;
+  if (given === undefined && !same) throw new Stop('needs-merged-head', stopMessage('needs-merged-head', { remote }));
+  const merged = given === undefined ? undefined : checkMergedHead(git, { given, head: head.sha, main: main.sha, remote });
+  // ツリーが同じなら、どのコミットを基にしても、結果は同じツリーになる
+  const tree = merged ? mergeTrees(git, { base: merged, ours: head.sha, theirs: main.sha, where: `${remote}/main を取り込むところで` }) : head.tree;
   if (apply) {
     const made = commitTree(git, { tree, parents: [head.sha, main.sha], message });
     // 既定の git merge は、.gitignore に当たる手元のファイルを、main が足した同じ名前のファイルで、言わずに上書きする
@@ -693,7 +738,9 @@ function joinMain(git, { apply, remote, branch, head, main, given, message }) {
   return [
     apply ? `${branch} に ${remote}/main を取り込みました。` : `${branch} に ${remote}/main を取り込みます（まだ何も変えていません）。`,
     `  先頭: ${short(head.sha)} → ${apply ? short(now) : '新しいマージコミット（sha は取り込んだときに決まります）'}`,
-    `  マージ済みの先頭: ${short(merged)}（中身は全部 ${remote}/main に入っています。そのあとの ${git(['rev-list', '--count', `${merged}..${head.sha}`]).text} コミットは、作り直しません）`,
+    merged
+      ? `  マージ済みの先頭: ${short(merged)}（中身は ${remote}/main に入っています。そのあとの ${git(['rev-list', '--count', `${merged}..${head.sha}`]).text} コミットは、作り直しません）`
+      : `  ツリー: ${remote}/main と同じです（履歴だけを繋ぎます）`,
     `  取り込む ${remote}/main: ${short(main.sha)}（${jst(main.time)} のコミット。古ければ git fetch ${remote} main のあとにやり直してください）`,
     ...(apply ? [`  履歴: 元の先頭 ${short(head.sha)} も ${remote}/main も、新しい先頭の祖先です（書き換えていません）`] : []),
     `  ${remote}/main との差分: ${stat || '在りません'}`,
