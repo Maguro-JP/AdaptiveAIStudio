@@ -17,6 +17,7 @@
 import { lstat, unlink, rmdir, mkdir, writeFile, readFile, stat } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { statSync, readdirSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { safeResolve, realSafeResolve } from '../agent/tools/paths.ts';
 
 export type PutBack = 'restored' | 'unchanged' | 'failed';
@@ -154,9 +155,10 @@ function innerProbe(abs: string): boolean | undefined {
   // 入れ替えた綴りの別のものが実際に在るなら、区別している
   if (names.includes(flipped)) return false;
   try {
-    const a = statSync(join(abs, name));
-    let b: ReturnType<typeof statSync> | undefined;
-    try { b = statSync(join(abs, flipped)); } catch { b = undefined; }
+    // 番号（ino）は bigint で読む。Windows の番号は 2^53 を超え、数にすると、隣の番号と同じ値に丸められる（別のファイルを同じと読む）
+    const a = statSync(join(abs, name), { bigint: true });
+    let b: BigIntStats | undefined;
+    try { b = statSync(join(abs, flipped), { bigint: true }); } catch { b = undefined; }
     return b !== undefined && a.ino === b.ino && a.dev === b.dev;
   } catch { return undefined; }
 }
@@ -177,9 +179,9 @@ export function foldsCase(root: string, platform: NodeJS.Platform = process.plat
     const flipped = c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase();
     if (flipped === c) continue;
     try {
-      const a = statSync(abs);
-      let b: ReturnType<typeof statSync> | undefined;
-      try { b = statSync(abs.slice(0, i) + flipped + abs.slice(i + 1)); } catch { b = undefined; }
+      const a = statSync(abs, { bigint: true });
+      let b: BigIntStats | undefined;
+      try { b = statSync(abs.slice(0, i) + flipped + abs.slice(i + 1), { bigint: true }); } catch { b = undefined; }
       answer = b !== undefined && a.ino === b.ino && a.dev === b.dev;
     } catch { /* 根を見られない。OS の既定のまま */ }
     break;

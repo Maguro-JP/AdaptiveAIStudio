@@ -95,20 +95,22 @@ export class AuditLog {
    * 回した 8MB 分を失う。回す直前にもう一度見て、最初に見たものと同じファイル（ino と大きさ）のときだけ回す。
    */
   async #rotate(path: string): Promise<void> {
-    let first: import('node:fs').Stats;
-    try { first = await stat(path); } catch (e) {
+    // 番号（ino）は bigint で読む。Windows の番号は 2^53 を超え、数にすると、隣の番号と同じ値に丸められる（別のファイルを同じと読む）
+    let first: import('node:fs').BigIntStats;
+    try { first = await stat(path, { bigint: true }); } catch (e) {
       // まだ無いのは普通。ほかの読めなさ（掴まれている）は、この回は見送るだけで、書き足しは止めない。ただし黙らない
       if (!isAbsent(e)) this.#warn.fail(`監査の記録の大きさを見られませんでした（${failCode(e)}）。一つ前へ回すのを見送ります`);
       return;
     }
-    if (first.size <= this.#maxBytes) return;
+    const size = Number(first.size);
+    if (size <= this.#maxBytes) return;
     try {
-      const again = await stat(path);
+      const again = await stat(path, { bigint: true });
       if (again.ino !== first.ino || again.size < first.size) return; // 別の本体がもう回した
       await rename(path, `${path}.1`);
     } catch (e) {
       if (isAbsent(e)) return; // 別の本体が回した直後
-      this.#warn.fail(`監査の記録を一つ前へ回せませんでした（${failCode(e)}）。${path} が ${Math.round(first.size / 1024 / 1024)}MB を超えて増えています`);
+      this.#warn.fail(`監査の記録を一つ前へ回せませんでした（${failCode(e)}）。${path} が ${Math.round(size / 1024 / 1024)}MB を超えて増えています`);
     }
   }
 

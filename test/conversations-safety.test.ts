@@ -43,10 +43,10 @@ describe('会話の保存を壊さない', () => {
   test('見出しの書き換えは一時ファイルから置き換え（上書きしない）、一時ファイルを残さない', async () => {
     const { c, dir } = await store();
     const { id } = await c.create();
-    const before = (await stat(join(dir, `${id}.jsonl`))).ino;
+    const before = (await stat(join(dir, `${id}.jsonl`), { bigint: true })).ino;
     await c.rename(id, 'a');
     // 置き換えならファイルの番号が変わる。その場で上書きすると同じ番号のまま（途中で落ちると空になる形）。
-    assert.notEqual((await stat(join(dir, `${id}.jsonl`))).ino, before, 'その場で上書きした');
+    assert.notEqual((await stat(join(dir, `${id}.jsonl`), { bigint: true })).ino, before, 'その場で上書きした');
     assert.deepEqual((await readdir(dir)).sort(), [`${id}.jsonl`]);
   });
 
