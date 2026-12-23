@@ -18,7 +18,7 @@ import {
 import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
 import { readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
-import { UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { COPIES, UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
 const SINK = /^(\/dev\/(null|stdout|stderr|tty|fd\/\d+)|nul|\$null)$/i;
@@ -85,11 +85,19 @@ const MAX_NAMES = 2000;
 const MAX_WORLDS = 32;
 const MAX_STEPS = 5000;
 const MAX_CALLS = 20;
+/**
+ * 命令を様子ごとに読む回数の上限。越えたら、本筋の様子を 1 つだけ追う（入れ子の括弧を様子ごとに読むので、深さだけ掛け算になる）。
+ * 集めるときは、綴りの道でも照らすので、早めに絞る。
+ */
+const MAX_READS = 5000;
+const MAX_COLLECTS = 1000;
 /** scripts の中でまた scripts を走らせる深さの上限。越えたら、確かめられないとして止める（黙って通さない）。 */
 const MAX_DEEP = 50;
 
 /** 文字列を命令として走らせる殻。 */
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash']);
+/** 渡した文やファイルを、殻の命令として走らせる、殻のほかの命令。 */
+const TEXT_RUNNERS = new Set(['.', 'source', 'eval', 'xargs', 'find', 'busybox', 'script', 'su', 'ssh', 'watch', 'parallel']);
 /** package.json の scripts を走らせるツール。読み方（`package-calls.ts`）は、出たときに読み込む。 */
 const PACKAGE_TOOLS = new Set(['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'node', 'nodejs', 'corepack']);
 
@@ -164,6 +172,8 @@ export interface CommandWrite {
   kind: WriteTarget['kind'];
   /** 実際に書かれる場所（作業場からの道）。決められなければ undefined。 */
   place?: string;
+  /** 綴りを作業場の根から読んで辿っても、`place` になる（照らし直さなくてよい）。 */
+  same?: boolean;
   /** `place` がリンクそのもの（消す・名前を変える形なので、変わるのは先のファイルではない）。 */
   link?: boolean;
   /** どの scripts の本文が書くか。直に書いた命令なら undefined。 */
@@ -184,7 +194,17 @@ export async function commandWrites(
 }
 
 /** 渡した文字列やファイルを、命令として走らせることの無い命令。この他が在れば、ヒアドキュメントの本文も走りうると見る。 */
-const runsNothing = (head: string): boolean => MAKES_NO_FOLDER.has(head) || WRITERS.has(head) || ['cd', 'pushd', 'popd', 'break', 'continue'].includes(head);
+const runsNothing = (command: string): boolean => {
+  const head = headOf(command);
+  // 書いたファイルを道で走らせる形（`./date`）は、名前が同じでも別の命令
+  if (/[\\/]/.test(command) && !/^\/(usr\/)?(local\/)?s?bin\//.test(command)) return false;
+  // awk の式は、`system("…")` で命令を走らせられる
+  return MAKES_NO_FOLDER.has(head) || (WRITERS.has(head) && !head.endsWith('awk')) || ['cd', 'pushd', 'popd', 'break', 'continue'].includes(head);
+};
+const headOf = (command: string): string => command.toLowerCase().replace(/^.*[\\/]/, '');
+
+/** 殻の命令ではない中身のファイルの名前。殻に渡さなければ、書いた本文は命令として走らない。 */
+const DOCUMENT = /\.(mdx?|txt|rst|html?|css|scss|xml|svg|csv|ya?ml|toml|[cm]?[jt]sx?|py|rb|go|rs|java|cs|cpp|[ch])$/i;
 
 class Walk {
   private readonly root: string;
@@ -197,6 +217,11 @@ class Walk {
   private readonly visited = new Set<Node>();
   /** ヒアドキュメントの本文も、命令として読むか。 */
   private readsDocs = false;
+  /** 道で走らせる命令の名前（`launchedBy`）。 */
+  private launched: Set<string> | undefined;
+  private reads = 0;
+  /** 辿ったフォルダの、実際の場所。 */
+  private readonly folders = new Map<string, string | undefined>();
   /** 走る scripts と、いま読んでいる scripts と、もう読んだもの。 */
   readonly scripts: ScriptRun[] = [];
   reading: ScriptRun | undefined;
@@ -244,13 +269,19 @@ class Walk {
 
   /** 1 つの命令の文字列（渡された命令・scripts の本文・ヒアドキュメントの本文も）の全部を走らせる。 */
   private async whole(script: Script, worlds: World[], depth: number): Promise<World[]> {
-    const { readsDocs } = this;
+    const { readsDocs, launched } = this;
     const nodes = this.writes ? [...nodesOf(script)] : [];
-    this.readsDocs ||= nodes.some((n) => n.type === 'simple' && !runsNothing((unwrap(n.words).words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '')));
+    const commands = nodes.flatMap((n) => (n.type === 'simple' ? [unwrap(n.words).words] : []));
+    this.readsDocs ||= commands.some(([head = '']) => !runsNothing(head));
+    if (this.readsDocs) {
+      // 外側の命令が、中で書いたファイルを走らせることも在る
+      const inside = launchedBy(commands);
+      this.launched = !readsDocs ? inside : launched && inside && new Set([...launched, ...inside]);
+    }
     const after = await this.script(script, worlds, depth);
     // 集めるときは、走らないので読まなかった所も、始めの場所で走るものとして読む
     for (const n of nodes) if (!this.visited.has(n)) await this.node(n, worlds.map((w) => ghost(w, depth)), depth);
-    this.readsDocs = readsDocs;
+    Object.assign(this, { readsDocs, launched });
     return after;
   }
 
@@ -292,6 +323,7 @@ class Walk {
   private async apart(worlds: World[], run: (worlds: World[]) => Promise<World[]>): Promise<World[]> {
     const out: World[] = [];
     for (const w of worlds) {
+      if (this.narrow && out.length > 0) break;
       const { exits, functions } = this;
       this.exits = [];
       this.functions = new Map(functions);
@@ -304,6 +336,8 @@ class Walk {
     return merge(out);
   }
 
+  private get narrow(): boolean { return this.reads > (this.writes ? MAX_COLLECTS : MAX_READS); }
+
   private async node(node: Node, given: World[], depth: number): Promise<World[]> {
     let worlds = given;
     if (worlds.length === 0 || this.found !== undefined || this.gaveUp) return worlds;
@@ -311,9 +345,11 @@ class Walk {
       if (this.deep > 0) this.giveUp('走らせる命令が多すぎて、読み切れません');
       return worlds;
     }
+    this.reads += worlds.length;
+    if (this.narrow) worlds = [worlds.find((w) => w.fade === undefined) ?? worlds[0]!];
     this.visited.add(node);
     for (const sub of node.subs) await this.apart(worlds, (ws) => this.script(sub, ws, depth + 1));
-    if (this.readsDocs) for (const { text } of node.docs) await this.apart(worlds, (ws) => this.whole(readShell(text, this.shell, this.ampersand), ws, depth + 1));
+    if (this.readsDocs && !this.isDocument(node)) for (const { text } of node.docs) await this.apart(worlds, (ws) => this.whole(readShell(text, this.shell, this.ampersand), ws, depth + 1));
     if (node.writes.length > 0) this.wrote = true;
     for (const path of node.writes) for (const w of worlds) await this.check({ path, kind: 'content' }, w, []);
     switch (node.type) {
@@ -352,6 +388,12 @@ class Walk {
         return worlds.map((w) => ({ ...w, ok: true }));
       }
     }
+  }
+
+  /** 本文を、殻の命令ではない中身のファイルに書くだけの命令か（`cat > README.md <<EOF`）。 */
+  private isDocument(node: Node): boolean {
+    if (node.type !== 'simple' || node.docs.length === 0 || node.writes.length === 0 || headOf(unwrap(node.words).words[0] ?? '') !== 'cat') return false;
+    return node.writes.every((path) => DOCUMENT.test(path) && !isDynamic(path) && this.launched !== undefined && !this.launched.has(headOf(spelled(path))));
   }
 
   private async cases(node: Node & { type: 'case' }, given: World[], depth: number): Promise<World[]> {
@@ -425,11 +467,39 @@ class Walk {
     for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
     for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
       if (this.writes ? target.repo : target.only === 'protected') continue;
+      // 在るフォルダを作り直す形（`mkdir -p .git/hooks`）は、何も変えない
+      if (this.writes && (head === 'mkdir' || head === 'md') && await this.folderAt(target, w, dirs) !== undefined) continue;
       await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
+      if (target.names) await this.placed(target, target.names, w, dirs, COPIES.includes(head) ? 'content' : 'name');
       if (this.found !== undefined) return;
       if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
     }
     if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
+  }
+
+  /** 在るフォルダの中へ置く形の、置いた先（`cp a/x dir` の `dir/x`）を見る。写す元がフォルダなら、中の物のうち、置く先にも在る物だけを見る。 */
+  private async placed(target: WriteTarget, names: readonly string[], w: World, dirs: readonly string[], kind: 'content' | 'name'): Promise<void> {
+    const folder = await this.folderAt(target, w, dirs);
+    if (folder === undefined && !this.made.includes(resolve(this.baseOf(target, w, dirs), this.pathOf(target.path, w)))) return;
+    const inside = `${target.path.replace(/[\\/]+$/, '')}/`;
+    for (const given of names) {
+      const source = this.pathOf(given, w).replace(/\/+$/, '');
+      const name = basename(source);
+      const whole = /^\.{0,2}$/.test(name);
+      if (!whole && !isDynamic(basename(given))) await this.check({ path: inside + name, kind, from: target.from ?? [] }, w, dirs);
+      if (!this.writes || !target.tree || folder === undefined || isDynamic(given)) continue;
+      const from = resolve(this.baseOf(target, w, dirs), source);
+      for (const path of await overlap(from, whole ? folder : join(folder, name))) {
+        await this.check({ path: inside + (whole ? '' : `${name}/`) + path, kind, from: target.from ?? [] }, w, dirs);
+      }
+    }
+  }
+
+  /** 書き込む道が、在るフォルダなら、その場所。 */
+  private async folderAt(target: WriteTarget, w: World, dirs: readonly string[]): Promise<string | undefined> {
+    const path = this.pathOf(target.path, w);
+    const at = isDynamic(target.path) || this.elsewhere(path) ? undefined : await landing(this.baseOf(target, w, dirs), path, true);
+    return at !== undefined && await isFolder(at) ? at : undefined;
   }
 
   /** 命令が package.json の scripts か、渡された命令を走らせるなら、その本文を、走る場所で読む。 */
@@ -445,8 +515,7 @@ class Walk {
     }
     const via = this.reading?.via ?? spelled(words.join(' '));
     for (const call of scriptCalls(tool, plain)) {
-      const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
-      if (at === undefined) continue;
+      const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd) ?? this.root;
       // package.json の場所は、リンクと短い名前を辿った本当の道で持つ。フォルダを指した語（`npm install ./`・`--filter ./packages/b`）を道にする基も、
       // 同じ綴りにそろえる（Windows の一時のフォルダは `RUNNER~1` のような短い名前で渡り、綴りのままでは同じ場所と読めなかった）
       const cwds = [await landing(at, '.', true) ?? at, ...(w.cwd === undefined ? [] : [here ?? w.cwd])];
@@ -623,7 +692,8 @@ class Walk {
   }
 
   /** 移った先。行き先を読めない（`cd -`・変数）なら undefined で、そのあとの相対の道は、作業場から見る。 */
-  private moved(w: World, word: string): string | undefined {
+  private moved(w: World, given: string): string | undefined {
+    const word = w.cwd === undefined ? given : withCwd(given, w.cwd);
     if (word === '-' || isDynamic(word) || (w.homeDir === undefined && hasHome(word))) return undefined;
     const to = this.pathOf(word, w);
     return isAbsolute(to) ? resolve(to) : w.cwd === undefined ? undefined : resolve(w.cwd, to);
@@ -667,7 +737,7 @@ class Walk {
       for (const h of heads) {
         const base = isAbsolute(h) ? h : join(w.cwd, h || '.');
         // 途中の区切りは、頭の点を書いたときだけ `.`・`..` にも当たる。最後の区切りの `..` は、消す命令も動かす命令も断る
-        const all = [...(last ? [] : ['.', '..']), ...await readdir(base).catch(() => [])]; // no-fake: ignore（読めないフォルダは、殻も広げられないので、綴りのまま読む）
+        const all = [...(last ? [] : ['.', '..']), ...await namesIn(base)];
         for (const n of all) if (next.length < MAX_NAMES && n.startsWith('.') === name.startsWith('.') && like.test(n)) next.push(last ? h + n : `${h}${n}/`);
       }
       heads = next;
@@ -689,10 +759,15 @@ class Walk {
   /** 書き込む道が作業場の外なら、`found` に入れる。集めるときは、中の道も `writes` に入れる。 */
   private async check(target: WriteTarget, w: World, dirs: readonly string[]): Promise<void> {
     if (this.found !== undefined || (!this.writes && target.path === UNKNOWN_WRITE) || SINK.test(spelled(target.path))) return;
-    const base = [...dirs, ...(target.from ?? [])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd) ?? this.root;
+    const base = this.baseOf(target, w, dirs);
     const path = this.pathOf(target.path, w);
     if (this.writes) await this.collect(this.writes, target, base, path);
     else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
+  }
+
+  /** 道を読み始める場所（`git -C`・`sudo -D` で移った先）。 */
+  private baseOf(target: WriteTarget, w: World, dirs: readonly string[]): string {
+    return [...dirs, ...(target.from ?? [])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd) ?? this.root;
   }
 
   private async collect(writes: Map<string, CommandWrite>, { path: given, kind }: WriteTarget, base: string, path: string): Promise<void> {
@@ -702,11 +777,22 @@ class Walk {
     const key = JSON.stringify([given, kind, base, path, script === undefined ? -1 : this.scripts.lastIndexOf(script)]);
     if (writes.has(key)) return;
     if (given === UNKNOWN_WRITE) { writes.set(key, { path: given, kind, script }); return; }
-    const at = this.elsewhere(path) ? undefined : await landing(base, path, kind !== 'name');
+    const at = this.elsewhere(path) ? undefined : await this.landed(base, path, kind !== 'name');
+    const link = at !== undefined && kind === 'name' && await isSymlink(at);
     writes.set(key, {
       path: script && !isAbsolute(said) ? join(script.dir, said) : said, kind, script,
-      ...(at === undefined ? {} : { place: toDisplayPath(this.realRoot, at), link: kind === 'name' && await isSymlink(at) }),
+      ...(at === undefined ? {} : { place: toDisplayPath(this.realRoot, at), link, same: !link && script === undefined && base === this.root }),
     });
+  }
+
+  /** `landing` と同じ場所。同じフォルダの名前を並べた命令で、フォルダを何度も辿らない。 */
+  private async landed(base: string, path: string, follow: boolean): Promise<string | undefined> {
+    const name = basename(path);
+    if (/^\.{0,2}$/.test(name) || !path.endsWith(name)) return landing(base, path, follow);
+    const key = JSON.stringify([base, dirname(path)]);
+    if (!this.folders.has(key)) this.folders.set(key, await landing(base, dirname(path), true));
+    const folder = this.folders.get(key);
+    return folder === undefined ? undefined : follow ? landing(folder, name, true) : join(folder, name);
   }
 
   /** 別の機械の道（`\\server\…`）か。辿ると相手につなぎに行くので、綴りだけで決める。 */
@@ -726,9 +812,31 @@ class Walk {
   }
 }
 
+/** フォルダの中の名前。読めないフォルダは、殻も広げられず、cp も写せないので、空と読む。 */
+const namesIn = (dir: string): Promise<string[]> => readdir(dir).catch(() => []); // no-fake: ignore（訳は上の行）
 const isFolder = (path: string): Promise<boolean> => stat(path).then((s) => s.isDirectory(), () => false);
 /** リンクそのものも「在る」と数える（消せるので）。 */
 const landingExists = async (path: string): Promise<boolean> => (await readdir(resolve(path, '..')).catch((): string[] => [])).includes(basename(path)) || stat(path).then(() => true, () => false);
+
+/** 道で走らせる命令（`./x`）の名前の全部。殻に文を渡しうる命令や、名前を変えてから走らせる形が在れば、読み切れないので undefined。 */
+function launchedBy(commands: ReadonlyArray<readonly string[]>): Set<string> | undefined {
+  const heads = commands.map(([head = '']) => head);
+  if (heads.some((h) => SHELLS.has(headOf(h)) || TEXT_RUNNERS.has(headOf(h)) || isDynamic(h) || hasGlob(h))) return undefined;
+  const names = heads.filter((h) => /[\\/]/.test(h)).map((h) => headOf(spelled(h)));
+  return names.length > 0 && heads.some((h) => ['cp', 'mv', 'ln', 'install'].includes(headOf(h))) ? undefined : new Set(names);
+}
+
+/** 写す元のフォルダと置く先のフォルダの、両方に在るファイル（置く先からの道）。 */
+async function overlap(from: string, to: string, prefix = '', left = { names: MAX_NAMES }): Promise<string[]> {
+  const there = new Set(await namesIn(to));
+  const out: string[] = [];
+  for (const name of await namesIn(from)) {
+    if (!there.has(name) || (left.names -= 1) < 0) continue;
+    if (await isFolder(join(from, name))) out.push(...await overlap(join(from, name), join(to, name), `${prefix}${name}/`, left));
+    else out.push(prefix + name);
+  }
+  return out;
+}
 
 /** 走ったので、本筋になる（起きないと分かっている方は、そのまま）。 */
 function real(w: World): World {

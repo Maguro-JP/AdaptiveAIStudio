@@ -60,7 +60,7 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
       'python3 -c "print(\\"<b></b>\\")"', 'node -e "require(\'fs\').writeFileSync(\'in.html\', \\"<ul><li>a</li></ul>\\")"',
       'git commit --allow-empty -qm "rename \\"a -> /b\\""', 'node -e "console.log(\\"a > /b\\")"',
       'echo "it\'s a -> /b"', 'echo \'say "x > /y"\'', 'echo "a > ../b"', 'echo a \\> /b', '[ "$a" \\> "$b" ]', '[[ "$a" > "/b" ]] && echo y',
-      'if [[ a > /b ]]; then echo y; fi', '(( a > /b )) && echo y', 'echo $(( 3 > /2 ))',
+      'if [[ a > /b ]]; then echo y; fi', 'echo $(( 3 > /2 ))',
       'awk \'$1 > 5 {print}\' data.txt', 'jq \'.a > 1\' x.json', 'sed -n \'s/<[^>]*>//gp\' in.html', 'grep -r "a>b" src',
       'git log --format="%h -> /x %s"', 'git commit -m "a -> /b (../c)"', 'git commit -m \'"a" > "/b"\'',
       'echo x # > /etc/passwd', 'echo "x$(echo ")" > /b)"', 'tee <<< "> /b"',
@@ -227,7 +227,7 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
       '[ -d sub ] && cd sub; touch ../o', 'npm run build && cd dist; touch ../o', 'npm test && cd sub; touch ../o', 'cd none || exit 1; touch ../o', '[ -d none ] && { cd none; touch ../o; }',
       '[ -d new ] || mkdir new; cd new; touch ../o', 'if [ -d sub ]; then cd sub; else cd ..; fi; touch ../o', 'case a in a) cd sub;; *) cd ..;; esac; touch ../o', 'case sub in x|(s*) cd ..;; esac; ls',
       'f() { cd sub; }; f; touch ../o', 'for i in 1 2; do (cd sub && touch ../o); done', '{ cd sub; }; touch ../o', 'if true\nthen cd sub\nfi\ntouch ../o',
-      'HOME=$PWD/sub; export HOME; echo x > ~/a', 'HOME=$PWD/sub git config --global a.b c', 'cd sub &\\\n& echo x > ../p',
+      'HOME=$PWD/sub; export HOME; echo x > ~/a', 'HOME=$PWD/sub git config --global a.b c', 'cd sub &\\\n& echo x > ../p', 'cd sub && cd "$PWD" && echo x > ../p',
     ]);
     await each('sh', root, true, ['HOME=..; cd; touch o', 'HOME=/tmp; echo x > ~/a']);
   });
@@ -237,6 +237,35 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
     assert.equal(await outsideWriteTarget('cd sub && echo x &> ../p', root, 'sh', 'dash'), '../p');
     assert.equal(await outsideWriteTarget('cd sub && echo x &> ../p', root, 'sh', 'bash'), undefined);
     for (const kind of ['dash', 'bash'] as const) assert.equal(await outsideWriteTarget('echo x &> ../p', root, 'sh', kind), '../p');
+  });
+
+  test('**命令の頭の `((` は、bash では計算、dash では入れ子の括弧（中の命令が走る）**', async () => {
+    const root = await workspace();
+    for (const command of ['(( a > /b )) && echo y', '((echo a; rm ../q ))', '((rm ../q; ls))', '((ls && mv ../q x))']) {
+      assert.notEqual(await outsideWriteTarget(command, root, 'sh', 'dash'), undefined, command);
+      assert.equal(await outsideWriteTarget(command, root, 'sh', 'bash'), undefined, command);
+    }
+    // 計算の中の置き換えは、どちらの殻でも走る
+    for (const kind of ['dash', 'bash'] as const) {
+      assert.equal(await outsideWriteTarget('(( $(rm ../q; echo 1) ))', root, 'sh', kind), '../q');
+      assert.equal(await outsideWriteTarget('echo $(( $(rm ../q; echo 1) ))', root, 'sh', kind), '../q');
+    }
+  });
+
+  test('**`${…}` の中の引用符で囲んだ `}` で閉じず、`$$` の後ろの `{` を変数と読まない。後ろの命令を呑み込まない**', async () => {
+    const root = await workspace();
+    const forms = ['${x:-"}"}', "${x:-'}'}", '"${x:-"}"}"', '${x:-{}', '${x:-{}}', '${x:-\\}}', '${x:-`echo }`}', '"${x#\'}\'}"', '$${x#'];
+    for (const kind of ['dash', 'bash'] as const) {
+      for (const form of forms) {
+        assert.equal(await outsideWriteTarget(`echo ${form}; rm ../q`, root, 'sh', kind), '../q', form);
+        assert.equal(await outsideWriteTarget(`echo ${form}; ls`, root, 'sh', kind), undefined, form);
+      }
+      assert.equal(await outsideWriteTarget('echo ${x:-$(rm ../q)}', root, 'sh', kind), '../q');
+      assert.equal(await outsideWriteTarget('echo $${x#; rm ../q; echo }', root, 'sh', kind), '../q');
+    }
+    // `"…"` の中の `'` は、dash ではただの字
+    assert.equal(await outsideWriteTarget('echo "${x:-\'}"; rm ../q; echo "\'}"', root, 'sh', 'dash'), '../q');
+    assert.equal(await outsideWriteTarget('echo "${x:-\'}"; rm ../q; echo "\'}"', root, 'sh', 'bash'), undefined);
   });
 
   test('`case` の選びの `)` で置き換えを終えない。区切りの語へ続く本文の行（`\\` で終わる行）で、本文を終えない', async () => {
@@ -709,6 +738,70 @@ describe('守っているファイルの決まりも、殻の読み方で読む�
     const root = await workspace();
     await guarded('sh', root, true, ['git stash push -um wip', 'git stash -um wip']);
     await guarded('sh', root, false, ['git stash push -um wip -- a']);
+  });
+
+  test('**在るフォルダの中へ置く形は、元の名前を付けた道で照らす**', async () => {
+    const root = await workspace();
+    for (const dir of ['backup/deep', 'out', 'deep']) await mkdir(join(root, dir), { recursive: true });
+    for (const file of ['.env', 'backup/.env', 'backup/a.txt', 'backup/deep/k.pem', 'deep/k.pem']) await writeFile(join(root, file), 'x');
+    await guarded('sh', root, true, [
+      'cp backup/.env .', 'cp -f backup/.env ./', 'cp -t . backup/.env', 'install backup/.env .', 'ln -sf backup/.env .', 'ln -s backup/.env', 'cd backup && cp .env ..', 'cp "$D/.env" .',
+      'cp -r backup/. .', 'mkdir n && cp backup/.env n', 'git mv backup/.env out',
+    ]);
+    await guarded('sh', root, true, ['git mv backup/.env out', 'mv backup/.env out'], ['out/.env']);
+    await guarded('sh', root, true, ['cp -r backup/deep .', 'cp -r backup/. .'], ['deep/k.pem']);
+    await guarded('sh', root, false, ['cp backup/a.txt .', 'cp -r backup/deep out', 'cp backup/.env none', 'cp backup/.env env.bak', 'cp -rT backup/deep out', 'git mv a b']);
+    await guarded('cmd', root, true, ['copy backup\\.env .', 'copy backup\\.env']);
+  });
+
+  test('在るフォルダを作り直す `mkdir -p` は止めず、守っている所に新しく作る形は止める', async () => {
+    const root = await workspace();
+    await mkdir(join(root, '.git', 'hooks'), { recursive: true });
+    await guarded('sh', root, false, ['mkdir -p .git/hooks'], ['**/.git/**']);
+    await guarded('sh', root, true, ['mkdir -p .git/new'], ['**/.git/**']);
+  });
+
+  test('sh: 行き先を読めない `cd` のあとの scripts も、書いてある道で照らす', async () => {
+    const root = await workspace();
+    await scripts(root, { bad: '(echo a > .e"n"v)', ok: 'ls' });
+    await guarded('sh', root, true, ['cd "$PWD" && npm run bad', 'cd $PWD && npm run bad', 'cd "$D" && npm run bad']);
+    await guarded('sh', root, false, ['cd "$PWD" && npm run ok', 'cd "$D" && npm run ok']);
+  });
+
+  test('sh: awk の `print > "道"` と、索引から書き出す git も止める', async () => {
+    const root = await workspace();
+    await guarded('sh', root, true, ['awk \'{print > ".env"}\' a', 'awk \'{ printf "%s", $1 >> ".env" }\' a', 'git checkout-index -f .env', 'git checkout-index --prefix=sub/ .env']);
+    await guarded('sh', root, false, ['awk \'$1 > ".env"\' a', 'awk \'{print $1}\' .env']);
+  });
+
+  test('**文書やコードを書くだけのヒアドキュメントは、後ろに npm test が在っても、命令として読まない**', async () => {
+    const root = await workspace();
+    const body = "<<'EOF'\ncp .env.example .env\nEOF\n";
+    await guarded('sh', root, false, [`cat > README.md ${body}npm test`, `cat > README.md ${body}npx prettier --check README.md`, `cat > a.test.ts ${body}npm test`]);
+    // 殻に渡す形・名前を変えて走らせる形・道で走らせる形と、殻の命令かもしれない名前のファイルは読む
+    await guarded('sh', root, true, [
+      `cat > x.md ${body}sh x.md`, `cat > x.md ${body}sh < x.md`, `cat > x.md ${body}cat x.md | sh`, `cat > x.md ${body}mv x.md y; ./y`, `cat > x.ts ${body}chmod +x x.ts; ./x.ts`,
+      `cat > run ${body}npm test`, `cat > date ${body}chmod +x date; ./date`,
+      `sh <<'E'\ncat > x.md ${body}E\nsh x.md`, `cat > run ${body}awk 'BEGIN { system("sh run") }'`,
+    ]);
+  });
+
+  test('**入れ子の括弧を並べた命令と、本文がコードのヒアドキュメントでも、判定を終える**', () => {
+    // 終えない読み方では、試験ごと止まる。別のプロセスで動かして、時間で打ち切る
+    const code = [
+      'const { protectedPaths, workspaceBoundary } = await import(process.argv[1]);',
+      'const nest = "( a || cd x; ".repeat(45) + "touch .env" + " )".repeat(45);',
+      'const ctx = { root: process.cwd(), history: [] };',
+      'const out = [];',
+      'for (const command of [nest, `cat > f <<"E"\\n${nest}\\nE\\nnpm test`]) {',
+      '  for (const rule of [protectedPaths(["**/.env"], { shell: "sh" }), workspaceBoundary]) out.push((await rule.pre({ name: "run_command", args: { command } }, ctx)).kind);',
+      '}',
+      'process.stdout.write(out.join(" "));',
+    ].join('\n');
+    const module = new URL('../src/harness/builtin-rules.ts', import.meta.url).href;
+    const r = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', code, module], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.error, undefined, `判定を終えない（${String(r.error)}）`);
+    assert.equal(r.stdout, 'deny allow deny allow', r.stderr);
   });
 
   test('**cmd: `&`・`^`・括弧・`if` の後ろでも止め、`"…"` の中の `>` は止めない**', async () => {

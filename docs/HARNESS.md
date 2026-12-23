@@ -70,7 +70,10 @@ dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、
 
 `protected-paths` も、同じ読み方で、作業場の中の書き込みも全部読む。道は、書いてある綴りと、実際に書かれる場所の両方で照らす。走らないと分かっている所
 （`false &&` の後ろ・`exit` の後ろ・呼ばれない関数の中）に書いてある書き込みも止める。ヒアドキュメントの本文は、殻のように、渡した文を走らせうる命令が
-同じ命令の中に在るとき（`sh <<EOF`・`cat <<EOF | sh`・書いたファイルを後ろで走らせる形）だけ、命令として読む。
+同じ命令の中に在るとき（`sh <<EOF`・`cat <<EOF | sh`・書いたファイルを後ろで走らせる形）だけ、命令として読む。`cat > README.md <<EOF` のように、
+殻の命令ではない名前のファイルに書くだけで、同じ命令の中で殻に渡していない本文は読まない。在るフォルダの中へ置く形（`cp backup/.env .`）は、元の名前を付けた道で
+照らし、`cp -r` は、置く先にも在るファイルを照らす。フォルダごと消す・動かす・戻す形（`mv keys k2`・`git checkout .`）の中身と、git の命令が自分で書く `.git` の中
+（`git config a.b c`・`git remote add`）は見ない。
 
 `workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
 `bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる

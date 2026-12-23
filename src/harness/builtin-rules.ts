@@ -53,7 +53,7 @@ export const workspaceBoundary: Rule = {
  * 守る道に当たるか。当たった型を返す（当たらなければ undefined）。綴りだけでなく、書いたときに当たる実体でも照らす
  * （Windows の `ENV~1` は `.env`、`g -> .git` の `g/config` は `.git/config`）。Windows は名前の末尾の点・空白と ADS を落としてから照らす。
  * AI の書き込み（下の規則）と画面の手書きで同じものを使う（画面の手書きが守りを通っていなかった）。
- * `link` は、道がリンクそのもの（先のファイルでは照らさない）。
+ * `link` は、道がリンクそのものか、もう辿ってある道（先のファイルでは照らさない）。
  */
 export async function matchProtected(
   root: string, path: string, patterns: readonly string[], opts: { nocase?: boolean; windows?: boolean; link?: boolean } = {},
@@ -99,7 +99,7 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
       if (call.name === 'run_command') {
         if (patterns.length === 0) return allow;
         const { writes, scripts } = await commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
-        for (const { path, kind, place, link, script } of writes) {
+        for (const { path, kind, place, same, link, script } of writes) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
           if (path === UNKNOWN_WRITE) {
             return deny(`${script ? `${ranBy(script)}書き換える先の読めない git の命令を使います。` : ''}`
@@ -111,7 +111,7 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
           const into = (p: string): string => (kind === 'into' ? `${p.replace(/[\\/]+$/, '')}/_` : p);
           const said = into(path);
           const at = place === undefined || place === normalize(ctx.root, path) ? undefined : into(place);
-          const seen = await matchProtected(ctx.root, said, patterns, opts);
+          const seen = await matchProtected(ctx.root, said, patterns, { ...opts, link: same });
           const hit = seen ?? (at === undefined ? undefined : await matchProtected(ctx.root, at, patterns, { ...opts, link }));
           if (hit) {
             const rel = normalize(ctx.root, seen === undefined ? at! : said);
