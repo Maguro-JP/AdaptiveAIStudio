@@ -168,6 +168,8 @@
 - 命令（run_command）の書き込み先は、動いている OS の殻の読み方で読む
 - package.json の scripts の本文も、命令として読んで照らす
 - 守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む
+- 配る形に無い物を読む試験は、配る形の中では訳を言って飛ばす（前の決まりのまま）
+- 設定のモデルの頁で、同じ一文を二度出さない
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14566,3 +14568,23 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 確かめ: 担当と別の役が、実際の dash と bash に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い 1 件と軽い 7 件。重い 1 件は `"$(…)"` の中で、直して試験に足した。軽い物は、帳簿の B-050 と B-051）
 - 触る場所: `src/harness/builtin-rules.ts`（protectedPaths）、`src/harness/command-boundary.ts`（commandWrites）、`src/harness/shell-words.ts`、`src/harness/command-writes.ts`、`test/command-boundary.test.ts`、`docs/HARNESS.md`
 - 確かめていないこと: Windows の実機の cmd.exe、macOS、`/bin/sh` が bash の機械
+- Windows（同じ日に書き足す）: Windows は、run_command に渡したコマンドを cmd.exe で走らせる（`src/agent/shell-exec.ts`）ので、cmd の読み方で読む。sh だけの書き方（`>|` と、`\"` の間の `>`）は、Windows では書き込みと読まない（前の正規表現の読み方は、どの OS でも止めていた）。この 2 つの形で cmd.exe が守っているファイルを書かないことは、Windows の CI で cmd.exe に流して見る（`test/guard-bypass-gaps.test.ts`。linux では飛ばす）。殻の読み方を使う規則の試験は、殻の種類を書く（書かない試験が、Windows の CI で落ちて分かった）。scripts の本文の道を断る文に出すときは、区切りを `/` に揃える
+
+## 2026-12-23 配る形に無い物を読む試験は、配る形の中では訳を言って飛ばす（前の決まりのまま）
+
+- 決めたこと: 作業場にしか無い物（`.github`・`.githooks`・`.gitattributes`・`installer`）を読む試験は、配る形（bundle）の中では、訳を言って飛ばす。配る形に入れる物（`scripts/bundle.mjs` の PAYLOAD）は増やさない。2026-09-16「配る形でも全部回す。作業場にしか無いものは、飛ばしてそう言う」と、2026-09-27 の「installer は bundle に入らない」を変えない
+- 理由: `npm run check:bundle` の試験の段が、配る形に無い `.github/workflows/ci.yml` と `installer/` を読む 16 件で落ちていた（帳簿の B-048）。飛ばす手を持たない試験を見つける検出（`test/source-only.test.ts`）は、ファイルのどこかに `skip:` の字が在れば通していて、この 16 件を見落としていた
+- 選ばなかった案: 試験が読むファイルを配る形に入れる（利用者の PC に、使わない CI の設定と installer の素材が入る。前の決まりと逆。最初の直しはこの形で、取り込まなかった）
+- 検出の作り: 作業場にしか無い物を開く試験は、試験の 2 つ目の引数が、作業場でないときに飛ばす手であることを見る。道を組む関数や、名前を付けた道を通す形も読む。`test/source-only.test.ts` と `test/bundle-target.test.ts` は、同じ読み方（`test/source-only.ts`）を使う
+- 確かめ: `npm run check:bundle` の試験の段は fail 0（直す前は fail 15）。作業場では、同じ 16 件が飛ばされずに通る
+- 触る場所: `test/source-only.ts`、`test/source-only.test.ts`、`test/bundle-target.test.ts`、`test/blocks-checks.test.ts` などの `*-checks` の試験、`test/icon.test.ts`
+- 確かめていないこと: Windows と macOS で組んだ配る形（自律の回での決定。前の決まりに合わせた）
+
+## 2026-12-23 設定のモデルの頁で、同じ一文を二度出さない
+
+- 決めたこと: 設定の「モデル」の頁の、コードの作業に使うモデルを選ぶ欄は、見えている名前を「使うモデル」にし、読み上げ用の名前（aria-label）に「コードの作業に使うモデル」を持たせる。取ってくるモデルの一覧の行は、コードの作業の段の 1 行を、説明の前に出す（「…・コードの作業: 測っていない・説明。）」の並び）
+- 理由: 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちていた（帳簿の B-052）。見出しと欄の名前が同じ文で、一覧の 6 行が、どれも同じ切れ端（「・コードの作業: 測っていない）」）で終わっていた
+- 選ばなかった案: sweep の判定を変える（同じ案内の重なりを見つけられなくなる）／見出しを変える（`docs/CODING.md` が、この見出しで案内している）／「測っていない」を出さない（測っていないことが見えなくなる）
+- 確かめ: sweep と同じ数え方の試験を `test/labels.test.ts` に足した（sweep はブラウザの在る所でしか回らない）
+- 触る場所: `src/ui/web/index.html`、`src/ui/web/app.js`（loadCatalog）、`test/labels.test.ts`
+- 確かめていないこと: Windows での表示、読み上げソフトでの読まれ方（自律の回での決定。利用者は言っていない）

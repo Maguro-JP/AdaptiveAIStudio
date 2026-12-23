@@ -610,16 +610,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-048 配る形の試験が、配る形に入っていない .github/workflows/ci.yml と installer/ を読んで 16 件落ち、npm run check:bundle が通らない（B-022 の直しの残り）
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:31
 - 知った所: long-dev 2026-12-23（B-033・B-034 を出す前の npm run check:bundle）
 - Issue: #294
 - 症状: scripts/bundle.mjs の PAYLOAD に .github と installer が無い。B-022 で checks を足したが、同じ形の残りを、検出の試験（test/bundle-target.test.ts）が見落としている。この日の差分は、落ちた試験にも scripts/bundle.mjs にも触れていない（git diff origin/main --stat で空）
 - 再現の手順: npm run check:bundle を回すと、tests 5483・pass 5424・fail 15 で終わる（not ok は 16 行）。ENOENT: dist/check-bundle/app/.github/workflows/ci.yml（10 件: blocks-checks・code-checks・github-checks・ideas-checks・large-checks・phone-checks の試験）と、dist/check-bundle/app/installer/ の ico・nsi・icon/256.png（6 件: icon.test.ts）
-- 直したコミット:
+- 直したコミット: ac4ee1f
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 14:57
 - 担当: B-048（Agent、opus）（2026-12-23 12:32）
+- 根拠: 2026-12-23、親が実行: node-llama-cpp と playwright-core を足した npm run check:bundle が終了コード 0（配る形の中の試験は tests 5507・pass 5448・fail 0・skipped 59、smoke は「通りました」、sweep は「見つかった不具合: なし」、最後に「配る形のまま通りました」）。直す前は、試験の段で fail 15。作業場では、同じ 16 件が飛ばされずに通る
 
 ## B-049 ツール（bun・pnpm）は読むのに規則が読めない package.json・package.json5・package.yaml・pnpm-workspace.yaml を、読めないまま通し、scripts を通して守っているファイルに書ける
 - 重さ: 重い
@@ -660,13 +661,77 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-052 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 13:42
 - 知った所: long-dev 2026-12-23（B-048 の担当が、playwright-core を足して npm run check:bundle を回した報告）
 - Issue: #299
 - 症状: 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
 - 再現の手順: node-llama-cpp と playwright-core の在る node_modules で npm run check:bundle を回すと、試験は fail 0 で、smoke は通り、sweep の「同じ案内を、二度出していない」の 1 件で終了コード 1 になる。「コードの作業に使うモデル」が 2 回（src/ui/web/index.html の 233 行の見出しと、239 行の欄の名前が同じ文）、「・コードの作業: 測っていない）」が 6 回（出所は調べていない）。親は再現していない（手元に playwright-core が無い）
+- 直したコミット: 7c10e9b
+- 修正版:
+- 直した日: 2026-12-23 14:57
+- 担当: B-052（Agent、opus）（2026-12-23 13:42）
+- 根拠: 2026-12-23、親が実行: node-llama-cpp と playwright-core を足した npm run check:bundle が終了コード 0（配る形の中の試験は tests 5507・pass 5448・fail 0・skipped 59、smoke は「通りました」、sweep は「見つかった不具合: なし」、最後に「配る形のまま通りました」）。直す前は、sweep の「同じ案内を、二度出していない」が 1 件（2 回と 6 回）で落ちた（担当の報告の写し）
+
+## B-053 node --run は、JSON として読めない package.json（末尾のカンマ・閉じていない形・同じ名前が 2 つ）からも scripts を読むのに、規則は読めないまま通し、scripts を通して守っているファイルに書ける
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:57
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #301
+- 症状: node --run は、JSON として読めない package.json（末尾のカンマ・閉じていない形・同じ名前が 2 つ）からも scripts を読むのに、規則は読めないまま通し、scripts を通して守っているファイルに書ける
+- 再現の手順: package.json を {"scripts":{"leak":"echo x > .env"},} にして、守っているファイルの決まりに node --run leak を渡すと通る。node v22.23.5 は .env を書く（末尾のカンマ 2 通り、閉じていない形、scripts が 2 つで先が書く形、scripts の中の名前が 2 つで先が書く形の 5 つで見た）
 - 直したコミット:
 - 修正版:
 - 直した日:
-- 担当: B-052（Agent、opus）（2026-12-23 13:42）
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+
+## B-054 根の package.json に workspaces が無くても、bun run --filter は下のフォルダの package.json の scripts を走らせるのに、規則は読まずに通す
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #302
+- 症状: 根の package.json に workspaces が無くても、bun run --filter は下のフォルダの package.json の scripts を走らせるのに、規則は読まずに通す
+- 再現の手順: 根の package.json を {"name":"r"}、p/a/package.json を {"name":"a","scripts":{"leak":"echo x > .env"}} にして、守っているファイルの決まりに bun run --filter "*" leak を渡すと通る。bun 1.4.4 は p/a/.env を書く（--filter a でも、根に package.json が無くても同じ。workspaces が在るときは、その並びだけを走らせる）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+
+## B-055 並びの型の照合（src/harness/glob.ts）が、「**/」を重ねた型で固まり、長い型では正規表現を作れずに例外を投げる
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #303
+- 症状: 並びの型の照合（src/harness/glob.ts）が、「**/」を重ねた型で固まり、長い型では正規表現を作れずに例外を投げる
+- 再現の手順: p/a/b/c/d/e の 6 段のフォルダと、packages: に「**/」を重ねた型を書いた pnpm-workspace.yaml を置いて、守っているファイルの決まりに pnpm -r run x を渡す。今の先頭で 20 個 19 ms・40 個 98 ms・50 個 244 ms（確かめ役の計測では 60 個 1.8 秒・100 個 33.9 秒）。「*a」を 5 万個並べた型では SyntaxError（Invalid regular expression）を投げる
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+
+## B-056 pnpm-workspace.yaml の packages: に項目を 17 万行並べると、規則の判定が 2 分たっても終わらない。規則の判定の途中の例外にも受けが無い（src/harness/harness.ts）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #304
+- 症状: pnpm-workspace.yaml の packages: に項目を 17 万行並べると、規則の判定が 2 分たっても終わらない。規則の判定の途中の例外にも受けが無い（src/harness/harness.ts）
+- 再現の手順: packages: の下に「 - a」を 170000 行書いた pnpm-workspace.yaml を置いて、守っているファイルの決まりに pnpm -r run x を渡すと、120 秒で終わらない（今の先頭）。B-049 の直しの途中の版では、同じ形で RangeError を投げる（確かめ役の報告の写し）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-057 package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（npm prune を掛けたら package-lock.json が書き換わった）
+- Issue: #305
+- 症状: package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
+- 再現の手順: npm prune --no-audit --no-fund のあと git diff -- package-lock.json を見ると、version が 0.13.0 から 0.14.1 に、@anthropic-ai/sdk が dependencies から optionalDependencies に変わる
+- 直したコミット:
+- 修正版:
+- 直した日:
