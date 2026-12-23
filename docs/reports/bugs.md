@@ -619,3 +619,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 担当: B-048（Agent、opus）（2026-12-23 12:32）
+
+## B-049 ツール（bun・pnpm）は読むのに規則が読めない package.json・package.json5・package.yaml・pnpm-workspace.yaml を、読めないまま通し、scripts を通して守っているファイルに書ける
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:21
+- 知った所: long-dev 2026-12-23（B-034 の直しを、実際の bun 1.4.4 と pnpm 10.28.0 に突き合わせた確かめ役の報告）
+- Issue: #296
+- 症状: 読めない形を「ツールもそこで止まる」と見て通している。直しの作り（自律の回での決定）: 読める形だけを読み、読めない形に当たったら、通さずに、訳を言って止める。package.yaml の - 値 の並びが、項目の数の 2 乗の時間になる所（2 万項目で約 4 秒）も、同じ直しで直す
+- 再現の手順: どれも、ツールは .env に書き、規則 protectedPaths(['**/.env']) は通す（確かめ役が実際に走らせた）。pnpm-workspace.yaml が packages: ["p/*"]（1 行の並び）か packages: # 注釈 のときの pnpm -r run leak ／ package.yaml の scripts: # 注釈・scripts: {leak: …}・値が次の行から始まる形・| # 注釈 ／ bun の package.json で、// の注釈が CR だけで終わる形・根の } の後ろに余り（{…},）・同じ名前が 2 つ在る形（bun は前の scripts を使う）・\x41 の逃がし ／ pnpm の package.json5 の、"…" の中の \' と生のタブ
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-049（Workflow、opus）（2026-12-23 13:21）
