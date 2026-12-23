@@ -12,13 +12,14 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { workspaceBoundary, protectedPaths, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
-import { scriptRuns } from '../src/harness/command-boundary.ts';
+import { commandWrites, type ScriptRun } from '../src/harness/command-boundary.ts';
 import { Harness } from '../src/harness/harness.ts';
 import { AuditLog } from '../src/harness/audit.ts';
 import { createRunCommandTool } from '../src/agent/tools/shell.ts';
 import type { ShellKind } from '../src/harness/shell-words.ts';
 import type { Rule } from '../src/harness/rules.ts';
 
+const scriptRuns = async (command: string, root: string): Promise<ScriptRun[]> => (await commandWrites(command, root)).scripts;
 const posix = (path: string): string => path.replaceAll('\\', '/');
 
 /** 命令ごとに、止めるか（`stop`）・止めないかを確かめる。 */
@@ -628,5 +629,94 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     await writeFile(join(root, 'package.yaml'), 'name: a\rscripts:\r  ok: echo ok\r  leak: echo x > .env\r');
     assert.match(await reason(guard, root, 'pnpm run leak') ?? '', /scripts（leak）が、守っているファイルに書き込みます: \.env/);
     assert.equal(await reason(guard, root, 'pnpm run ok'), undefined);
+  });
+});
+
+describe('守っているファイルの決まりも、殻の読み方で読む（帳簿の B-040）', () => {
+  /** 命令ごとに、守っているファイルの決まりが止めるか（`stop`）・止めないかを確かめる。 */
+  async function guarded(shell: ShellKind, root: string, stop: boolean, commands: readonly string[], patterns = ['**/.env']): Promise<void> {
+    const wrong: string[] = [];
+    for (const command of commands) {
+      const why = await reason(protectedPaths(patterns, { shell }), root, command);
+      if ((why !== undefined) !== stop) wrong.push(`${command}${why === undefined ? '' : `  → ${why}`}`);
+    }
+    assert.deepEqual(wrong, [], stop ? '通ってしまった' : '止めてしまった');
+  }
+  const writes = [
+    'echo x > ."e"nv', 'echo x > "."env', 'echo x > "sub"/../.env', '(echo a > .env)', 'true && (echo a > .env)', '{ echo a > .env; }', 'cp a ."e"nv', 'rm ".e"nv', 'mv .env x',
+    'sed -i s/a/b/ .env', 'echo x | tee .env', 'git archive -o .env HEAD', 'git checkout -- .env', 'cd sub && echo x > ../.env', 'cd sub && echo x > .env', 'f() { echo x > .env; }; f',
+    'if true; then echo x > .env; fi', 'for i in 1; do echo x > .env; done', 'echo x > .env # c', 'echo x > ../a; echo x > .env',
+  ];
+
+  test('**sh: 語の途中の引用符・括弧・構文の中・git の行き先でも、守っているファイルに書く命令は止める**', async () => {
+    const root = await workspace();
+    await guarded('sh', root, true, writes);
+    assert.equal(await reason(protectedPaths(['**/.env'], { shell: 'sh' }), root, '(echo a > ."e"nv)'), '.env は保護されています（**/.env）。命令を通しても書き換えられません。');
+    // 同じ形を、scripts の本文に書いた物
+    for (const body of writes) {
+      await scripts(root, { x: body });
+      const why = await reason(protectedPaths(['**/.env'], { shell: 'sh' }), root, 'npm run x');
+      assert.match(why ?? '', /^npm run x が走らせる scripts（x）が、守っているファイルに書き込みます: (sub\/|\.\.\/)?\.env（/, body);
+    }
+  });
+
+  test('**sh: 守っているファイルに書かない命令は止めない**', async () => {
+    const root = await workspace();
+    await scripts(root, { test: 'cat .env && echo "a > .env"' });
+    await guarded('sh', root, false, [
+      'echo "a > .env"', "echo 'x > .env'", "cat > notes.md <<'EOF'\necho x > .env\nEOF", 'echo x > .env.example', 'echo x > env', 'grep -r SECRET .env', 'cat .env | wc -l', 'git status',
+      'git diff -- .env', 'cp .env.example config.sample', 'npm test', 'ls > "$OUT"', 'echo x > sub/a.txt 2>/dev/null', 'node -e "console.log(\'> .env\')"', 'echo x # > .env',
+    ]);
+    // git が動かすリポジトリの場所は、書く道ではない
+    await guarded('sh', root, false, ['git --git-dir .git status', 'git --git-dir=.git --work-tree=. log'], ['**/.git']);
+  });
+
+  test('**sh: 殻に渡す・殻が走らせるヒアドキュメントの本文は、命令として読む**', async () => {
+    await guarded('sh', await workspace(), true, [
+      "sh <<'EOF'\n(echo x > .env)\nEOF", 'cat <<-EOF | sh\n\trm .env\n\tEOF', 'cat > s.sh <<EOF\nrm .env\nEOF\nsh s.sh', 'cat > s.sh <<EOF && ./s.sh\nrm .env\nEOF',
+    ]);
+  });
+
+  test('sh: 走らないと分かっている所に書いてある書き込みと、同じ名前の関数を通した書き込みも止める', async () => {
+    await guarded('sh', await workspace(), true, [
+      'false && echo x > .env', 'exit; echo x > .env', 'f() { echo x > .env; }', 'rm() { command rm "$@"; }; rm .env',
+    ]);
+  });
+
+  test('sh: 道は、`cd` で移った先から読んだ場所と、書いてある綴りの両方で照らす', async () => {
+    const root = await workspace();
+    await guarded('sh', root, true, ['cd sub && echo x > .env', 'cd sub && (echo x > .env)', 'mkdir -p sub/x && cd sub/x && cp a ../'], ['sub/.env', 'sub/_']);
+    await guarded('sh', root, true, ['cd sub && echo x > .env', 'cd "$D" && echo x > .env'], ['.env']);
+    await guarded('sh', root, false, ['cd sub && echo x > ../.env'], ['sub/.env']);
+    // scripts の本文の道は、行き先を読めない `cd` のあとでも、package.json の場所からの綴りで照らす
+    await scripts(join(root, 'sub'), { x: 'cd "$D" && echo x > .env' });
+    await guarded('sh', root, true, ['npm --prefix sub run x'], ['sub/.env']);
+    // 名前の型は、在る名前に広げてから照らす
+    await writeFile(join(root, '.env'), '');
+    await guarded('sh', root, true, ['rm .e*', 'cd sub && rm ../.e*']);
+  });
+
+  test('sh: リンクを通した書き込みは先のファイルで照らし、移った先でリンクだけを消す命令は止めない', { skip: process.platform === 'win32' }, async () => {
+    const root = await workspace();
+    await writeFile(join(root, '.env'), '');
+    await symlink('.env', join(root, 'l'));
+    await symlink('../.env', join(root, 'sub', 'k'));
+    await guarded('sh', root, true, ['echo x > l', 'cd sub && echo x > k']);
+    await guarded('sh', root, false, ['cd sub && rm k']);
+  });
+
+  test('sh: 道を渡さない `git stash` は、旗をまとめた形でも、書き換える先を確かめられないので止める', async () => {
+    const root = await workspace();
+    await guarded('sh', root, true, ['git stash push -um wip', 'git stash -um wip']);
+    await guarded('sh', root, false, ['git stash push -um wip -- a']);
+  });
+
+  test('**cmd: `&`・`^`・括弧・`if` の後ろでも止め、`"…"` の中の `>` は止めない**', async () => {
+    const root = await workspace();
+    await writeFile(join(root, 'a'), '');
+    await guarded('cmd', root, true, [
+      'echo x > .env & echo y', 'echo y & echo x > .env', 'echo x > ^.env', '(echo x > .env)', 'if exist a (echo x > .env)', 'if exist none (echo x > .env)', 'copy a sub\\.env', 'cd sub & del .env',
+    ]);
+    await guarded('cmd', root, false, ['echo "a > .env"', 'type .env', 'echo x > .env.example', 'echo x > a.txt 2>nul', 'copy .env.example b', 'if exist .env echo y']);
   });
 });

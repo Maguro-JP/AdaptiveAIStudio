@@ -20,7 +20,11 @@ interface Common {
   writes: string[];
   /** 語の中で走る命令（裸の `$( )`・バッククォート・`>( )`）。`"…"` の中のものは入れない（承認が訊く）。 */
   subs: Script[];
+  /** ヒアドキュメントの本文。命令ではないが、殻に渡せば（`sh <<EOF`）命令になる。 */
+  docs: Doc[];
 }
+/** 本文は、行の終わりの後ろで読む（読むまでは空）。 */
+interface Doc { text: string }
 
 export type Node = Common & (
   | { type: 'simple'; words: string[] }
@@ -104,6 +108,24 @@ export function globMatcher(pattern: string): RegExp {
   try { return new RegExp(`^${out}$`, 's'); } catch { return /$^/; }
 }
 
+/** 並びの中の命令の全部（入れ子と、呼ばれていない関数の中も）。 */
+export function* nodesOf(script: Script): Generator<Node> {
+  for (const { parts } of script) for (const { pipe } of parts) for (const node of pipe) yield* nodesIn(node);
+}
+function* nodesIn(node: Node): Generator<Node> {
+  yield node;
+  for (const sub of node.subs) yield* nodesOf(sub);
+  if (node.type === 'function') { yield* nodesIn(node.body); return; }
+  if (node.type === 'group' || node.type === 'loop') yield* nodesOf(node.body);
+  if (node.type === 'loop' && node.test) yield* nodesOf(node.test);
+  if (node.type !== 'if' && node.type !== 'case') return;
+  for (const arm of node.arms) {
+    if ('test' in arm) yield* nodesOf(arm.test);
+    yield* nodesOf(arm.body);
+  }
+  if (node.type === 'if' && node.otherwise) yield* nodesOf(node.otherwise);
+}
+
 /** 入れ子（`$( $( … ) )`・括弧・`if`）を読む深さの上限。これより深い所の括弧と予約語は、読み飛ばす。 */
 const MAX_DEPTH = 50;
 
@@ -121,7 +143,7 @@ const ends = (...words: string[]): ReadonlySet<string> => new Set(words);
 type Token =
   | { kind: 'word'; text: string; bare: boolean; subs: Script[] }
   /** `path` の無いものは、読むだけ・向け先。 */
-  | { kind: 'redirect'; path?: string; subs: Script[] }
+  | { kind: 'redirect'; path?: string; subs: Script[]; doc?: Doc }
   /** 繋ぎと括弧。空は、文字列の終わり。 */
   | { kind: 'op'; text: string; at: number };
 
@@ -194,7 +216,7 @@ abstract class Reader {
 class ShReader extends Reader {
   private readonly ampersand: AmpersandKind;
   private depth: number;
-  private bodies: Array<{ delimiter: string; tabs: boolean; quoted: boolean }> = [];
+  private bodies: Array<{ delimiter: string; tabs: boolean; quoted: boolean; doc: Doc }> = [];
   /** `[[ … ]]` の中。`>` は比べる演算子で、`&&`・`|`・括弧も命令の繋ぎではない。 */
   private test = false;
   /** `((` の閉じを探して見つからなかった回数（探すたびに終わりまで読むので、上限を置く）。 */
@@ -218,7 +240,7 @@ class ShReader extends Reader {
   }
 
   protected command(): Node {
-    const node = { writes: [] as string[], subs: [] as Script[] };
+    const node: Common = { writes: [], subs: [], docs: [] };
     // 深すぎる入れ子の始まりと、場所の違う予約語は、読み飛ばす
     for (;;) {
       const t = this.peek();
@@ -340,7 +362,9 @@ class ShReader extends Reader {
   private add(node: Common, t: Token): void {
     if (t.kind === 'op') return;
     node.subs.push(...t.subs);
-    if (t.kind === 'redirect' && t.path !== undefined) node.writes.push(t.path);
+    if (t.kind !== 'redirect') return;
+    if (t.path !== undefined) node.writes.push(t.path);
+    if (t.doc) node.docs.push(t.doc);
   }
 
   private simple(node: Common, words: string[]): Node {
@@ -438,16 +462,18 @@ class ShReader extends Reader {
     const inner = /^[<>]\(/.test(this.src.slice(this.i, this.i + 2));
     if (!inner && /^[\n;&|<>()]?$/.test(this.src[this.i] ?? '')) return { kind: 'redirect', subs: [] };
     const { text, bare, subs } = this.word();
-    if (expect === 'body') this.bodies.push({ delimiter: spelled(text), tabs, quoted: !bare });
+    const doc = expect === 'body' ? { text: '' } : undefined;
+    if (doc) this.bodies.push({ delimiter: spelled(text), tabs, quoted: !bare, doc });
     // `>&2`・`>&-` は向け先。`>&file` は、bash ではファイルに書く。`>( … )` は道ではない
     const writes = !inner && (expect === 'write' || (expect === 'dup' && !/^(\d+-?|-)$/.test(text)));
-    return { kind: 'redirect', subs, ...(writes ? { path: text } : {}) };
+    return { kind: 'redirect', subs, ...(writes ? { path: text } : {}), ...(doc ? { doc } : {}) };
   }
 
-  /** ヒアドキュメントの本文（区切りの語だけの行まで）を飛ばす。命令ではない。 */
+  /** ヒアドキュメントの本文（区切りの語だけの行まで）を、命令とは別に取っておく。 */
   private skipBodies(): void {
     const { src } = this;
-    for (const { delimiter, tabs, quoted } of this.bodies) {
+    for (const { delimiter, tabs, quoted, doc } of this.bodies) {
+      const lines: string[] = [];
       while (this.i < src.length) {
         let line = '';
         for (;;) {
@@ -458,8 +484,11 @@ class ShReader extends Reader {
           if (quoted || eol < 0 || !/(?:^|[^\\])(?:\\\\)*\\$/.test(line)) break;
           line = line.slice(0, -1);
         }
-        if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
+        if (tabs) line = line.replace(/^\t+/, '');
+        if (line === delimiter) break;
+        lines.push(line);
       }
+      doc.text = lines.join('\n');
     }
     this.bodies = [];
   }
@@ -620,7 +649,7 @@ class CmdReader extends Reader {
   /** 命令の頭か。`(` を括弧と読むのは、ここだけ（引数の中では、ただの文字）。 */
   private head = true;
 
-  private static common(): Common { return { writes: [], subs: [] }; }
+  private static common(): Common { return { writes: [], subs: [], docs: [] }; }
   private static step(node: Node): Script { return [{ parts: [{ op: '', negate: false, pipe: [node] }], background: false }]; }
 
   protected command(): Node {

@@ -1,6 +1,6 @@
 /**
- * 命令ごとの、書き込む先の読み方。作業場の外の決まり（`command-boundary.ts`）と、守るファイルの決まり・清掃員
- * （`builtin-rules.ts` の `commandWriteTargets`）が、別の分け方をした語の並びで、ここを使う。
+ * 命令ごとの、書き込む先の読み方。作業場の外の決まりと守るファイルの決まり（`command-boundary.ts`）、清掃員
+ * （`builtin-rules.ts` の `commandWriteTargets`）が、ここを使う。清掃員だけは、語の分け方が違う。
  */
 import { isAbsolute, join } from 'node:path';
 import { readFileSync } from 'node:fs';
@@ -11,14 +11,16 @@ import { COMMAND_HOME, spelled } from './shell-words.ts';
  *   - `content`: 中身を書く。道がリンクなら、書かれるのは先のファイル
  *   - `name`: 名前を作る・変える・消す。道がリンクなら、変わるのはリンクそのもの
  *   - `into`: 在るフォルダなら、その中へ置く
- * `from` は、道を読む前に移るフォルダ（`git -C`）。`only` は、片方の決まりだけが照らす道（守るファイルの決まりと清掃員が
- * 照らす道は、作業場の外の決まりに合わせて変えない）。
+ * `from` は、道を読む前に移るフォルダ（`git -C`）。`only` は、片方だけが照らす道（`protected` は守るファイルの決まりと清掃員、
+ * `boundary` は作業場の外の決まり）。守るファイルの決まりは、`boundary` の道も照らす（清掃員が照らす道は、変えない）。
+ * `repo` は、書く道ではなく、git が動かすリポジトリの場所（`git --git-dir .git status`）。守るファイルの決まりは照らさない。
  */
 export interface WriteTarget {
   path: string;
   kind: 'content' | 'name' | 'into';
   from?: string[];
   only?: 'protected' | 'boundary';
+  repo?: true;
 }
 
 const targets = (kind: WriteTarget['kind'], paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind }));
@@ -174,7 +176,7 @@ function gitWriteTargets(args: readonly string[], root?: string): WriteTarget[] 
     // 別のリポジトリを動かす形。外を指せば、何をする命令でも止める
     if (['-C', '--git-dir', '--work-tree'].includes(name)) {
       const path = given ?? args[i + 1] ?? '';
-      boundary.push({ path, kind: 'content', from: [...from] });
+      boundary.push({ path, kind: 'content', from: [...from], repo: true });
       if (name === '-C') from.push(path);
     }
     i += GIT_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
@@ -244,7 +246,7 @@ function gitTreeWrites(sub: string, rest: readonly string[], root?: string): Wri
     // `--` が無いと、一つ目の語はブランチか版か道（`git checkout .env` は道として戻す）。分からないので、一つ目の語も道として照らす（帳簿の B-013）
     return targets('name', dash >= 0 ? rest.slice(dash + 1) : plain);
   }
-  // 旗をまとめた形（`-um 文`）の文を道と読まないのは、作業場の外の決まりだけ（守るファイルの決まりは、読む道を減らさない）
+  // 旗をまとめた形（`-um 文`）の文を道と読まないのは、`boundary` の方だけ（清掃員が照らす道は、変えない）
   if (sub === 'stash') return split(targets('name', stashWriteTargets(rest)), targets('name', stashPaths(rest)));
   if (sub === 'apply') return targets('name', applyWriteTargets(rest, root));
   return [];
@@ -266,7 +268,9 @@ function stashWriteTargets(rest: readonly string[]): string[] {
 function stashPaths(rest: readonly string[]): string[] {
   const action = rest[0] !== undefined && !rest[0].startsWith('-') ? rest[0].toLowerCase() : '';
   if (action !== '' && action !== 'push') return [];
-  return options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
+  const paths = options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
+  // 道を渡さない形は、どのファイルも変える
+  return paths.length > 0 ? paths : [UNKNOWN_WRITE];
 }
 
 function applyWriteTargets(rest: readonly string[], root?: string): string[] {

@@ -68,6 +68,10 @@
 同じ命令の中で作ったリンクの先は読まない。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
 dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、まだ読まない（帳簿の B-045）。
 
+`protected-paths` も、同じ読み方で、作業場の中の書き込みも全部読む。道は、書いてある綴りと、実際に書かれる場所の両方で照らす。走らないと分かっている所
+（`false &&` の後ろ・`exit` の後ろ・呼ばれない関数の中）に書いてある書き込みも止める。ヒアドキュメントの本文は、殻のように、渡した文を走らせうる命令が
+同じ命令の中に在るとき（`sh <<EOF`・`cat <<EOF | sh`・書いたファイルを後ろで走らせる形）だけ、命令として読む。
+
 `workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
 `bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる
 scripts も読む。どの命令がどの scripts を走らせるかと、選択肢の読み方は、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を走らせて合わせた

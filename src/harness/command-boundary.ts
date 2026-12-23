@@ -1,5 +1,6 @@
 /**
- * 命令（run_command）が、作業場の外へ書くかを見る（規則 `workspace-boundary`。帳簿の B-033）。
+ * 命令（run_command）が、作業場の外へ書くかを見る（規則 `workspace-boundary`。帳簿の B-033）。守っているファイルの決まり
+ * （規則 `protected-paths`。帳簿の B-040）には、書き込む先の全部を渡す。
  *
  * 命令は走らせず、殻が進む順に、いまのフォルダと成否を追う。`npm run x` のように package.json の scripts を走らせる
  * 命令は、その本文も、package.json の場所で走る命令として読む（帳簿の B-034）。成否が分かるのは、`true`・`false`・`cd`・ファイルが在るかの
@@ -9,9 +10,9 @@ import { readdir, stat } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { landing, outsideRel } from '../agent/tools/paths.ts';
+import { isSymlink, landing, outsideRel, toDisplayPath } from '../agent/tools/paths.ts';
 import {
-  COMMAND_HOME, globMatcher, hasGlob, hasHome, isDynamic, readShell, spelled, withCwd, withHome,
+  COMMAND_HOME, globMatcher, hasGlob, hasHome, isDynamic, nodesOf, readShell, spelled, withCwd, withHome,
   type AmpersandKind, type Node, type Part, type Script, type ShellKind,
 } from './shell-words.ts';
 import { isAbsent } from './put-back.ts';
@@ -157,22 +158,45 @@ export async function outsideWrite(
   return unsure && { path: '', script: unsure };
 }
 
-/** 命令が走らせる package.json の scripts と、渡された命令の全部（守るファイルの決まりが、本文の書き込み先を照らす）。 */
-export async function scriptRuns(
-  command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
-): Promise<ScriptRun[]> {
-  const walk = new Walk(root, await landing(root, root, true) ?? root, shell, ampersand, true);
-  await walk.find(readShell(command, shell, ampersand));
-  return walk.scripts;
+/** 命令が書き込む 1 つの先。`path` は書いてある綴り（scripts の本文なら、作業場から読んだ道）。書き換える先を読めない git の命令は UNKNOWN_WRITE。 */
+export interface CommandWrite {
+  path: string;
+  kind: WriteTarget['kind'];
+  /** 実際に書かれる場所（作業場からの道）。決められなければ undefined。 */
+  place?: string;
+  /** `place` がリンクそのもの（消す・名前を変える形なので、変わるのは先のファイルではない）。 */
+  link?: boolean;
+  /** どの scripts の本文が書くか。直に書いた命令なら undefined。 */
+  script?: ScriptRun;
 }
+
+/**
+ * 命令が書き込む先の全部（作業場の中も外も）と、走らせる package.json の scripts・渡された命令の全部。
+ * 走らないと分かっている所（`false &&` の後ろ・`exit` の後ろ・呼ばれない関数の中）の書き込みも入れる。
+ */
+export async function commandWrites(
+  command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
+): Promise<{ writes: CommandWrite[]; scripts: ScriptRun[] }> {
+  const writes = new Map<string, CommandWrite>();
+  const walk = new Walk(root, await landing(root, root, true) ?? root, shell, ampersand, writes);
+  await walk.find(readShell(command, shell, ampersand));
+  return { writes: [...writes.values()], scripts: walk.scripts };
+}
+
+/** 渡した文字列やファイルを、命令として走らせることの無い命令。この他が在れば、ヒアドキュメントの本文も走りうると見る。 */
+const runsNothing = (head: string): boolean => MAKES_NO_FOLDER.has(head) || WRITERS.has(head) || ['cd', 'pushd', 'popd', 'break', 'continue'].includes(head);
 
 class Walk {
   private readonly root: string;
   private readonly realRoot: string;
   private readonly shell: ShellKind;
   private readonly ampersand: AmpersandKind;
-  /** 書き込む先を見ずに、走る scripts を集めるだけか（外への書き込みを見つけた所で終えると、残りの scripts を読まない）。 */
-  private readonly listing: boolean;
+  /** 書き込む先を全部集めるときの入れ物。無ければ、作業場の外への最初の書き込みを見つけた所で終える。 */
+  private readonly writes: Map<string, CommandWrite> | undefined;
+  /** 集めるときに、もう読んだ命令。 */
+  private readonly visited = new Set<Node>();
+  /** ヒアドキュメントの本文も、命令として読むか。 */
+  private readsDocs = false;
   /** 走る scripts と、いま読んでいる scripts と、もう読んだもの。 */
   readonly scripts: ScriptRun[] = [];
   reading: ScriptRun | undefined;
@@ -202,20 +226,32 @@ class Walk {
   private returns: World[] = [];
   private breaks: World[] = [];
 
-  constructor(root: string, realRoot: string, shell: ShellKind, ampersand: AmpersandKind, listing = false) {
+  constructor(root: string, realRoot: string, shell: ShellKind, ampersand: AmpersandKind, writes?: Map<string, CommandWrite>) {
     this.root = root;
     this.realRoot = realRoot;
     this.shell = shell;
     this.ampersand = ampersand;
-    this.listing = listing;
+    this.writes = writes;
   }
 
   async find(script: Script): Promise<string | undefined> {
     const start: World = { cwd: this.root, homeDir: homedir(), stack: [], ok: true };
-    await this.script(script, [start], 0);
+    await this.whole(script, [start], 0);
     // 命令としては呼ばれず、引数に名前が出た関数（`trap f EXIT`）は、走るものとして見る
     for (const [name, f] of [...this.functions]) if (!f.called && this.named.has(name)) await this.node(f.body, [start], 0);
     return this.found;
+  }
+
+  /** 1 つの命令の文字列（渡された命令・scripts の本文・ヒアドキュメントの本文も）の全部を走らせる。 */
+  private async whole(script: Script, worlds: World[], depth: number): Promise<World[]> {
+    const { readsDocs } = this;
+    const nodes = this.writes ? [...nodesOf(script)] : [];
+    this.readsDocs ||= nodes.some((n) => n.type === 'simple' && !runsNothing((unwrap(n.words).words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '')));
+    const after = await this.script(script, worlds, depth);
+    // 集めるときは、走らないので読まなかった所も、始めの場所で走るものとして読む
+    for (const n of nodes) if (!this.visited.has(n)) await this.node(n, worlds.map((w) => ghost(w, depth)), depth);
+    this.readsDocs = readsDocs;
+    return after;
   }
 
   /** 並びを走らせる。`depth` は、並びの入れ子の深さ。最後の命令の成否は、残したまま返す（`if` の条件が見る）。 */
@@ -275,7 +311,9 @@ class Walk {
       if (this.deep > 0) this.giveUp('走らせる命令が多すぎて、読み切れません');
       return worlds;
     }
+    this.visited.add(node);
     for (const sub of node.subs) await this.apart(worlds, (ws) => this.script(sub, ws, depth + 1));
+    if (this.readsDocs) for (const { text } of node.docs) await this.apart(worlds, (ws) => this.whole(readShell(text, this.shell, this.ampersand), ws, depth + 1));
     if (node.writes.length > 0) this.wrote = true;
     for (const path of node.writes) for (const w of worlds) await this.check({ path, kind: 'content' }, w, []);
     switch (node.type) {
@@ -346,6 +384,8 @@ class Walk {
     const f = this.functions.get(head);
     if (f) {
       f.called = true;
+      // 同じ名前の関数の中から、元の命令を呼ぶ形（`rm() { command rm "$@"; }`）は、渡した語に書く
+      if (this.writes && WRITERS.has(head)) await this.written(head, args, w, w.homeDir, dirs);
       if (this.calls >= MAX_CALLS) return [{ ...w, ok: true }];
       this.calls += 1;
       const { returns } = this;
@@ -366,18 +406,8 @@ class Walk {
       list.push({ ...w, ok: !/[1-9]/.test(args[0] ?? '') || head === 'break' || head === 'continue' });
       return [];
     }
-    if (WRITERS.has(head)) {
-      this.wrote ||= !w.ghost;
-      const expanded: string[] = [];
-      for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
-      for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
-        if (target.only === 'protected') continue;
-        await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
-        if (this.found !== undefined) return [];
-        if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
-      }
-      if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
-    }
+    if (WRITERS.has(head)) await this.written(head, args, w, home, dirs);
+    if (this.found !== undefined) return [];
     if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, homeDir: home }, dirs, depth);
     else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, homeDir: home }, dirs, depth);
     if (this.found !== undefined) return [];
@@ -386,6 +416,20 @@ class Walk {
     if (head === 'false') return outcomes(w, false, depth);
     if (head === 'test' || head === '[' || head === '[[') return outcomes(w, await this.test(head === 'test' ? args : args.slice(0, -1), w), depth);
     return outcomes(w, ASKS.has(head) ? 'either' : 'likely', depth);
+  }
+
+  /** 命令ごとの、書き込む先を見る。 */
+  private async written(head: string, args: readonly string[], w: World, home: string | undefined, dirs: readonly string[]): Promise<void> {
+    this.wrote ||= !w.ghost;
+    const expanded: string[] = [];
+    for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
+    for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
+      if (this.writes ? target.repo : target.only === 'protected') continue;
+      await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
+      if (this.found !== undefined) return;
+      if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
+    }
+    if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
   }
 
   /** 命令が package.json の scripts か、渡された命令を走らせるなら、その本文を、走る場所で読む。 */
@@ -454,7 +498,7 @@ class Walk {
     if (this.deep >= MAX_DEEP) { this.giveUp('scripts が、深く繋がりすぎています'); return; }
     Object.assign(this, { functions: new Map(), returns: [], breaks: [] });
     this.deep += 1;
-    await this.apart([{ ...w, cwd: cwd && resolve(this.root, dir), stack: [] }], (ws) => this.script(readShell(run.body, shell, this.ampersand), ws, depth + 1));
+    await this.apart([{ ...w, cwd: cwd && resolve(this.root, dir), stack: [] }], (ws) => this.whole(readShell(run.body, shell, this.ampersand), ws, depth + 1));
     this.deep -= 1;
     // 見つけたときは、どの scripts かを残す
     if (this.found === undefined) Object.assign(this, { reading, functions, returns, breaks });
@@ -642,17 +686,36 @@ class Walk {
     return sep === '/' && /^[A-Za-z]:/.test(slashed) ? `/${slashed}` : slashed;
   }
 
-  /** 書き込む道が作業場の外なら、`found` に入れる。 */
+  /** 書き込む道が作業場の外なら、`found` に入れる。集めるときは、中の道も `writes` に入れる。 */
   private async check(target: WriteTarget, w: World, dirs: readonly string[]): Promise<void> {
-    if (this.listing || this.found !== undefined || target.path === UNKNOWN_WRITE || SINK.test(spelled(target.path))) return;
+    if (this.found !== undefined || (!this.writes && target.path === UNKNOWN_WRITE) || SINK.test(spelled(target.path))) return;
     const base = [...dirs, ...(target.from ?? [])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd) ?? this.root;
     const path = this.pathOf(target.path, w);
-    if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
+    if (this.writes) await this.collect(this.writes, target, base, path);
+    else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
+  }
+
+  private async collect(writes: Map<string, CommandWrite>, { path: given, kind }: WriteTarget, base: string, path: string): Promise<void> {
+    if (given === '') return;
+    const script = this.reading;
+    const said = spelled(given);
+    const key = JSON.stringify([given, kind, base, path, script === undefined ? -1 : this.scripts.lastIndexOf(script)]);
+    if (writes.has(key)) return;
+    if (given === UNKNOWN_WRITE) { writes.set(key, { path: given, kind, script }); return; }
+    const at = this.elsewhere(path) ? undefined : await landing(base, path, kind !== 'name');
+    writes.set(key, {
+      path: script && !isAbsolute(said) ? join(script.dir, said) : said, kind, script,
+      ...(at === undefined ? {} : { place: toDisplayPath(this.realRoot, at), link: kind === 'name' && await isSymlink(at) }),
+    });
+  }
+
+  /** 別の機械の道（`\\server\…`）か。辿ると相手につなぎに行くので、綴りだけで決める。 */
+  private elsewhere(path: string): boolean {
+    return this.shell === 'cmd' && path.startsWith('//') && !/^[\\/]{2}/.test(this.root);
   }
 
   private async escapes(base: string, path: string, kind: WriteTarget['kind']): Promise<boolean> {
-    // 別の機械の道（`\\server\…`）は、辿ると相手につなぎに行くので、綴りだけで決める
-    if (this.shell === 'cmd' && path.startsWith('//') && !/^[\\/]{2}/.test(this.root)) return true;
+    if (this.elsewhere(path)) return true;
     const at = await landing(base, path, kind !== 'name');
     if (at === undefined) return true;
     const rel = relative(this.realRoot, at);
