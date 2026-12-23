@@ -833,7 +833,7 @@ describe('手元と GitHub を読むところから', () => {
         assert.equal(stuck(mine.cwd, hub).step, 'aligned');
       });
 
-      test('**先頭が 1 つに決まらないときと、GitHub を読めないときは、先頭を入れる場所と調べ方を言う。realign は、そのまま打っても止まる**', async () => {
+      test('**先頭が 1 つに決まらないときと、GitHub を読めないときは、realign に渡す先頭を人に選ばせず、普通のマージを言う**', async () => {
         const { mine, head, hub, obeyRealign } = await mergedAway('main.ts');
         const other = mine.git('commit-tree', '-p', 'origin/main~2', '-m', 'side', `${head}^{tree}`);
         mine.git('merge', '-q', '-s', 'ours', '--no-edit', other);
@@ -843,13 +843,17 @@ describe('手元と GitHub を読むところから', () => {
         };
         const next = stuck(mine.cwd, two);
         assert.equal(next.step, 'join_main');
-        assert.ok(next.command.endsWith("--merge --apply --merged-head '<マージした PR の先頭>'"), next.command);
-        assert.match(next.notes.join('\n'), /PR の画面に出る最後のコミット/);
+        // いちばん後の PR の先頭を渡させると、もう片方の PR で打ち消した変更が、止まらずに消える形が在る（帳簿の B-065）
+        assert.equal(next.command, 'git merge --no-ff --no-commit origin/main');
+        assert.match(next.notes.join('\n'), /1 つに決まらないので、realign には渡さず[^]*git diff HEAD/);
+        assert.doesNotMatch(`${next.command}\n${next.notes.join('\n')}`, /--merged-head/);
+        // realign は、読めない先頭を渡されても、何も変えずに止まる（前のまま）
         assert.throws(() => obeyRealign({ command: "node scripts/realign.mjs --merge --merged-head '<先頭>'" }), { reason: 'merged-head-unreadable' });
 
         const down = stuck(mine.cwd, () => { throw new Error('x'); });
         assert.equal(down.step, 'github_unreadable');
-        assert.match(down.notes.join('\n'), /--merged-head '<マージした PR の先頭>'[^]*PR の画面に出る最後のコミット/);
+        assert.match(down.notes.join('\n'), /realign には渡さず[^]*git merge --no-ff --no-commit origin\/main/);
+        assert.doesNotMatch(down.notes.join('\n'), /--merged-head/);
       });
 
       test('**先に載せ直してしまって、リモートに元のコミットが残る形は、履歴だけを繋げば普通の push で出せる**', async () => {

@@ -162,24 +162,29 @@ const NO_REWRITE = '書き換える push も、新しい名前のブランチの
 
 /**
  * 履歴を書き換えずに main を取り込むときに、`realign --merge` へ渡すマージ済みの先頭と、その説明。
- * realign は先頭を自分では探さないので、GitHub の記録から分かる物を渡す。分からなければ、入れる場所と調べ方を言う。
+ * realign は先頭を自分では探さないので、GitHub の記録から分かる物を渡す。1 つに決まらなければ undefined（realign には渡さない）。
  *
  * @param {{ same: boolean, head?: string | undefined }} at same は、HEAD と main のツリーが同じか（先頭が要らない）
- * @returns {{ args: string, notes: string[] }}
+ * @returns {{ args: string } | undefined}
  */
 function mergedHead({ same, head }) {
-  if (same) return { args: '', notes: [] };
-  if (head) return { args: ` --merged-head ${head}`, notes: [] };
-  return {
-    args: " --merged-head '<マージした PR の先頭>'",
-    notes: ['--merged-head には、いちばん後にマージした PR の画面に出る最後のコミットの sha を入れる'],
-  };
+  if (same) return { args: '' };
+  return head ? { args: ` --merged-head ${head}` } : undefined;
 }
+
+/**
+ * マージした PR の先頭が 1 つに決まらないとき（マージした PR が 2 本以上残っている、GitHub を読めない）の道。
+ * 先頭を人に選ばせて realign に渡すと、いちばん後の PR の先頭では、ほかの PR で打ち消した変更が、止まらずに消える形が在る（帳簿の B-065）。
+ */
+const PLAIN_MERGE = 'git merge --no-ff --no-commit origin/main';
+const PLAIN_NOTE = 'マージした PR の先頭が 1 つに決まらないので、realign には渡さず、普通のマージで取り込む。'
+  + 'コミットする前に git diff HEAD を読み、手元で打ち消した変更が戻っていれば、入れ直してから git commit --no-edit';
 
 /** 載せ直しを勧める所に添える、履歴を書き換えない道。 @param {Parameters<typeof mergedHead>[0]} at */
 function otherWay(at) {
-  const { args, notes } = mergedHead(at);
-  return [`${NO_REWRITE}、履歴を書き換えずに main を取り込む: npm run realign -- --merge --apply${args}`, ...notes].join('。');
+  const known = mergedHead(at);
+  if (!known) return `${NO_REWRITE}、${PLAIN_NOTE}: ${PLAIN_MERGE}`;
+  return `${NO_REWRITE}、履歴を書き換えずに main を取り込む: npm run realign -- --merge --apply${known.args}`;
 }
 
 /**
@@ -190,12 +195,13 @@ function otherWay(at) {
  * @returns {Next}
  */
 function joinMainStep(why, at) {
-  const { args, notes } = mergedHead(at);
+  const known = mergedHead(at);
+  if (!known) return { step: 'join_main', say: '履歴を書き換えずに、main を取り込む', notes: [why, PLAIN_NOTE], command: PLAIN_MERGE };
   return {
     step: 'join_main',
     say: '履歴を書き換えずに、main を取り込む',
-    notes: [why, '取り込むマージコミットを 1 つ置く。そのあとは普通の push で出せて、main との差分は、まだ入っていない変更だけになる', ...notes],
-    command: `node scripts/realign.mjs --merge --apply${args}`,
+    notes: [why, '取り込むマージコミットを 1 つ置く。そのあとは普通の push で出せて、main との差分は、まだ入っていない変更だけになる'],
+    command: `node scripts/realign.mjs --merge --apply${known.args}`,
   };
 }
 
