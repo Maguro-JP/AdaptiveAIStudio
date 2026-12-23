@@ -52,6 +52,25 @@ describe('スマホの画面の押す所', () => {
     // 高さの指定ごと消しても足りなくなる（summary と欄は、指定が無いと字の高さになる）
     for (const tag of ['button', 'summary', 'input', 'textarea']) assert.ok(tall.has(tag), `${tag} に ${LEAST}px 以上の min-height が無い`);
   });
+
+  // 承認の並びが縮まず、2 件同時に出ると、頁が縦にはみ出して送る欄が画面の外へ出ていた
+  test('承認が何件出ても、縮んでスクロールするのは承認の並びと中の文で、押す物は縮まない', async () => {
+    const css = (await readFile(fileURLToPath(new URL('../src/ui/web/phone.css', import.meta.url)), 'utf8')).replace(/\/\*[\s\S]*?\*\//g, '');
+    /** 先に書いた方から重ねた、そのセレクタの指定（@media の中は後ろに在り、狭い画面での上書きになる）。 */
+    const rule = (selector: string) => new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, names]) => names!.split(',').some((x) => x.trim() === selector))
+      .flatMap(([, , body]) => body!.split(';').map((x) => x.split(':').map((y) => y.trim())).filter((x) => x.length === 2) as [string, string][]));
+    const list = rule('.approvals');
+    assert.equal(list.get('overflow-y'), 'auto', '承認の並びがスクロールにならない');
+    assert.match(list.get('flex') ?? '0 1 auto', /^\d+ [1-9]/, '承認の並びが縮まない');
+    // 1 件の高さは並びの中に収める。収めないと、許可と拒否が並びの下に隠れる
+    assert.match(rule('.approval').get('max-height') ?? '', /100%/, '1 件が並びより高くなる');
+    assert.match(rule('.approval').get('display') ?? '', /flex|grid/, '中の文だけを縮める並べ方になっていない');
+    assert.equal(rule('.approval pre').get('min-height'), '0', '命令の文が縮まない');
+    assert.equal(rule('.approval pre').get('overflow'), 'auto', '縮んだ命令の文をスクロールできない');
+    assert.equal(rule('.approval .row').get('flex'), 'none', '許可と拒否が縮む');
+    assert.equal(rule('.approval strong').get('overflow-wrap'), 'anywhere', '長いパスが横にはみ出す');
+  });
 });
 
 describe('住所の見分け', () => {
