@@ -1294,6 +1294,8 @@ export const PANELS = {
   roster(body, ctx) {
     ctx.onState((s) => {
       body.replaceChildren();
+      // 設定に書いたのに読まなかった役職と、外した項目。黙ると、書いたのに居ない理由が分からない
+      for (const why of s.rolesDropped ?? []) body.append(el('div', 'warn', `設定の役職: ${why}`));
       const live = s.roles.filter((r) => !r.retired);
       body.append(rows(live, (r) => {
         const row = el('div', 'row');

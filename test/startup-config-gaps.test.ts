@@ -143,6 +143,42 @@ describe('手元の口', () => {
     assert.equal(r.config.candidates, undefined, `別の口に名前を付けた: ${JSON.stringify(r.config.candidates)}`);
     assert.deepEqual(touched, []);
   });
+  /*
+   * 端末の側（`readyLocalModel`）は速いメモリの計画を渡していなかったので、GPU の無い PC で、画面と違う小さい方を読んだ（B-027）。
+   * PC の側を固定する: 読む側は GPU を使わない、メモリは 4GB。大きさは一覧の値で渡し、大きいファイルは作らない
+   */
+  async function readOf(bigBytes: number, model?: string): Promise<string | undefined> {
+    const MB = 1024 ** 2;
+    const dir = await tempDir('aas-ready-b027-');
+    const sizes: Record<string, number> = { 'big.gguf': bigBytes, 'small.gguf': MB };
+    for (const name of Object.keys(sizes)) await writeFile(join(dir, name), 'GGUF');
+    const read: string[] = [];
+    const runtime = {
+      ...fakeInproc(),
+      list: async () => Object.entries(sizes).map(([ref, sizeBytes]) => ({ ref, sizeBytes })),
+      backend: async () => ({ gpu: false, vramBytes: 0 }),
+      ensureLoaded: async (ref: string) => { read.push(ref); return { baseUrl: 'http://x' }; },
+    } as unknown as LocalRuntime;
+    const { config } = await load('{}');
+    config.runtime = { ...config.runtime, kind: 'inproc', modelsDir: dir, ...(model ? { model } : {}) };
+    const before = process.env.AAS_TEST_RAM_BYTES;
+    process.env.AAS_TEST_RAM_BYTES = String(4096 * MB);
+    try {
+      const r = await readyLocalModel(config, runtime);
+      assert.equal(r.why, undefined);
+    } finally {
+      if (before === undefined) delete process.env.AAS_TEST_RAM_BYTES; else process.env.AAS_TEST_RAM_BYTES = before;
+    }
+    assert.equal(read.length, 1, `読んだのは 1 つのはず: ${read.join(',')}`);
+    return read[0];
+  }
+  test('B-027: 何も選んでいなければ、速いメモリに丸ごと入るいちばん大きいモデルを読む（画面と同じ）', async () => {
+    assert.equal(await readOf(4 * 1024 ** 2), 'big.gguf');
+  });
+  test('B-027: 速いメモリに入り切らない大きいモデルは読まず、指名したモデルはそのまま読む', async () => {
+    assert.equal(await readOf(3000 * 1024 ** 2), 'small.gguf');
+    assert.equal(await readOf(4 * 1024 ** 2, 'small.gguf'), 'small.gguf');
+  });
   test('**番号を選び直して呼び直したら、inproc の口の繋ぎ先もその番号になる**', async () => {
     const { config } = await load('{}');
     config.runtime!.basePort = 4999;

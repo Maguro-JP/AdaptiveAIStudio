@@ -4572,9 +4572,11 @@ export class UiServer {
     if (models.length === 0) return undefined;
     const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
     const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-    const picked = chooseModel(models, reportedRam(totalmem()), this.#candidateModel(models) ?? this.#opts.config.runtime?.model, {
+    const wanted = this.#candidateModel(models) ?? this.#opts.config.runtime?.model;
+    const picked = chooseModel(models, reportedRam(totalmem()), wanted, {
       hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
-      fast: await this.#fastRefs(models, backend),
+      // 名前の指定が在る（が手元に無い）ときは、`#readyToThink` と同じく速いメモリの計画を渡さない。渡すと、先読みと最初の送信で読むモデルがずれる
+      ...(wanted ? {} : { fast: await this.#fastRefs(models, backend) }),
     });
     return picked?.chosen.ref;
   }

@@ -8,7 +8,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { writeFile, mkdir, chmod } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
@@ -150,20 +150,34 @@ describe('doctor は「入っていない」と「壊れている」を分ける
 
 describe('doctor は、どれを読むかを、読む側の backend が分かってから言う', () => {
   /*
-   * nvidia-smi に見える GPU で決めていたので、CPU で読んでいるのに「GPU があるので
-   * 大きい方」と言い、その通りに大きい方を掴んで答えなかった（実機）。
-   * ここ（GPU の無い機械、または binary の無い CI）では、小さい方になる。
+   * 選び方は画面と同じ（DECISIONS 2026-11-28）。何も選んでいなければ、速いメモリ（VRAM と RAM）に丸ごと入るもののうち、
+   * いちばん大きいものを読む。doctor は速いメモリの計画を渡していなかったので、GPU の無い PC で、画面と違う小さい方の名前を出した（B-027）。
+   * PC の側を固定する: 検出の結果は GPU なし、メモリは渡した量
    */
-  test('GPU で読めないなら、載るもののうち小さい方', async () => {
+  const GB = 1024 ** 3;
+  async function modelLine(ram: number): Promise<string> {
     const { home, models, config } = await scratch();
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, 'machine.json'), JSON.stringify({
+      vramBytes: 0, ramBytes: totalmem(), ramBandwidthBytesPerSec: 40 * 1024 ** 3, vramBandwidthBytesPerSec: 0,
+      bandwidthEstimated: true, detectedAt: Date.now(),
+    }));
     await writeFile(join(models, 'big.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(4 * 1024 * 1024)]));
     await writeFile(join(models, 'small.gguf'), 'GGUF');
-    await writeFile(config, JSON.stringify({ runtime: { kind: 'inproc', modelsDir: models } }));
-    const text = await runDoctor({ AAS_HOME: home, AAS_CONFIG: config });
-    assert.match(text, /読むモデル\s+small\.gguf（GPU が無いので、載るもののうち小さい方/, text.slice(-1500));
+    await writeFile(config, JSON.stringify({ runtime: { kind: 'inproc', modelsDir: models, gpu: 'off' } }));
+    const text = await runDoctor({
+      AAS_HOME: home, AAS_CONFIG: config, AAS_TEST_RAM_BYTES: String(ram), AAS_TEST_VRAM_BYTES: '0',
+    });
     // 何で読むかは「モデルを読むもの」に出る。ライブラリが無い CI では「入っていません」、
     // win-x64 の binary だけ入れた release の組み立て（linux）では「この機械むけの binary がありません」。
     assert.match(text, /モデルを読むもの\s+node-llama-cpp。(GPU|CPU) で読みます|node-llama-cpp が入っていません|この機械むけの binary がありません/);
+    return /読むモデル\s+.*/.exec(text)?.[0] ?? `「読むモデル」の行が無い: ${text.slice(-1500)}`;
+  }
+  test('B-027: 速いメモリに丸ごと入るなら、GPU が無くても大きい方（画面と同じ）', async () => {
+    assert.match(await modelLine(4 * GB), /big\.gguf（この PC の速いメモリ（VRAM と RAM）に丸ごと入るもののうち、いちばん大きいもの/);
+  });
+  test('速いメモリに丸ごと入るものが無い PC（1GB）で、GPU で読めないなら、載るもののうち小さい方', async () => {
+    assert.match(await modelLine(1 * GB), /small\.gguf（GPU が無いので、載るもののうち小さい方/);
   });
 });
 
