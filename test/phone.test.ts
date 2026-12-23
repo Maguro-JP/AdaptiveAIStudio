@@ -14,9 +14,9 @@ const { DEFAULT_CONFIG } = await import('../src/config.ts');
 const { PhoneAccess, isPrivateAddress, isLoopback, canListenOn, lanAddresses, readCookie, FAILS_PER_ADDRESS, FAIL_WINDOW_MS, openWithoutToken } = await import('../src/ui/phone.ts');
 
 describe('スマホの画面の押す所', () => {
+  const LEAST = 48;
   // 決まりは phone.css の 1 行目の注釈（指で押す物は 48px 以上）。詳しいセレクタが、下地の button の 48px を小さく上書きしていた
   test('押す物の高さと幅に、48px に足りない指定が無い', async () => {
-    const LEAST = 48;
     const web = (name: string) => readFile(fileURLToPath(new URL(`../src/ui/web/${name}`, import.meta.url)), 'utf8');
     const [css, html, js] = await Promise.all([web('phone.css'), web('phone.html'), web('phone.js')]);
     // 押す物の名前: 要素の名前と、頁と台本が押す物に付ける class・id
@@ -53,23 +53,47 @@ describe('スマホの画面の押す所', () => {
     for (const tag of ['button', 'summary', 'input', 'textarea']) assert.ok(tall.has(tag), `${tag} に ${LEAST}px 以上の min-height が無い`);
   });
 
-  // 承認の並びが縮まず、2 件同時に出ると、頁が縦にはみ出して送る欄が画面の外へ出ていた
-  test('承認が何件出ても、縮んでスクロールするのは承認の並びと中の文で、押す物は縮まない', async () => {
+  // 承認の並びが縮まず、2 件同時に出ると、頁が縦にはみ出して送る欄が画面の外へ出ていた。
+  // 縮める向きだけを決めたら、横向きの低い画面で文が 0px まで縮み、読めないまま「許可」を押せた
+  test('承認が何件出ても並びの中でスクロールし、命令の文は 2 行、押す物は全部が残る', async () => {
     const css = (await readFile(fileURLToPath(new URL('../src/ui/web/phone.css', import.meta.url)), 'utf8')).replace(/\/\*[\s\S]*?\*\//g, '');
     /** 先に書いた方から重ねた、そのセレクタの指定（@media の中は後ろに在り、狭い画面での上書きになる）。 */
-    const rule = (selector: string) => new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    const rule = (selector: string, text = css) => new Map([...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
       .filter(([, names]) => names!.split(',').some((x) => x.trim() === selector))
       .flatMap(([, , body]) => body!.split(';').map((x) => x.split(':').map((y) => y.trim())).filter((x) => x.length === 2) as [string, string][]));
     const list = rule('.approvals');
     assert.equal(list.get('overflow-y'), 'auto', '承認の並びがスクロールにならない');
-    assert.match(list.get('flex') ?? '0 1 auto', /^\d+ [1-9]/, '承認の並びが縮まない');
     // 1 件の高さは並びの中に収める。収めないと、許可と拒否が並びの下に隠れる
     assert.match(rule('.approval').get('max-height') ?? '', /100%/, '1 件が並びより高くなる');
     assert.match(rule('.approval').get('display') ?? '', /flex|grid/, '中の文だけを縮める並べ方になっていない');
-    assert.equal(rule('.approval pre').get('min-height'), '0', '命令の文が縮まない');
     assert.equal(rule('.approval pre').get('overflow'), 'auto', '縮んだ命令の文をスクロールできない');
     assert.equal(rule('.approval .row').get('flex'), 'none', '許可と拒否が縮む');
     assert.equal(rule('.approval strong').get('overflow-wrap'), 'anywhere', '長いパスが横にはみ出す');
+
+    // 並びの高さの下限に、見出し・文の 2 行・押す物が入る。足りないと、低い画面で文が隠れたまま押せる
+    assert.equal(list.get('flex'), 'none', '承認の並びが、高さの下限より縮む');
+    const num = (value: string | undefined, unit: string) => Number(new RegExp(`(?:^|[(\\s])([\\d.]+)${unit}`).exec(value ?? '')?.[1]); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+    const at = css.indexOf('@media (max-height');
+    assert.ok(at > 0, '縦の短い画面の指定が無い');
+    const REM = 17;
+    const PRE = 0.85 * REM; // 文の字の大きさ
+    const TWO_LINES = 2 * 1.55 * PRE;
+    // 縁と余白: 札の上下の縁と余白 22px、札の下の余白 8px。文の上下の余白は、縦では 12px、低い画面では上だけの 6px
+    for (const [where, text, rest] of [['縦の画面', css.slice(0, at), 22 + 8 + 12 + LEAST], ['縦の短い画面', css, 22 + 8 + 6]] as const) {
+      const pre = num(rule('.approval pre', text).get('min-height'), 'em') * PRE;
+      assert.ok(pre >= TWO_LINES - 0.1, `${where}: 命令の文が 2 行より縮む`);
+      const head = num(rule('.approval strong', text).get('max-height'), 'em') * REM;
+      // 並びの高さは、横向きの中でもう一度上書きする。どの指定にも下限が要る
+      const heights = [...(text === css ? css.slice(at) : text).matchAll(/\.approvals\s*\{[^}]*?max-height:\s*([^;}]+)/g)].map(([, value]) => value!);
+      assert.ok(heights.length > 0, `${where}: 並びの高さの指定が無い`);
+      for (const height of heights) {
+        assert.match(height, /^max\([\d.]+rem,/, `${where}: 並びの高さに下限が無い`);
+        const floor = num(height, 'rem') * REM;
+        assert.ok(floor >= head + pre + rest, `${where}: 並びの高さの下限 ${floor}px に、見出し・文の 2 行・押す物が入らない`);
+      }
+    }
+    // 低い画面の行の高さを 0 まで縮める指定にすると、文の下限が札の外へはみ出す
+    assert.doesNotMatch(rule('.approval').get('grid-template') ?? '', /minmax\(0, 1fr\) \//, '文の行が 0 まで縮む');
   });
 });
 
