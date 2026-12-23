@@ -31,3 +31,11 @@ test('ポップアップは画面より高くならず、入らない候補は�
     assert.match(body, /overflow:\s*auto/, sel);
   }
 });
+
+test('ボタンから開くメニューは、押したボタンの矩形を渡して、重ならない所に開く（B-070）', () => {
+  const js = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/ui/web/blocks.js'), 'utf8');
+  const bodyOf = (name: string) => js.match(new RegExp(`\\nfunction ${name}\\([\\s\\S]*?\\n\\}\\n`))?.[0] ?? '';
+  assert.match(bodyOf('menu'), /const r = at\.getBoundingClientRect\(\);[\s\S]*putPopup\(m, r\.left, r\.bottom \+ 4, r\);/);
+  assert.match(bodyOf('putPopup'), /placePopup\([^;]*, avoid\);/);
+  assert.match(bodyOf('putPopup'), /maxHeight/);
+});

@@ -60,4 +60,4 @@ export function sampleHello(): Graph;
 export function sampleUmbrella(): Workflow;
 export function sampleCount(): Workflow;
 export const POPUP_MARGIN: number;
-export function placePopup(at: { left: number; top: number }, size: { width: number; height: number }, screen: { width: number; height: number }): { left: number; top: number };
+export function placePopup(at: { left: number; top: number }, size: { width: number; height: number }, screen: { width: number; height: number }, avoid?: { top: number; bottom: number }): { left: number; top: number; maxHeight?: number };

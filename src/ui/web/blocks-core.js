@@ -833,8 +833,19 @@ export const POPUP_MARGIN = 8;
 /**
  * ポップアップを開く左上。出したい所（at）から始めて、画面（screen）の下や右に入らない分だけ、上や左へずらす。
  * 画面より大きいポップアップは、左上の端に付ける（入らない分は、ポップアップの中をスクロールする）。
+ *
+ * 押したボタンの矩形（avoid）を渡すと、ボタンに重ねない。重ねると、ダブルクリックの 2 回目が候補に当たる。
+ * at はボタンの下の出したい所で、下に入らなければ、同じ間を空けて上に開く。どちらにも入らなければ、
+ * 広い方の側に開き、その側に収まる高さを maxHeight で返す。
  */
-export function placePopup(at, size, screen) {
+export function placePopup(at, size, screen, avoid) {
   const fit = (from, length, room) => Math.max(POPUP_MARGIN, Math.min(from, room - POPUP_MARGIN - length));
-  return { left: fit(at.left, size.width, screen.width), top: fit(at.top, size.height, screen.height) };
+  const left = fit(at.left, size.width, screen.width);
+  if (!avoid) return { left, top: fit(at.top, size.height, screen.height) };
+  const aboveEnd = avoid.top - (at.top - avoid.bottom);
+  const below = screen.height - POPUP_MARGIN - at.top;
+  const above = aboveEnd - POPUP_MARGIN;
+  if (size.height <= below) return { left, top: at.top };
+  if (size.height <= above) return { left, top: aboveEnd - size.height };
+  return below >= above ? { left, top: at.top, maxHeight: below } : { left, top: POPUP_MARGIN, maxHeight: above };
 }

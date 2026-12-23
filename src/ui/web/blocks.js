@@ -454,11 +454,12 @@ function wireStage() {
   });
 }
 
-/** ポップアップを、画面からはみ出さない所に置く。大きさを測るので、中身を入れて画面に出してから呼ぶ。 */
-function putPopup(box, left, top) {
-  const at = placePopup({ left, top }, box.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight });
+/** ポップアップを、画面からはみ出さない所に置く。大きさを測るので、中身を入れて画面に出してから呼ぶ。avoid は、重ねない矩形（押したボタン）。 */
+function putPopup(box, left, top, avoid) {
+  const at = placePopup({ left, top }, box.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, avoid);
   box.style.left = `${at.left}px`;
   box.style.top = `${at.top}px`;
+  if (at.maxHeight !== undefined) box.style.maxHeight = `${at.maxHeight}px`;
 }
 
 function openFinder(cx, cy) {
@@ -497,7 +498,7 @@ function menu(at, items) {
   const r = at.getBoundingClientRect();
   const m = el('div', { class: 'bk-menu', role: 'menu' }, items.map(([label, fn]) => el('button', { type: 'button', class: 'ghost', role: 'menuitem', onclick: () => { m.remove(); fn(); } }, label)));
   document.body.append(m);
-  putPopup(m, r.left, r.bottom + 4);
+  putPopup(m, r.left, r.bottom + 4, r);
 }
 
 function addMenu(at, list) {
