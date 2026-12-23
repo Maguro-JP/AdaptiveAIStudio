@@ -19,7 +19,7 @@ import { modelsDir, modelPath } from './home.ts';
 import type { LocalRuntime } from '../runtime/local-runtime.ts';
 import { chooseModel, looksLikeGguf, CHOICE_WHY } from '../runtime/inproc.ts';
 import { describePlacement, reportedRam } from '../runtime/placement.ts';
-import { planHere, refusalText } from '../runtime/placement-machine.ts';
+import { fastRefsHere, planHere, refusalText } from '../runtime/placement-machine.ts';
 
 /**
  * この中で読む口（inproc）。有効で、名前が inproc か、繋ぎ先が inproc の番号を向くものだけ。
@@ -107,9 +107,12 @@ export async function readyLocalModel(
   if (models.length === 0) return { config };
 
   const backend = await runtime.backend?.().catch(() => undefined);
-  const picked = chooseModel(models, reportedRam(totalmem()), config.runtime?.model, {
+  const wanted = config.runtime?.model;
+  const picked = chooseModel(models, reportedRam(totalmem()), wanted, {
     ...(backend ? { hasGpu: backend.gpu !== false } : {}),
     ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+    // 何も選んでいなければ、速いメモリに丸ごと入るもののうち、いちばん大きいもの（画面の `#readyToThink` と同じ）
+    ...(wanted ? {} : { fast: await fastRefsHere(config.runtime?.modelsDir ?? modelsDir(), models, backend) }),
   });
   if (!picked) return { config };
   const ref = picked.chosen.ref;

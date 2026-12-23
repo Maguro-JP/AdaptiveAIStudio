@@ -14,8 +14,10 @@
  */
 import { availableParallelism, totalmem } from 'node:os';
 import { readFile, stat, statfs } from 'node:fs/promises';
+import { modelPath } from '../core/home.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
+import { suitsHere } from './large-model.ts';
 import {
   DEFAULT_KV_CACHE_TYPE, describePlacement, kvCacheTypeFor, planPlacement, retryLadder, reportedRam,
   type LadderStep, type PlacementGpu, type PlacementMachine, type PlacementModel, type PlacementPlan, type PlacementWant,
@@ -171,6 +173,26 @@ export async function planHere(o: {
   });
   const { model, plan } = await planFile(o.path, o.ref, machine, o.want ?? {}, o.sizeBytes);
   return { model, plan, machine };
+}
+
+/**
+ * この PC の速いメモリ（VRAM と RAM）に丸ごと入るモデル。`chooseModel` の `fast` に渡す（DECISIONS 2026-11-28）。
+ * 画面の `#fastRefs` と同じ見方。画面の外で選ぶ所（端末、doctor、数え方）が使う。渡し忘れると、画面と違うモデルを選ぶ。
+ */
+export async function fastRefsHere(
+  modelsDir: string, models: readonly { ref: string; sizeBytes?: number }[], backend?: BackendLike,
+): Promise<Set<string>> {
+  const fast = new Set<string>();
+  for (const m of models) {
+    try {
+      const { plan } = await planHere({
+        modelsDir, ref: m.ref, path: modelPath(modelsDir, m.ref),
+        ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
+      });
+      if (suitsHere(plan.fit, plan.possible)) fast.add(m.ref);
+    } catch { /* 計画を立てられないものは、合うと言わない（画面と同じ） */ }
+  }
+  return fast;
 }
 
 /**

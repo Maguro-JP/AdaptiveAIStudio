@@ -11,12 +11,11 @@ import { join } from 'node:path';
 import { counterForGguf, type Counter } from '../agent/tokenizer.ts';
 import { readGguf } from '../runtime/gguf.ts';
 import { listGguf, chooseModel } from '../runtime/inproc.ts';
-import { suitsHere } from '../runtime/large-model.ts';
 import { MachineCache } from '../runtime/machine.ts';
 import { reportedRam } from '../runtime/placement.ts';
-import { planHere } from '../runtime/placement-machine.ts';
+import { fastRefsHere } from '../runtime/placement-machine.ts';
 import { totalmem } from 'node:os';
-import { modelsDir, modelPath, stateDir } from './home.ts';
+import { modelsDir, stateDir } from './home.ts';
 import type { AasConfig } from '../config.ts';
 
 export interface Counting {
@@ -83,20 +82,9 @@ async function pickForMachine(dir: string, found: Found, wanted: string | undefi
   const machine = await new MachineCache(join(stateDir(), 'machine.json')).get();
   const hasGpu = machine.gpuName !== undefined;
   const backend = hasGpu ? { gpu: machine.gpuName!, vramBytes: machine.vramBytes } : undefined;
-  const fast = new Set<string>();
   // 名前の指定が在る（が手元に無い）ときは、画面も速いメモリの計画を使わない
-  if (!wanted) {
-    for (const m of found) {
-      try {
-        const { plan } = await planHere({
-          modelsDir: dir, ref: m.ref, path: modelPath(dir, m.ref),
-          ...(m.sizeBytes !== undefined ? { sizeBytes: m.sizeBytes } : {}), ...(backend ? { backend } : {}),
-        });
-        if (suitsHere(plan.fit, plan.possible)) fast.add(m.ref);
-      } catch { /* 計画を立てられないものは、合うと言わない（画面と同じ） */ }
-    }
-  }
+  const fast = wanted ? undefined : await fastRefsHere(dir, found, backend);
   return chooseModel(found, reportedRam(totalmem()), wanted, {
-    hasGpu, ...(backend ? { vramBytes: backend.vramBytes } : {}), fast,
+    hasGpu, ...(backend ? { vramBytes: backend.vramBytes } : {}), ...(fast ? { fast } : {}),
   })?.chosen.ref;
 }
