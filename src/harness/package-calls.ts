@@ -28,8 +28,10 @@ export interface ScriptCall {
   up?: boolean;
   /** 走るパッケージを選ぶ。無ければ、いちばん近い package.json の物だけ。 */
   choose?: ((at: Workplace) => Package[]) | undefined;
-  /** 並びが書いていなくても、下のフォルダのパッケージを全部探すか（pnpm の `-r`・`--filter`）。 */
+  /** 並びが書いていなくても、下のフォルダのパッケージを全部探すか（pnpm の `-r`・`--filter`、bun の `run --filter`）。 */
   loose?: boolean;
+  /** 走らせるのが、この名前の scripts（と、その前と後ろ）だけなら、その名前。無ければツールは scripts を走らせない。 */
+  only?: string;
   picks?(pkg: Package, at: { cwds: string[]; member: boolean }): Pick[];
   /** scripts でなく、渡された命令を走らせる形（`npm exec -c '命令'`・`yarn exec 命令`）。 */
   inner?: { words: string[] } | { text: string };
@@ -243,7 +245,7 @@ function pnpmCalls(args: readonly string[]): ScriptCall[] {
     let like: RegExp | undefined;
     try { like = pattern === undefined ? undefined : new RegExp(pattern); } catch { /* ただの名前 */ }
     if (like && flags !== '') return [];
-    return near(({ scripts }) => (like ? Object.keys(scripts).filter((n) => like.test(n)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1))));
+    return near(({ scripts }) => (like ? Object.keys(scripts).filter((n) => like.test(n)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1)))).map((c) => (fallback ? { ...c, only: name } : c));
   }
   switch (given) {
     case 'install': case 'i': return installs(rest.length > 0 ? PNPM_INSTALL.slice(0, 1) : PNPM_INSTALL);
@@ -348,13 +350,18 @@ function bunCalls(args: readonly string[]): ScriptCall[] {
   if (after?.has('help', 'h')) return [];
   const dir = values('cwd').at(-1);
   const filters = values('filter', 'F');
-  const members = (at: Workplace): Package[] => (filters.length > 0 ? selectFiltered(at.listed ? at.members : [at.root], filters, at.cwds[0]!, 'bun') : at.members);
-  const base: ScriptCall = { tool: 'bun', dir, up: dir === undefined, ...(filters.length > 0 || has('workspaces') ? { choose: members } : {}) };
+  /** 並びの書いてある作業場が無ければ、`run` は、命令が走るフォルダと、その下のパッケージを全部見る（`--workspaces` は、その下だけ）。 */
+  const members = (at: Workplace): Package[] => {
+    if (filters.length === 0) return at.members;
+    const root = at.listed || (base.loose && at.root.dir !== at.cwds[0]) ? [] : [at.root];
+    return selectFiltered([...root, ...at.members], filters, at.cwds[0]!, 'bun');
+  };
+  const base: ScriptCall = { tool: 'bun', dir, up: dir === undefined, ...(filters.length > 0 || has('workspaces') ? { choose: members, loose: !own || sub === 'run' } : {}) };
   if (!own || sub === 'run') {
     const [name, ...given] = own ? rest : [sub, ...rest];
     if (!name) return [];
     if (has('parallel', 'sequential')) return [{ ...base, picks: ({ scripts }) => [name, ...given].flatMap((n) => matchingScripts(n, Object.keys(scripts))).flatMap((n) => named(scripts, n, [])) }];
-    return [{ ...base, picks: ({ scripts }) => named(scripts, name, given[0] === '--' ? given.slice(1) : given) }];
+    return [{ ...base, only: name, picks: ({ scripts }) => named(scripts, name, given[0] === '--' ? given.slice(1) : given) }];
   }
   const near = (picks: Pick[]): ScriptCall[] => (has('ignore-scripts') ? [] : [{ ...base, picks: () => picks }]);
   switch (sub) {

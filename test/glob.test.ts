@@ -8,6 +8,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { minimatch } from '../src/harness/glob.ts';
 
 /** 当たるべき組と、当たってはいけない組。 */
@@ -52,6 +53,18 @@ describe('保護パターンの照合', () => {
   }
   test('Windows の区切りでも同じに見る', () => {
     assert.equal(minimatch('.git\\config', '.git/**'), true);
+  });
+  test('**`**\/` や `*a` を重ねた型でも、照らし終える（帳簿の B-049）**', () => {
+    // 照らし終えない読み方では、試験ごと止まる。別のプロセスで動かして、時間で打ち切る
+    const code = [
+      'const { minimatch } = await import(process.argv[1]);',
+      'const path = "p/a/b/c/d/e/f/g/" + "a".repeat(60);',
+      'const got = ["**/".repeat(300) + "x", "**/".repeat(300) + "a*", "**/" + "*a".repeat(40) + "b", "**/" + "*a".repeat(40)].map((p) => minimatch(path, p));',
+      'process.stdout.write(JSON.stringify(got));',
+    ].join('\n');
+    const r = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', code, new URL('../src/harness/glob.ts', import.meta.url).href], { encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.error, undefined, `照らし終えない（${String(r.error)}）`);
+    assert.equal(r.stdout, '[false,true,false,true]');
   });
 });
 

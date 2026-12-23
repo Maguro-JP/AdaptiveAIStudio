@@ -17,7 +17,7 @@ import {
 } from './shell-words.ts';
 import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
-import { readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
+import { neverNames, readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
 import { COPIES, UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
@@ -110,8 +110,9 @@ export interface ScriptRun {
   /** 走る場所（作業場からの道。作業場の根なら空）と、本文（渡した語を後ろに足した物）。 */
   dir: string;
   body: string;
-  /** 本文を確かめられない訳。 */
+  /** 本文を確かめられない訳。`file` が真なら、読めないファイルが在るため。 */
   unsure?: string;
+  file?: boolean;
 }
 
 /** 殻の、ある時点の様子。成否が分かれると、様子も分かれる。 */
@@ -579,9 +580,10 @@ class Walk {
     this.scripts.push({ via: '', name: '', dir: '', ...run, body: '', unsure });
   }
 
-  /** 命令が使う `dir` のファイルを、ツールは読むのに、ここでは読めない。 */
-  private unreadable(why: string, dir: string, via: string): void {
-    this.giveUp(why, { via: this.reading?.via ?? via, name: this.reading?.name ?? '', dir: relative(this.realRoot, dir), body: '' });
+  /** 命令が使う `dir` のファイルを、ツールは読むのに、ここでは読めない。どのフォルダの物かが分かるように、作業場からの道で言う。 */
+  private unreadable({ file, unread }: { file: string; unread: string }, dir: string, via: string): void {
+    const from = [this.realRoot, this.root].map((root) => relative(root, file)).find((path) => !path.startsWith('..') && !isAbsolute(path));
+    this.giveUp(`${(from ?? file).split(sep).join('/')}${unread}`, { via: this.reading?.via ?? via, name: this.reading?.name ?? '', dir: relative(this.realRoot, dir), body: '', file: true });
   }
 
   /** 命令に渡した語を、殻が同じ語に読む綴りにする。 */
@@ -613,14 +615,17 @@ class Walk {
   }
 
   /** `dir` の package.json。作業場の外の物（リンクで外を指すものも）は読まない。 */
-  private async packageAt(dir: string, { tool, edit }: ScriptCall, via: string): Promise<Package | undefined> {
-    const key = JSON.stringify([dir, tool === 'pnpm' || tool === 'bun' ? tool : '']);
+  private async packageAt(dir: string, { tool, edit, inner, choose, only }: ScriptCall, via: string): Promise<Package | undefined> {
+    const key = JSON.stringify([dir, ['pnpm', 'bun', 'node'].includes(tool) ? tool : '']);
     if (!this.packages.has(key)) {
       const from = this.replaced.get(dir);
       let got = await this.escapes(dir, 'package.json', 'content') ? undefined : (from && await readPackage(dir, tool, from)) || await readPackage(dir, tool);
       if (got !== undefined && got !== 'stopped' && 'unread' in got) {
         // scripts を書き換えるだけの命令（`bun pm pkg set`）は、何も走らせない。後ろで走らせる所で止める
-        if (!edit) this.unreadable(got.unread, dir, via);
+        if (edit) { this.edited(() => this.added.set(dir, { ...this.added.get(dir), ...edit })); return undefined; }
+        // 渡された命令を走らせるだけか、その名前の scripts が在りえなければ、scripts は走らない
+        if (inner || (!choose && only !== undefined && !this.added.has(dir) && neverNames(got.text, only))) return { dir, name: undefined, scripts: {}, deps: [], workspaces: undefined, blind: true };
+        this.unreadable(got, dir, via);
         return undefined;
       }
       if (got === 'stopped') { this.broken.add(dir); got = undefined; }
@@ -645,21 +650,28 @@ class Walk {
     if (!call.choose) return near ? [{ ...near, member: false }] : [];
 
     let root = near;
-    let folders: string[] = [];
+    let folders: string[] | undefined = [];
     let listed = false;
+    // 渡された命令を走らせる場所を選べなければ、在るパッケージの全部で走ると見る
+    let every = false;
     for (const dir of parents.slice(near ? parents.indexOf(near.dir) : 0)) {
       // pnpm の並びは pnpm-workspace.yaml に在る。それの無い親のフォルダの package.json は、pnpm も見ない
       const patterns = await workspacePatterns(call.tool === 'pnpm' ? undefined : await this.packageAt(dir, call, via), dir, call.tool);
       if (!patterns) continue;
-      if ('unread' in patterns) { this.unreadable(patterns.unread, dir, via); break; }
+      every = 'unread' in patterns && call.inner !== undefined;
+      if ('unread' in patterns && !every) { this.unreadable(patterns, dir, via); break; }
+      const wanted = 'unread' in patterns ? ['**'] : patterns;
       const pkg = await this.packageAt(dir, call, via);
-      folders = await workspaceFolders(dir, patterns);
+      folders = await workspaceFolders(dir, wanted);
+      if (!folders) break;
       listed = !near || near.dir === dir || folders.includes(near.dir);
-      if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: patterns };
+      if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: wanted };
       else folders = [];
       break;
     }
-    if (!listed && call.loose) folders = await workspaceFolders(near?.dir ?? start, ['**']);
+    // bun は、命令が走るフォルダから下だけを見る
+    if (folders && !listed && call.loose) folders = await workspaceFolders(call.tool === 'bun' ? start : near?.dir ?? start, ['**']);
+    if (!folders) { this.giveUp('作業場のパッケージの並びが長すぎて、読み切れません', { via, name: '', dir: '', body: '', ...this.reading }); return []; }
     root ??= { dir: start, name: undefined, scripts: {}, deps: [], workspaces: undefined };
     const members: Package[] = [];
     for (const dir of folders) {
@@ -668,7 +680,9 @@ class Walk {
     }
     if (this.gaveUp) return [];
     const inside = near === undefined || near.dir === root.dir ? root : members.find((m) => m.dir === near.dir) ?? near;
-    return call.choose({ root, near: inside, members, cwds, listed }).map((pkg) => ({ ...pkg, member: pkg !== root && listed }));
+    every ||= call.inner !== undefined && [root, inside, ...members].some((pkg) => pkg.blind);
+    const chosen = every ? [...new Set([root, inside, ...members])] : call.choose({ root, near: inside, members, cwds, listed });
+    return chosen.map((pkg) => ({ ...pkg, member: pkg !== root && listed }));
   }
 
   /** `HOME=値` の後の利用者のフォルダ。値を読めなければ undefined。 */

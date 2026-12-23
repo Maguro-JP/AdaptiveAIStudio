@@ -85,8 +85,9 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
 - 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
 - 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
 - bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。ほかの形（YAML の `{…}`・`&a`・`*a`・行をまたぐ値・
-  字下げの無い `- 値`、`\x41` の逃がし、同じ名前の重なりなど）は、ツールは読むかもしれないので、ファイルの名前と行を言って止める（「package.yaml の 3 行目を読めません」）。
-  止めるのは、scripts を走らせる命令だけで、`pnpm ls` や `bun --version` は通す
+  `\x41` の逃がし、同じ名前の重なりなど）は、ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
+  止めるのは、scripts を走らせる命令だけで、`pnpm ls`・`bun --version`・`pnpm -r exec tsc` と、そのファイルに綴りの無い名前（`bun tsc`）は通す
+- `node --run` は、厳しい JSON でない package.json も読んで走らせるので、JSON として読めない物と、同じ名前の重なる物は、訳を言って止める
 - npm・yarn・pnpm の package.json が JSON として読めないときは、ツールもそこで止まるので、通す
 - 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える）は、訳を言って止める
 

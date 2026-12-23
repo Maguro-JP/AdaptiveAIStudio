@@ -686,7 +686,12 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       ['packages: ["packages/*"]\n', WRITES], ["packages: [x, 'packages/*',] # 注釈\n", WRITES], ['packages: # 注釈\n  - packages/*\n', WRITES], ['---\n"packages" :\n  # 注釈\n  - packages/* # 注釈\n', WRITES],
       // 読まない型（`{a,b}` など）は、当たりうるフォルダを広く見る
       ...['packages/{a,b}', '{packages,x}/*', 'packages/[ab]', 'packages/@(a|b)', 'x/../packages/*'].map((like) => [`packages:\n  - '${like}'\n`, WRITES] as const),
+      ["packages:\n- 'x'\n- packages/* # 注釈\ny: 1\n", WRITES], [`packages:\n${'  - a\n'.repeat(200_000)}  - packages/*\n`, WRITES], [`packages: [${'a,'.repeat(200_000)}packages/*]\n`, WRITES],
+      ['\uFEFF\uFEFFpackages:\n  - packages/*\n', 'BOM が 2 つあります'],
       ...([
+        ['packages:\n- x\n  - packages/*\n', 3], ['x: "\ny: "packages:\n  - packages/*\n', 1], ["x:\n- '\ny: 'packages:\n  - packages/*\n", 2], ['x: [\ny: 1]packages:\n  - packages/*\n', 1], ['x:\n  a: {\ny}packages:\n  - packages/*\n', 2], ['x: [\n]packages:\n  - packages/*\n', 2], ['x: "\n]"packages:\n  - packages/*\n', 2],
+        // 引用符の無い値の続きの行の `[` は、括弧ではない
+        ['x:\n  a: b\n   - [\n  z: "\n   ]\ny"packages:\n  - packages/*\n', 3], ["x:\n  'it''s': \"\ny\"packages:\n  - packages/*\n", 2], ['x:\n  {}: "\ny"packages:\n  - packages/*\n', 2],
         ['packages: [\n  "packages/*"\n  ]\n', 1], ['{"packages": ["packages/*"]}', 1], ['  packages:\n    - packages/*\n', 1], ['packages:\n  -\n    packages/*\n', 2], ['packages:\n  - "packages\\x2f*"\n', 2],
         ['packages: &p\n  - packages/*\n', 1], ['packages: !!seq\n  - packages/*\n', 1], ['packages:\n  - &p packages/*\n', 2], ['--- {packages: [packages/*]}\n', 1], ['x: 1\n---\npackages:\n  - packages/*\n', 2],
         ['%YAML 1.2\n---\npackages:\n  - packages/*\n', 1], ['packages:\n\t- packages/*\n', 2], ['packages:\n  - x\npackages:\n  - packages/*\n', 3], ['packages:\n  - x\n    - packages/*\n', 3], ['? packages\n: - packages/*\n', 1],
@@ -699,6 +704,8 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     assert.deepEqual(parseYaml('scripts:\n  x: |\n    a \n      b\n\n    c\n  y: >-\n    a\n    b\n')['scripts'], { x: 'a \n  b\n\nc', y: 'a b' });
     await told('package.yaml', 'pnpm run leak', [
       ['scripts: # 注釈\n  leak: echo x > .env\n', WRITES], ['scripts:\n  leak: | # 注釈\n    echo x > .env\n', WRITES], ['scripts:\n  leak: echo a\u00a0#b > .env\n', WRITES], ['a:\n  - 1\n"scripts":\n  \'leak\' : \'echo "it\'\'s" > .env\'\n', WRITES],
+      ['\uFEFF\uFEFFscripts:\n  leak: echo x > .env\n', 'BOM が 2 つあります'], ['x: "\ny: "scripts:\n  leak: echo x > .env\n', 'package.yaml の 1 行目を読めません'],
+      ['scripts:\n  .x: echo ok\n  leak: echo x > .env\n', WRITES],
       ['scripts:\n  leak: echo x > .env\n  leak: echo ok\n', '同じ名前が 2 つあります'],
       ...([
         ['scripts: {leak: echo x > .env}\n', 1], ['{"scripts": {"leak": "echo x > .env"}}', 1], ['scripts: &a\n  leak: echo x > .env\n', 1], ['a: &a\n  leak: echo x > .env\nscripts: *a\n', 3],
@@ -720,6 +727,12 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     ]);
     // 厳しい JSON だけを読むツールは、読めない package.json では何も走らせない
     await told('package.json', 'npm run leak', [[`{${body}} x`, undefined], [`{${body},}`, undefined], [`{"scripts":{},${body}}`, WRITES]]);
+    // node は、JSON.parse の読めない物も読み、同じ名前は先の方を使う
+    await told('package.json', 'node --run leak', [
+      [`{${body}}`, WRITES], [`{${body},}`, 'package.json が、JSON の形になっていません'], ['{"scripts":{"leak":"echo x > .env",}}', 'JSON の形になっていません'],
+      ...[`{${body}`, `{${body},"b":}`].map((text) => [text, 'package.json の 1 行目を読めません'] as const), [`{"a":nul,${body}}`, 'JSON の形になっていません'],
+      [`{${body},"scripts":{}}`, twice], ['{"scripts":{"leak":"echo x > .env","leak":"echo ok"}}', twice], ['{"scripts":{"leak":"echo ok"}}', undefined],
+    ]);
     await told('package.json5', 'pnpm run leak', [
       ["{scripts:{leak:\"echo \\'x\\' > .env\"}}", WRITES], ['{scripts:{leak:"echo\tx > .env"}}', WRITES], ['{scripts:{leak:"echo x \\\r> .env"}}', WRITES], ['{scripts:{leak:"echo x \\\r\n> .env"}}', WRITES], ['{scripts:{leak:"echo x \\\u2028> .env"}}', WRITES],
       ['{名:1,scripts:{leak:"echo x > .env"}}', 'package.json5 の 1 行目を読めません'], ['{scripts:{leak:"echo x > .en\\x76"}}', 'package.json5 の 1 行目を読めません'],
@@ -733,6 +746,9 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     for (const dir of ['', 'packages/a']) await writeFile(join(root, dir, 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', scripts: { build: 'echo ok', postinstall: 'echo ok' }, dependencies: { b: '^1' }, config: [1.5e3, null, true] }, null, 2));
     for (const text of [
       "packages:\n  - 'packages/*'\n  - \"!**/test/**\"\n", "# 注釈\npackages:\n  # 注釈\n  - packages/* # 注釈\n\ncatalog:\n  react: ^18.3.1\nonlyBuiltDependencies:\n  - '@swc/core'\nallowBuilds: { esbuild: true }\n",
+      // 並びの字下げは、無くてもよい。ほかの節の値は、行をまたいでもよい
+      "packages:\n- 'packages/*'\n# 注釈\n- 'p/*'\nonlyBuiltDependencies:\n- esbuild\n- sharp\n", "publicHoistPattern:\n- '*eslint*'\noverrides: {\n  'a': '1', # 注釈\n}\nonlyBuiltDependencies: [\n# 注釈\n  'esbuild',\n]\npackages:\n  - packages/*\n",
+      "packageExtensions:\n  a@1:\n    peerDependencies: {\n      b: '*'\n    }\nnote: |\n  \"a\n  [b\nlong: 'a\n  b'\npackages:\n  - packages/*\n",
       "nodeLinker: isolated\ncatalogs:\n  a:\n    'b@1>c': 2\nnote: |\n  a: b\n   - c\npackages: ['packages/*', \"apps/*\"]\n", '\uFEFFpackages:\r\n  - packages/*\r\n', 'catalog:\n  a: ^1\n',
     ]) {
       await writeFile(join(root, 'pnpm-workspace.yaml'), text);
@@ -741,7 +757,7 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     await writeFile(join(root, 'package.json'), '// 注釈\n{\n  "scripts": { "build": "echo ok", /* 注釈 */ },\n  "trustedDependencies": ["a",],\n}\n');
     assert.deepEqual(await stopped(['bun run build', 'bun install']), []);
     await rm(join(root, 'package.json'));
-    await writeFile(join(root, 'package.yaml'), "name: '@s/a'\nversion: 1.0.0\ndescription: >\n  long\n  text\nscripts:\n  build: tsc -p . && echo \"ok\" # 注釈\n  build:dev: 'echo ok'\n  z: >-\n    echo a\n    b\ndependencies:\n  '@a/b': workspace:*\n  7zip-bin: ^5\nengines: {node: '>=18'}\n");
+    await writeFile(join(root, 'package.yaml'), "name: '@s/a'\nversion: 1.0.0\ndescription: >\n  long\n  text\nscripts:\n  build: tsc -p . && echo \"ok\" # 注釈\n  build:dev: 'echo ok'\n  z: >-\n    echo a\n    b\ndependencies:\n  '@a/b': workspace:*\n  7zip-bin: ^5\nengines: {node: '>=18'}\nfiles:\n- dist\nworkspaces:\n- p/*\n");
     assert.deepEqual(await stopped(['pnpm run build', 'pnpm install']), []);
 
     // 読めないファイルが在っても、scripts を走らせない命令は通す
@@ -752,10 +768,61 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     await writeFile(join(root, 'package.json'), '{"scripts":{"x":1,"x":2}}');
     assert.deepEqual(await stopped(quiet), []);
     assert.equal((await stopped(['bun pm pkg set scripts.x="echo ok" && bun run x'])).length, 1);
+    // 渡された命令・ファイル・scripts に無い名前を走らせる形も、scripts は走らない
+    await writeFile(join(root, 'package.json'), '{"scripts":{"a":1,"a":2}} x');
+    assert.deepEqual(await stopped(['bun x.ts', 'bun run x.ts', 'bun ./x.ts', 'bun run ./x.ts', 'bun tsc', 'pnpm -r exec tsc']), []);
+    assert.equal((await stopped(['bun run a', 'bun install', 'pnpm -r run a', 'bun pm pkg set scripts.tsc="echo ok" && bun tsc'])).length, 4);
+    await rm(join(root, 'package.json'));
+    assert.deepEqual(await stopped(['pnpm tsc', 'pnpm -r exec tsc', 'pnpm --filter a exec tsc']), []);
+    // 走らせる場所を選べないので、渡された命令は、在るパッケージの全部で見る
+    await writeFile(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo x > .env' } }));
+    assert.match((await stopped(['pnpm -r exec npm run leak']))[0] ?? '', /scripts（leak）が、守っているファイルに書き込みます: packages\/a\/\.env/);
+    await writeFile(join(root, 'package.yaml'), 'scripts: {"\\x74sc": echo x > .env}');
+    assert.equal((await stopped(['pnpm tsc'])).length, 1);
+    await writeFile(join(root, 'package.json'), '{}');
     // 作業場でない親のフォルダの package.yaml は、pnpm も見ない
     await rm(join(root, 'package.json'));
     await rm(join(root, 'pnpm-workspace.yaml'));
     assert.deepEqual(await stopped(['cd packages/a && pnpm install']), []);
+  });
+
+  test('**どのフォルダのファイルを読めないかと、直し方を言う**', async () => {
+    const root = await workspace();
+    await mkdir(join(root, 'p', 'b'), { recursive: true });
+    await writeFile(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - p/*\n');
+    await writeFile(join(root, 'p', 'b', 'package.yaml'), '{name: b}');
+    assert.match(await reason(guard, root, 'pnpm -r run leak') ?? '', /確かめられません。p\/b\/package\.yaml の 1 行目を読めません。そのファイルの書き方を直すか、走らせたい命令を、直に書いてください。/);
+    // 名前も読めないので、渡された命令は、`--filter` が選ばなくても、そこで走ると見る
+    assert.match(await reason(protectedPaths(['p/b/.env']), root, 'pnpm --filter b exec sh -c "echo x > .env"') ?? '', /守っているファイルに書き込みます: p\/b\/\.env/);
+  });
+
+  test('**workspaces の書いていない所でも、bun の `--filter` は、下のフォルダの scripts を走らせる**', async () => {
+    const root = await workspace();
+    await mkdir(join(root, 'p', 'a', 'q'), { recursive: true });
+    const leak = JSON.stringify({ name: 'a', scripts: { leak: 'echo x > .env' } });
+    await writeFile(join(root, 'p', 'a', 'package.json'), leak);
+    const judged = async (command: string): Promise<boolean> => (await reason(guard, root, command))?.includes(WRITES) ?? false;
+    const runs = ['bun run --filter "*" leak', 'bun --filter a leak', 'bun run --filter ./p/a leak', 'bun run --workspaces leak', 'cd p && bun run --filter "*" leak'];
+    for (const text of [undefined, '{"name":"r"}']) {
+      if (text !== undefined) await writeFile(join(root, 'package.json'), text);
+      for (const command of runs) assert.equal(await judged(command), true, command);
+      assert.equal(await judged('bun run --filter b leak'), false);
+    }
+    // 命令が走るフォルダより上のパッケージと、`workspaces` の並びに無い物は、走らない
+    await writeFile(join(root, 'package.json'), leak);
+    assert.equal(await judged('cd p/a/q && bun run --filter "*" leak'), false);
+    assert.equal(await judged('bun run --filter "*" leak'), true);
+    await writeFile(join(root, 'package.json'), '{"name":"r"}');
+    assert.equal(await judged('cd sub && bun run --filter "*" leak'), false);
+    await writeFile(join(root, 'package.json'), '{"name":"r","workspaces":["q/*"]}');
+    assert.equal(await judged('bun run --filter "*" leak'), false);
+  });
+
+  test('並びが長すぎて、フォルダと照らし切れないときも、訳を言って止める', async () => {
+    const root = await workspace();
+    await Promise.all(Array.from({ length: 60 }, (_, i) => mkdir(join(root, `${i}-${'d'.repeat(100)}`))));
+    await writeFile(join(root, 'pnpm-workspace.yaml'), `packages:\n  - '${'*a'.repeat(30_000)}'\n`);
+    assert.match(await reason(guard, root, 'pnpm -r run leak') ?? '', /作業場のパッケージの並びが長すぎて、読み切れません/);
   });
 
   test('大きすぎる pnpm-workspace.yaml も、訳を言って止める', async () => {

@@ -21,7 +21,7 @@ import type { ToolCall } from '../providers/contract.ts';
 
 /** どの scripts の本文が当たったかを、断る文の頭に書く。 */
 const ranBy = (run: ScriptRun): string => `${run.via} が走らせる${run.name ? ` scripts（${chain(run.name)}）` : '命令'}が、`;
-const unsure = (run: ScriptRun): string => `${run.via} が走らせる scripts${run.name ? `（${chain(run.name)}）` : ''} の書き込み先を、確かめられません。${run.unsure}。走らせたい命令を、直に書いてください。`;
+const unsure = (run: ScriptRun): string => `${run.via} が走らせる scripts${run.name ? `（${chain(run.name)}）` : ''} の書き込み先を、確かめられません。${run.unsure}。${run.file ? 'そのファイルの書き方を直すか、' : ''}走らせたい命令を、直に書いてください。`;
 /** 長い繋がりは、頭と終わりだけを出す。 */
 const chain = (name: string): string => name.replace(/^((?:.+? → ){3}).+((?: → .+?){2})$/, (whole, head: string, tail: string) => (whole.split(' → ').length > 7 ? `${head}…${tail}` : whole));
 

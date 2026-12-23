@@ -5,8 +5,8 @@
  */
 import { realpathSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { basename, join, posix, relative, resolve, sep } from 'node:path';
-import { minimatch } from './glob.ts';
+import { join, posix, relative, resolve, sep } from 'node:path';
+import { matcher, minimatch } from './glob.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 
 export type Scripts = Record<string, unknown>;
@@ -18,6 +18,8 @@ export interface Package {
   scripts: Scripts;
   deps: string[];
   workspaces: string[] | undefined;
+  /** package.json は在るが、読めない（渡された命令を走らせるだけなら、場所だけを使う）。 */
+  blind?: true;
 }
 
 type Json = Record<string, unknown>;
@@ -38,11 +40,13 @@ function packageOf(dir: string, data: Json): Package {
 
 const parseJson = (text: string): Json => record(JSON.parse(text.replace(/^\uFEFF/, '')));
 
-/** ツールは読むかもしれないのに、ここの読み手が知らない形。`line` は 1 から数える。 */
+/** ツールは読むかもしれないのに、ここの読み手が知らない形。`line` は 1 から数える（行を言えなければ 0）。 */
 class UnknownForm extends SyntaxError {
   readonly line: number;
-  readonly why: string;
-  constructor(line: number, why = '') { super(`${line} 行目を読めません`); this.line = line; this.why = why; }
+  constructor(line: number, why = '') {
+    super(line > 0 ? ` の ${line} 行目を読めません${why && `（${why}）`}` : ` ${why}`);
+    this.line = line;
+  }
 }
 
 /** 使う名前。同じ名前が 2 つ在るときにどちらを使うかは、ツールごとに違う（bun は、根の scripts は先の方、scripts の中は後ろの方）。 */
@@ -137,6 +141,15 @@ export function parseLoose(text: string): Json {
   return record(value(0, false));
 }
 
+/**
+ * `node --run` の読み方。node は、要る所だけを読むので、厳しい JSON でない物（末尾のカンマ・閉じていない物）も走らせ、同じ名前は先の方を使う
+ * （`JSON.parse` は後ろの方）。
+ */
+function parseNode(text: string): Json {
+  parseLoose(text);
+  try { return parseJson(text); } catch { throw new UnknownForm(0, 'が、JSON の形になっていません'); }
+}
+
 /** YAML の空白は、空白とタブだけ（NBSP は、語の中の字）。端の空白を、戻らずに外す。 */
 function trimBlank(text: string): string {
   let from = 0;
@@ -153,7 +166,7 @@ const COLON = /:(?:[ \t]|$)/;
 /** 引用符の無い語として読まない始まり（`{`・`&`・`*`・`<<`・`?`・`!` など）。 */
 const NOT_PLAIN = /^(?:[[\]{},#&*!|>'"%@`?]|<<|[-:](?:[ \t]|$))/;
 /** 引用符の無い名前にしない語。数・真偽・日付は、YAML が別の綴りの名前にする（`0x10` は `16`）。 */
-const NOT_NAME = /^(?:[-:.+=<~]|(?:true|false|null)$|(?!(?:0|[1-9]\d{0,14})$)(?:0x[\da-f_]+|\d[\d_.:+eobtz \t-]*)$)/i;
+const NOT_NAME = /^(?:[-:+=<~]|\.(?:[\d_.]|inf$|nan$)|(?:true|false|null)$|(?!(?:0|[1-9]\d{0,14})$)(?:0x[\da-f_]+|\d[\d_.:+eobtz \t-]*)$)/i;
 
 /** `at` から始まる引用符つきの語と、その後ろの場所。行の中で閉じないか、JSON に無い逃がしが在れば undefined。 */
 function quotedYaml(text: string, at = 0): [value: string, end: number] | undefined {
@@ -228,7 +241,8 @@ const WORKSPACE_YAML: Sections = { packages: 'list' };
  * YAML から、`sections` の節だけを読む（package.yaml と pnpm-workspace.yaml）。
  *
  * 知っている形だけを受け、ほかの形に当たったら投げる。形に当たらない行を飛ばしていたときは、pnpm が読む scripts を読まずに通した
- * （帳簿の B-049）。使わない節の中身は、字下げの続く限り読み飛ばす。
+ * （帳簿の B-049）。使わない節の中身は、字下げの続く限り（値の無い名前の下なら、字下げの無い `- 値` も）読み飛ばす。飛ばす間も、引用符と
+ * 括弧がどの行で閉じるかは追う（行をまたいで閉じた後ろの名前を、見落とさないため）。
  */
 export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json {
   // YAML の行の区切りは、LF・CRLF・CR のどれでもよい
@@ -260,6 +274,96 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
     if (body.some((line) => line === '' || line[0] === ' ' || line[0] === '\t')) { i = start; unknown(); }
     return body.join(' ');
   };
+  /** `at` から始まる `"…"`・`'…'`・`[…]`・`{…}` を飛ばして、その後ろの場所を返す。`across` のときだけ、行をまたぐ（`i` も進む）。 */
+  const enclosed = (from: number, across: boolean): number => {
+    const open: string[] = [];
+    let at = from;
+    let last: 'none' | 'plain' | 'closed' = 'none';
+    /** 次の行へ。字下げの無い行は、閉じる括弧で始まる物だけを受ける。 */
+    const turn = (flow: boolean): void => {
+      const line = lines[i + 1];
+      if (!across || line === undefined || (/^[^ \t\]}]/.test(line) && !(flow && line[0] === '#'))) unknown();
+      i += 1;
+      at = 0;
+    };
+    for (;;) {
+      const c = lines[i]![at];
+      if (c === undefined || c === '#') turn(true);
+      else if (c === ' ' || c === '\t') at += 1;
+      else if (c === '"' || c === "'") {
+        if (last !== 'none') unknown();
+        for (at += 1; ; ) {
+          const line = lines[i]!;
+          if (at >= line.length) turn(false);
+          else if (line[at] === c && !(c === "'" && line[at + 1] === c)) break;
+          else at += line[at] === c || (c === '"' && line[at] === '\\') ? 2 : 1;
+        }
+        at += 1;
+        last = 'closed';
+      } else if (c === '[' || c === '{') {
+        if (last !== 'none') unknown();
+        open.push(c === '[' ? ']' : '}');
+        at += 1;
+      } else if (c === ']' || c === '}') {
+        if (open.pop() !== c) unknown();
+        at += 1;
+        last = 'closed';
+      } else if (c === ',' || (c === ':' && (last === 'closed' || (last === 'plain' && /^:(?:[ \t,[\]{}]|$)/.test(lines[i]!.slice(at, at + 2)))))) {
+        at += 1;
+        last = 'none';
+      } else {
+        if (last !== 'none' || /[&*!|>%@`?:]/.test(c)) unknown();
+        const line = lines[i]!;
+        while (at < line.length && !/[,[\]{}]/.test(line[at]!) && !/^(?::(?:[ \t,[\]{}]|$)|[ \t]#)/.test(line.slice(at, at + 2))) at += 1;
+        last = 'plain';
+      }
+      if (open.length === 0) return at;
+    }
+  };
+  /**
+   * 使わない節の 1 行を飛ばす。`|` と `>` の本文と、名前の後ろの、行をまたぐ引用符と括弧は、その終わりまで飛ばす。名前の無い所
+   * （引用符の無い値の続きの行かもしれない）で始まって、その行で閉じない物は、読めない。
+   */
+  const pass = (from: number): void => {
+    let at = from;
+    let parent = -1;
+    let keyed = false;
+    for (;;) {
+      at += /^(?:[ \t]+|[!&][^ \t,[\]{}]*)*/.exec(lines[i]!.slice(at))![0].length; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      const rest = lines[i]!.slice(at);
+      if (rest === '' || rest[0] === '#') return;
+      if (/^[-?:](?:[ \t]|$)/.test(rest)) {
+        keyed = rest[0] === ':';
+        parent = at;
+        at += 1;
+      } else if (parent >= 0 && /^[|>][-+\d]*(?:[ \t]+#|[ \t]*$)/.test(rest)) {
+        for (; i + 1 < lines.length; i += 1) {
+          const inner = lines[i + 1]!.search(/[^ ]/);
+          if (inner >= 0 && inner <= parent) return;
+        }
+        return;
+      } else if (/^["'[{]/.test(rest)) {
+        const start = i;
+        const end = enclosed(at, keyed);
+        const colon = /^[ \t]*:(?=[ \t]|$)/.exec(lines[i]!.slice(end))?.[0]; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+        if (colon === undefined || i !== start) {
+          if (keyed && !/^(?:$|[ \t]+(?:#|$))/.test(lines[i]!.slice(end))) unknown();
+          return;
+        }
+        parent = at;
+        at = end + colon.length;
+        keyed = true;
+      } else {
+        const colon = rest.search(COLON);
+        if (colon < 0 || /[ \t]#/.test(rest.slice(0, colon))) return;
+        parent = at;
+        at += colon + 1;
+        keyed = true;
+      }
+    }
+  };
+  /** 字下げの無い `- 値` の行か。値の無い名前の下では、その節の並び。 */
+  const dash = (at: number): boolean => at === 0 && /^-[ \t]/.test(lines[i]!);
   const pairs = (): Json => {
     const out = new Map<string, unknown>();
     const indent = next();
@@ -277,7 +381,7 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
   const list = (): string[] => {
     const out: string[] = [];
     const indent = next();
-    for (let at = indent; at > 0; at = next()) {
+    for (let at = indent; at > 0 || (indent === 0 && dash(at)); at = next()) {
       const line = lines[i]!;
       out.push((at === indent && /^-[ \t]/.test(line.slice(at, at + 2)) ? wordYaml(line.slice(at + 1)) : undefined) ?? unknown());
       i += 1;
@@ -286,16 +390,20 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
   };
 
   const out = new Map<string, unknown>();
+  // pnpm は 2 つ外す
+  if (text.startsWith('\uFEFF\uFEFF')) unknown('BOM が 2 つあります');
   if (next() === 0 && /^---(?:[ \t]+#|[ \t]*$)/.test(lines[i]!)) i += 1;
   for (let at = next(); at >= 0; at = next()) {
     const [name, value] = (at === 0 ? pairYaml(lines[i]!) : undefined) ?? unknown();
     const kind = Object.hasOwn(sections, name) ? sections[name] : undefined;
+    const empty = emptyYaml(value);
     if (kind === undefined) {
-      do i += 1; while (i < lines.length && (lines[i]!.startsWith(' ') || emptyYaml(lines[i]!)));
+      pass(0);
+      i += 1;
+      for (let inner = next(); inner > 0 || (empty && dash(inner)); inner = next()) { pass(inner); i += 1; }
       continue;
     }
     if (out.has(name)) unknown('同じ名前が 2 つあります');
-    const empty = emptyYaml(value);
     if (!empty && kind !== 'word') out.set(name, (kind === 'list' && trimBlank(value).startsWith('[') ? rowYaml(value) : undefined) ?? unknown());
     if (kind === 'word') out.set(name, wordYaml(value) ?? (empty ? null : unknown()));
     i += 1;
@@ -304,28 +412,38 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
   return Object.fromEntries(out);
 }
 
-/** 読めなかった訳。`stopped` は、ツールもそこで止まる物。ほかは、ツールは読むかもしれない物で、`unread` に人に見せる訳が入る。 */
-export type Unread = 'stopped' | { unread: string };
+/** 読めなかった訳。`stopped` は、ツールもそこで止まる物。ほかは、ツールは読むかもしれない物で、`unread` に、`file` の後ろに続けて人に見せる訳が入る。 */
+export type Unread = 'stopped' | { unread: string; file: string; text?: string };
 
 /** `file` を読んで `parse` に渡す。無ければ undefined。 */
 async function readFrom<T>(file: string, parse: (text: string) => T): Promise<T | Unread | undefined> {
+  let text: string | undefined;
   try {
-    return parse(await readRegularText(file));
+    text = await readRegularText(file);
+    return parse(text);
   } catch (e) {
     if (isAbsent(e)) return undefined;
-    if ((e as NodeJS.ErrnoException).code === 'EFBIG') return { unread: `${basename(file)} が大きすぎて、読めません` };
-    if (e instanceof UnknownForm) return { unread: `${basename(file)} の ${e.line} 行目を読めません${e.why && `（${e.why}）`}` };
+    if ((e as NodeJS.ErrnoException).code === 'EFBIG') return { file, unread: ' が大きすぎて、読めません' };
+    if (e instanceof UnknownForm) return { file, unread: e.message, ...(text === undefined ? {} : { text }) };
     // 入れ子が深すぎて読み切れない（JSON.parse の投げる物は、npm・yarn・pnpm も読めない）
-    return e instanceof RangeError ? { unread: `${basename(file)} の入れ子が深すぎて、読めません` } : 'stopped';
+    return e instanceof RangeError ? { file, unread: ' の入れ子が深すぎて、読めません' } : 'stopped';
   }
 }
 
 /** `dir` の package.json を、そのツールの読み方で読む。`from` は、package.json に写す物（`cp e.json package.json`）。 */
 export async function readPackage(dir: string, tool: string, from?: string): Promise<Package | Unread | undefined> {
   const read = (file: string, parse: (text: string) => Json): Promise<Package | Unread | undefined> => readFrom(file, (text) => packageOf(dir, parse(text)));
-  const json = await read(from ?? join(dir, 'package.json'), tool === 'bun' ? parseLoose : parseJson);
+  const json = await read(from ?? join(dir, 'package.json'), tool === 'bun' ? parseLoose : tool === 'node' ? parseNode : parseJson);
   if (json !== undefined || tool !== 'pnpm') return json;
   return await read(join(dir, 'package.json5'), parseLoose) ?? read(join(dir, 'package.yaml'), parseYaml);
+}
+
+/**
+ * 読めない package.json の `text` に、`name` の scripts が在りえないか。綴りがどこにも無く、綴りを変える書き方（`\` の逃がし・数や真偽の
+ * 名前）でもなければ、在りえない。
+ */
+export function neverNames(text: string | undefined, name: string): boolean {
+  return text !== undefined && /^[A-Za-z_@./][\w@./:-]*$/.test(name) && !/^(?:null|true|false|nan|infinity)$/i.test(name) && !text.includes('\\') && !text.includes(name);
 }
 
 /** `dir` の package.json の scripts。package.json が無ければ undefined（ツールは何も走らせない）。 */
@@ -335,7 +453,7 @@ export async function readScripts(dir: string): Promise<Scripts | 'unreadable' |
 }
 
 /** 作業場のほかのパッケージの場所の並び（`packages/*`）。pnpm は、pnpm-workspace.yaml に書く。そのパッケージが作業場の根でなければ undefined。 */
-export async function workspacePatterns(pkg: Package | undefined, dir: string, tool: string): Promise<string[] | { unread: string } | undefined> {
+export async function workspacePatterns(pkg: Package | undefined, dir: string, tool: string): Promise<string[] | Exclude<Unread, 'stopped'> | undefined> {
   if (tool !== 'pnpm') return pkg?.workspaces;
   const got = await readFrom(join(dir, 'pnpm-workspace.yaml'), (text) => strings(parseYaml(text, WORKSPACE_YAML)['packages']));
   // 開けないなら、pnpm も作業場の根と見ない
@@ -344,6 +462,8 @@ export async function workspacePatterns(pkg: Package | undefined, dir: string, t
 
 /** 作業場のほかのパッケージを探すフォルダの数の上限。 */
 const MAX_FOLDERS = 5000;
+/** 並びとフォルダを照らす手間（並びの長さの合計と、フォルダの道の長さの積の合計）の上限。越えたら、読み切れない。 */
+const MAX_MATCHING = 200_000_000;
 
 /** `glob.ts` の読まない形（`{a,b}`・`[ab]`・`@(a|b)`・`\\`）の区切りから下は、全部のフォルダに広げる。ツールの選ぶ物を、落とさないため。 */
 function widest(pattern: string): string {
@@ -351,12 +471,16 @@ function widest(pattern: string): string {
   return at < 0 ? pattern : `${pattern.slice(0, pattern.lastIndexOf('/', at) + 1)}**`;
 }
 
-/** 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。 */
-export async function workspaceFolders(root: string, patterns: readonly string[]): Promise<string[]> {
+/** 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。並びが長すぎて照らし切れなければ undefined。 */
+export async function workspaceFolders(root: string, patterns: readonly string[]): Promise<string[] | undefined> {
   const clean = patterns.map((p) => p.replace(/^(!?)(.+)$/s, (_, not: string, path: string) => not + posix.normalize(path)).replace(/\/+$/, ''));
   const wanted = clean.filter((p) => !p.startsWith('!')).map(widest);
   const refused = clean.filter((p) => p.startsWith('!')).map((p) => p.slice(1));
-  const deepest = wanted.some((p) => p.includes('**')) ? Infinity : Math.max(0, ...wanted.map((p) => p.split('/').length));
+  const deepest = wanted.reduce((most, p) => Math.max(most, p.includes('**') ? Infinity : p.split('/').length), 0);
+  const length = clean.reduce((sum, p) => sum + p.length, 0);
+  const takes = wanted.map((p) => matcher(p));
+  const drops = refused.map((p) => matcher(p));
+  let cost = 0;
   const out: string[] = [];
   let level = [root];
   for (let depth = 1, seen = 0; depth <= deepest && level.length > 0; depth += 1) {
@@ -369,7 +493,8 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
         const at = join(dir, e.name);
         const rel = relative(root, at).split(sep).join('/');
         next.push(at);
-        if (wanted.some((p) => minimatch(rel, p)) && !refused.some((p) => minimatch(rel, p))) out.push(at);
+        if ((cost += length * rel.length) > MAX_MATCHING) return undefined;
+        if (takes.some((hits) => hits(rel)) && !drops.some((hits) => hits(rel))) out.push(at);
       }
     }
     level = next;
