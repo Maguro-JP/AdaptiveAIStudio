@@ -10,12 +10,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { truncate, stat, writeFile } from 'node:fs/promises';
+import { mkdir, truncate, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { totalmem } from 'node:os';
 import { tempDir } from './tmp.ts';
 import { findOnPath } from '../src/core/which.ts';
 import { resolveCounting } from '../src/core/counting.ts';
+import { modelsDir, modelPath } from '../src/core/home.ts';
 import { listGguf, chooseModel } from '../src/runtime/inproc.ts';
 
 test('**PATH の項目の引用符を外して探す**', () => {
@@ -88,4 +89,33 @@ test('B-015: 数え方は、手元に在る候補を runtime.model より先に�
   const only = await ggufDir({ 'a.gguf': 0 });
   const got = await resolveCounting({ runtime: { kind: 'inproc', modelsDir: only }, providers, candidates: ['inproc:gone.gguf'] } as never);
   assert.equal(got.file, 'a.gguf', `手元に無い候補のファイルを読みに行った: ${got.why}`);
+});
+
+test('B-029: 数え方は、前の保存先だけに在るモデルも、runtime と同じ場所から語彙を読む', async () => {
+  const home = await tempDir('aas-counting-b029-home-');
+  const llm = await tempDir('aas-counting-b029-llm-');
+  const old = join(home, 'models');
+  const shared = join(llm, 'gguf');
+  for (const [dir, name] of [[old, 'old.gguf'], [shared, 'new.gguf']] as const) {
+    await mkdir(dir, { recursive: true });
+    execFileSync(process.execPath, ['scripts/tiny-gguf.mjs', join(dir, name), '--seed', '1'], { stdio: 'pipe' });
+  }
+  const set: Record<string, string | undefined> = { AAS_HOME: home, LLM_HOME: llm, AAS_MODELS_DIR: undefined };
+  const before = Object.fromEntries(Object.keys(set).map((k) => [k, process.env[k]]));
+  const apply = (env: Record<string, string | undefined>) => {
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  apply(set);
+  try {
+    assert.equal(modelsDir(), shared, '前提: 共有の保存先を使っていない');
+    assert.equal(modelPath(shared, 'old.gguf'), join(old, 'old.gguf'), '前提: runtime が前の保存先を見ていない');
+    for (const model of ['new.gguf', 'old.gguf']) {
+      const got = await resolveCounting({ runtime: { kind: 'inproc', model }, providers: [], candidates: [] } as never);
+      assert.equal(got.file, model);
+      assert.ok(got.counter, `見積もりに落ちた: ${got.why}`);
+    }
+  } finally { apply(before); }
 });

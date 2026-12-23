@@ -20,6 +20,8 @@ export interface UiState {
     id: string; codename: string; name: string; responsibility: string; disposition: string;
     access: string[]; retired?: boolean; succeededBy?: string[]; formerly?: string[];
   }>;
+  /** 設定の役職を読まなかった・項目を外した理由。黙っていると、書いたのに一覧に居ない理由が分からない。 */
+  rolesDropped: string[];
   memory: MemoryEntry[];
   memorySize: number;
   /** 読めずに退けた記憶の行の数。黙っていると、手で直した行が効いていないことに気づけない。 */
@@ -104,7 +106,9 @@ async function readProposals(path: string): Promise<{ items: unknown[]; dropped:
 export async function collectState(config: AasConfig): Promise<UiState> {
   const dir = stateDir();
   const proposals = await readProposals(join(dir, 'proposals.json'));
-  const roles = new RoleRegistry(config.roles ?? []);
+  // 本体（Session）も同じ理由をログに出すが、最初の頼みで組むまで出ない。一覧を開いた人には、ここで渡す
+  const rolesDropped: string[] = [];
+  const roles = new RoleRegistry(config.roles ?? [], (why) => rolesDropped.push(why));
   const memory = new Memory(join(dir, 'memory.jsonl'));
   await memory.load();
 
@@ -114,6 +118,7 @@ export async function collectState(config: AasConfig): Promise<UiState> {
       access: r.access as string[], retired: r.retired,
       succeededBy: r.succeededBy, formerly: r.formerly,
     })),
+    rolesDropped,
     memory: memory.all().slice(-60).reverse(),
     memorySize: memory.size,
     memorySkipped: memory.skipped,

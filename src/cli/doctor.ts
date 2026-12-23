@@ -420,10 +420,13 @@ const whichModel = async () => {
   const { chooseModel, CHOICE_WHY } = await import('../runtime/inproc.ts');
   const { totalmem: ram } = await import('node:os');
   const { reportedRam } = await import('../runtime/placement.ts');
+  const { fastRefsHere } = await import('../runtime/placement-machine.ts');
   const hasGpu = backend ? backend.gpu !== false : machine.gpuName !== undefined;
-  // 画面（local-ready.ts）と同じメモリで選ぶ
-  const picked = chooseModel(models, reportedRam(ram()), config.runtime?.model, {
+  const wanted = config.runtime?.model;
+  // 画面・端末（local-ready.ts）と同じメモリと、同じ速いメモリの計画で選ぶ
+  const picked = chooseModel(models, reportedRam(ram()), wanted, {
     hasGpu, ...(backend?.vramBytes ? { vramBytes: backend.vramBytes } : {}),
+    ...(wanted ? {} : { fast: await fastRefsHere(config.runtime?.modelsDir ?? defaultModelsDir(), models, backend) }),
   });
   if (!picked) return;
   add('読むモデル', 'ok', `${picked.chosen.ref}（${CHOICE_WHY[picked.why]}）`,

@@ -11,6 +11,7 @@ import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { totalmem } from 'node:os';
 import { tempDir } from './tmp.ts';
 import { until } from './until.ts';
 
@@ -306,6 +307,65 @@ describe('温めるモデルは、候補で決めたものに合わせる', () =
     } finally {
       await s.stop();
     }
+  });
+
+  /** GPU の無い機械で、小さい方（a-7b）と大きい方（b-32b）を置き、先読みか最初の送信のどちらかで読ませて、読んだモデルの名前を返す。 */
+  async function readBy(how: 'warm' | 'send', runtimeModel?: string): Promise<string> {
+    const models = await twoModels();
+    await writeFile(join(models, 'b-32b.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(1024 ** 2)]));
+    // 機械の側を固定する: GPU なし。本物の機械の GPU で結果を変えない
+    const state = await tempDir('aas-preload-b028-state-');
+    await writeFile(join(state, 'machine.json'), JSON.stringify({
+      vramBytes: 0, ramBytes: totalmem(), ramBandwidthBytesPerSec: 40 * 1024 ** 3, vramBandwidthBytesPerSec: 0,
+      bandwidthEstimated: true, detectedAt: Date.now(),
+    }));
+    const before = process.env.AAS_STATE_DIR;
+    process.env.AAS_STATE_DIR = state;
+    const port = await freePort();
+    const s = new UiServer({
+      port: 0,
+      config: {
+        ...DEFAULT_CONFIG,
+        providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: `http://127.0.0.1:${port}/v1`, locality: 'local', models: ['a-7b.gguf', 'b-32b.gguf'] }],
+        runtime: {
+          kind: 'llamacpp', command: process.execPath, commandArgs: [FAKE],
+          modelsDir: models, basePort: port, warm: { enabled: how === 'warm' }, ...(runtimeModel ? { model: runtimeModel } : {}),
+        },
+        initiative: { enabled: false },
+      } as typeof DEFAULT_CONFIG,
+    });
+    const base = (await s.start()).replace(/\/$/, '');
+    try {
+      if (how === 'warm') await s.preload();
+      else assert.equal((await sendHi(base)).status, 202);
+      let got: string | undefined;
+      // llama-server が立つまでは繋がらない。その間は「まだ」として待ち、待ち切れなかったときに、最後の様子も言う
+      let last = 'まだ返事が無い';
+      try {
+        await until(async () => {
+          try { got = await warmedModel(port); last = '返事に、読んだモデルの名前が無い'; } catch (e) { last = `繋がらない（${String(e)}）`; }
+          return got !== undefined;
+        }, 'llama-server が読み終える');
+      } catch (e) {
+        throw new Error(`${e instanceof Error ? e.message : String(e)}。最後の様子: ${last}`);
+      }
+      return basename(got!);
+    } finally {
+      await s.stop();
+      if (before === undefined) delete process.env.AAS_STATE_DIR;
+      else process.env.AAS_STATE_DIR = before;
+    }
+  }
+
+  test('B-028: 名前で決めたモデルが手元に無いとき、先読みと最初の送信が同じモデルを読む', async () => {
+    const sent = await readBy('send', 'gone.gguf');
+    const warmed = await readBy('warm', 'gone.gguf');
+    assert.equal(warmed, sent, `先読みは ${warmed}、最初の送信は ${sent} を読んだ`);
+  });
+
+  test('B-028: 名前で決めていなければ、どちらも速いメモリに丸ごと入るうちの大きい方を読む（対）', async () => {
+    assert.equal(await readBy('send'), 'b-32b.gguf');
+    assert.equal(await readBy('warm'), 'b-32b.gguf');
   });
 
   test('inproc でも、候補で決めた方を読む（runtime.model と食い違うとき）', async () => {
