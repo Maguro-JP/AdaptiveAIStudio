@@ -358,6 +358,30 @@ describe('残す（星）と語の重み', () => {
     assert.ok((await third.rate(id, 0)).weights.every((w) => w.weight === 1));
   });
 
+  test('筋に育てた札でも、蔵を何度開き直しても重みは変わらず、残すのをやめたあとに二重に割られない（B-038）', async () => {
+    const { dir, ideas } = await fresh();
+    const { thread, cards } = await ideas.plant('棚卸し', { seed: 7 });
+    const id = cards[0]!.id;
+    const on = (await ideas.rate(id, 1)).weights;
+    assert.ok(on.length > 0 && on.every((w) => w.weight === STAR_FACTOR), JSON.stringify(on));
+    await ideas.grow(thread.id, id, { seed: 8 });
+    for (let i = 0; i < 3; i += 1) assert.deepEqual((await new IdeaService(dir).rate(id, 1)).weights, on, `${i + 1} 回目に開き直したあと`);
+    // 前の版が書いた形: やめた札の星が、出した札の一覧と筋の写しに残っている。一覧から落ちた札は、筋の写しだけに在る
+    const file = join(dir, 'store.json');
+    const state = JSON.parse(await readFile(file, 'utf8')) as { recent: Array<{ id: string }>; saved: unknown[]; weights: Record<string, Record<string, number>>; threads: Array<{ steps: Array<{ starred?: boolean }> }> };
+    assert.equal(state.threads[0]!.steps[0]!.starred, true);
+    state.saved = [];
+    for (const w of on) state.weights[w.pool]![w.term] = 1;
+    for (const recent of [state.recent, state.recent.filter((c) => c.id !== id)]) {
+      await writeFile(file, JSON.stringify({ ...state, recent }));
+      for (let i = 0; i < 3; i += 1) {
+        const off = await new IdeaService(dir).rate(id, 0);
+        assert.equal(off.card.starred, false);
+        assert.ok(off.weights.every((w) => w.weight === 1), `${i + 1} 回目に開き直したあと: ${JSON.stringify(off.weights)}`);
+      }
+    }
+  });
+
   test('重みは上限（5）で止まる', async () => {
     const { dir, ideas } = await fresh();
     for (let seed = 1; seed <= 60; seed += 1) {
