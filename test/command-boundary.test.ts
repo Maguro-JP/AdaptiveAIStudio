@@ -509,6 +509,19 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     });
   });
 
+  test('**作業場の道がリンク越し（Windows なら短い名前）でも、フォルダを指した語を、同じ場所と読む**', async () => {
+    const real = await workspace();
+    const root = join(dirname(real), 'via');
+    await symlink(real, root, 'junction');
+    await mkdir(join(real, 'packages', 'b'), { recursive: true });
+    await writeFile(join(real, 'packages', 'b', 'package.json'), JSON.stringify({ name: 'b', scripts: echoes('x', 'b:') }));
+    await scripts(real, echoes('x preinstall install postinstall prepublish prepare postprepare dependencies'));
+    await ran(root, {
+      'npm install ./': 'preinstall / install / postinstall / prepublish / prepare / postprepare',
+      'pnpm --filter ./packages/b x': 'b:x',
+    });
+  });
+
   test('同じ命令の前の方で書き換えた package.json を読む', async () => {
     const root = await workspace();
     await scripts(root, { x: 'echo ok' });

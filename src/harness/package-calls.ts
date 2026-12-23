@@ -97,7 +97,8 @@ function folder(word: string): string | undefined {
 function same(word: string, dir: string, cwds: readonly string[]): boolean {
   const at = resolve(cwds.at(-1)!, word);
   if (at === dir) return true;
-  try { return realpathSync(at) === dir; } catch { return false; }
+  // 短い名前（Windows）も辿る読み方で比べる
+  try { return realpathSync.native(at) === dir; } catch { return false; }
 }
 
 /** 名前を指した命令を、その場で走らせるツール（`npx npm run x`）。ほかの名前は、取ってきた包みが走るので読まない。 */

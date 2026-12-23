@@ -403,7 +403,9 @@ class Walk {
     for (const call of scriptCalls(tool, plain)) {
       const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
       if (at === undefined) continue;
-      const cwds = [at, ...(w.cwd === undefined ? [] : [w.cwd])];
+      // package.json の場所は、リンクと短い名前を辿った本当の道で持つ。フォルダを指した語（`npm install ./`・`--filter ./packages/b`）を道にする基も、
+      // 同じ綴りにそろえる（Windows の一時のフォルダは `RUNNER~1` のような短い名前で渡り、綴りのままでは同じ場所と読めなかった）
+      const cwds = [await landing(at, '.', true) ?? at, ...(w.cwd === undefined ? [] : [here ?? w.cwd])];
       if (call.inner && !call.choose) {
         await this.runs({ via, dir: at, name: '', body: this.textOf(call.inner) }, w, depth);
       } else {

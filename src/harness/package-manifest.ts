@@ -3,6 +3,7 @@
  *
  * ツールが読める物を読めずに黙って通すと、その scripts が守っているファイルに書けた（帳簿の B-034）。
  */
+import { realpathSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { minimatch } from './glob.ts';
@@ -257,10 +258,12 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
 
 const nameLike = (pattern: string): RegExp => new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.^$\\/+?()[\]{}|]/g, '\\$&')).join('.*')}$`);
 const within = (dir: string, at: string): boolean => dir === at || dir.startsWith(at + sep);
+/** 道を、リンクと短い名前を辿った本当の道にする（パッケージの場所と、同じ綴りで比べるため）。無い道は、綴りのまま。 */
+const canonical = (path: string): string => { try { return realpathSync.native(path); } catch { return path; } };
 
 /** npm の `-w`: 名前か、道（その中のパッケージも）。 */
 export function selectNamed(all: readonly Package[], names: readonly string[], cwds: readonly string[]): Package[] {
-  return all.filter((p) => names.some((n) => p.name === n || cwds.some((cwd) => within(p.dir, resolve(cwd, n)))));
+  return all.filter((p) => names.some((n) => p.name === n || cwds.some((cwd) => within(p.dir, canonical(resolve(cwd, n))))));
 }
 
 /** pnpm と bun の `--filter`。依存を辿る形（`a...`）と、変わった物だけの形（`[main]`）は、どれが走るか分からないので、全部を読む。 */
@@ -269,7 +272,8 @@ export function selectFiltered(all: readonly Package[], filters: readonly string
     if (filter.includes('...') || filter.includes('[')) return [...all];
     const place = /^\{(.+)\}$/.exec(filter)?.[1] ?? (/^\.{1,2}(?:[\\/]|$)/.test(filter) ? filter : undefined);
     if (place !== undefined) {
-      const at = resolve(cwd, place);
+      const given = resolve(cwd, place);
+      const at = given.includes('*') ? given : canonical(given);
       return all.filter((p) => (at.includes('*') ? minimatch(p.dir, at) : tool === 'bun' ? p.dir === at : within(p.dir, at)));
     }
     const named = (pattern: string): Package[] => all.filter((p) => p.name !== undefined && nameLike(pattern).test(p.name));
