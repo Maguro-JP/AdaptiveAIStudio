@@ -48,6 +48,9 @@ describe('何をするかの判定', () => {
     ['--squash は、main を取り込み済みで題が在れば 1 本にする', { squash: true, mainIsAncestor: true, hasTitle: true }, { action: 'squash' }],
     ['--squash は、main を取り込んでいなければ止まる', { squash: true, hasTitle: true }, { action: 'stop', reason: 'not-merged' }],
     ['--squash は、題が無ければ止まる', { squash: true, mainIsAncestor: true }, { action: 'stop', reason: 'no-title' }],
+    ['--merge は、main を取り込む', { merge: true }, { action: 'join' }],
+    ['--merge は、main を取り込み済みなら何もしない', { merge: true, mainIsAncestor: true }, { action: 'joined' }],
+    ['--merge でも、main の上では止まる', { merge: true, branch: 'main' }, { action: 'stop', reason: 'on-main' }],
     ['新しい名前を git が受けなければ止まる', { fresh: { name: 'a b', valid: false, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ['新しい名前に main は使わせない（出す push が main への直接の push になる）', { fresh: { name: 'main', valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ...['+work', 'tag', 'HEAD'].map((name): typeof table[number] => (
@@ -75,7 +78,8 @@ describe('何をするかの判定', () => {
 
 describe('引数・名前・コマンド', () => {
   test('食い違う引数は受けない（黙って片方を捨てない）', () => {
-    for (const argv of [['--aply'], ['--keep'], ['--keep', '--apply'], ['--keep', 'a', '--squash'], ['-m', '題'], ['--squash', '-m', '題', '-F', 'f']]) {
+    for (const argv of [['--aply'], ['--keep'], ['--keep', '--apply'], ['--keep', 'a', '--squash'], ['-m', '題'], ['--squash', '-m', '題', '-F', 'f'],
+      ['--merge', '--squash', '-m', '題'], ['--merge', '--keep', 'a'], ['--merge', '--new-branch', 'n'], ['--merged-head', 'a'], ['--merge', '--merged-head']]) {
       assert.throws(() => parseArgs(argv), { reason: 'usage' }, argv.join(' '));
     }
     assert.equal(parseArgs([]).apply, false);
@@ -692,5 +696,142 @@ describe('マージなどの途中では載せ直さない', () => {
     // 途中でなくなれば通る
     const done = r.run('--apply');
     assert.equal(done.status, 0, done.out);
+  });
+});
+
+/**
+ * リモートを書き換える push も、新しい名前のブランチの push も断られる所のための道。
+ * 出した push が通ることと、まだ main に入っていない変更を消さないことを見る。
+ */
+describe('履歴を書き換えずに main を取り込む（--merge）', () => {
+  /** push した 3 コミットを squash で main に入れ、そのあとに 1 コミット積んだ形 */
+  async function merged(): Promise<{ r: Clone; old: string; added: string }> {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    const old = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    return { r, old, added: r.commit('a.txt', '1\n2\nnew\n', '新しい題') };
+  }
+  const isAncestor = (r: Clone, sha: string): boolean => r.git('merge-base', sha, 'HEAD') === r.git('rev-parse', sha);
+  /** 止まって、参照もツリーも変わっていないこと */
+  const stops = (r: Clone, why: RegExp, ...more: string[]): void => {
+    const before = r.snapshot();
+    for (const argv of [['--merge'], ['--merge', '--apply']]) {
+      const got = r.run(...argv, ...more);
+      assert.equal(got.status, 2, got.out);
+      assert.match(got.out, why);
+      assert.match(got.out, /何も変えていません/);
+      assert.equal(r.snapshot(), before);
+    }
+  };
+
+  test('**ツリーも積んだコミットも変わらず、main との差分は積んだ分だけになり、出した普通の push が通る。もう一度打っても足さない**', async () => {
+    const { r, old, added } = await merged();
+    const before = r.snapshot();
+    const dry = r.run('--merge');
+    assert.equal(dry.status, 0, dry.out);
+    assert.match(dry.out, /1 file changed[^]*--apply を付けてください/);
+    assert.equal(r.snapshot(), before, '--apply なしで変わった');
+
+    const done = r.run('--merge', '--apply');
+    assert.equal(done.status, 0, done.out);
+    assert.ok(done.out.includes(`マージ済みの先頭: ${old.slice(0, 7)}`), done.out);
+    assert.match(done.out, /main との差分: 1 file changed/);
+    assert.equal(r.git('rev-parse', 'HEAD^1', 'HEAD^2'), `${added}\n${r.git('rev-parse', 'origin/main')}`);
+    assert.equal(r.git('rev-parse', 'HEAD^{tree}'), r.git('rev-parse', `${added}^{tree}`));
+    assert.equal(r.git('diff', 'origin/main...HEAD'), r.git('diff', old, added));
+    assert.equal(r.git('log', '-1', '--format=%s'), 'MERGE: squash マージのあとの origin/main を取り込む（履歴は書き換えない）');
+    assert.equal(r.git('status', '--porcelain'), '');
+    r.pushAsTold(done.out);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'HEAD'));
+
+    const head = r.git('rev-parse', 'HEAD');
+    const again = r.run('--merge', '--apply');
+    assert.equal(again.status, 0, again.out);
+    assert.match(again.out, /取り込み済み/);
+    assert.equal(r.git('rev-parse', 'HEAD'), head);
+  });
+
+  test('**main に入ったほかの変更も取り込む。済んだファイルを両側で直していても、離れた行なら衝突しない。次の PR のあとも同じ形で続けられる**', async () => {
+    const r = await clone();
+    r.commit('a.txt', '1\n2\n3\n4\n5\n6\n');
+    r.squashToMain();
+    const added = r.commit('a.txt', '1\n2\n3\n4\n5\nmine\n');
+    r.git('checkout', '-q', 'main');
+    r.commit('a.txt', 'theirs\n2\n3\n4\n5\n6\n');
+    r.commit('other.txt', 'other\n');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    // 分かれた所を基にすると、両側が足したファイルとして衝突する形
+    assert.equal(spawnSync('git', ['merge-tree', '--write-tree', 'HEAD', 'origin/main'], { cwd: r.cwd }).status, 1);
+    const done = r.run('--merge', '--apply', '-m', '渡した題');
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('show', 'HEAD:a.txt'), 'theirs\n2\n3\n4\n5\nmine');
+    assert.equal(r.git('show', 'HEAD:other.txt'), 'other');
+    assert.equal(r.git('status', '--porcelain'), '');
+    assert.equal(r.git('log', '-1', '--format=%s'), '渡した題');
+    assert.ok(isAncestor(r, added) && isAncestor(r, 'origin/main'));
+
+    r.squashToMain();
+    r.commit('b.txt', 'b2\n');
+    const next = r.run('--merge', '--apply');
+    assert.equal(next.status, 0, next.out);
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'b.txt');
+  });
+
+  test('**積んだ物と main のほかの変更がぶつかれば、ファイルを言って、何も変えない**', async () => {
+    const { r } = await merged();
+    r.git('checkout', '-q', 'main');
+    r.commit('a.txt', '1\n2\ntheirs\n');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    stops(r, /衝突しました。\n {2}a\.txt/);
+  });
+
+  test('**マージ済みの先頭が見つからなければ、渡し方を言って止まる。渡せば取り込める。まだ main に入っていない物を渡しても、消さずに止まる**', async () => {
+    const r = await clone();
+    const old = r.git('rev-parse', 'HEAD');
+    r.advanceMain(); // squash の前に main が進んでいるので、main に同じツリーのコミットは出来ない
+    r.squashToMain();
+    const added = r.commit('new.txt', 'new\n');
+    stops(r, /--merged-head <sha> で渡して/);
+    stops(r, /全部入っていると確かめられません/, '--merged-head', added);
+    stops(r, /履歴に在りません/, '--merged-head', 'origin/main');
+    stops(r, /読めません/, '--merged-head', 'nothing');
+    const done = r.run('--merge', '--apply', '--merged-head', old);
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('ls-tree', '--name-only', 'HEAD'), 'a.txt\nb.txt\nbase.txt\nnew.txt\nother.txt');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'new.txt');
+  });
+
+  test('**リモートに手元に無いコミットが在れば止まる。載せ直す前の自分のコミットでも、普通の push は断られるので止まる。言われたとおりに繋げば通る**', async () => {
+    const { r } = await merged();
+    assert.equal(r.run('--apply').status, 0);
+    r.squashToMain();
+    r.commit('b.txt', 'b2\n');
+    stops(r, /書き換えない push は断られます[^]*git merge -s ours origin\/work/);
+    r.git('merge', '-q', '-s', 'ours', '--no-edit', 'origin/work');
+    const done = r.run('--merge', '--apply');
+    assert.equal(done.status, 0, done.out);
+    r.pushAsTold(done.out);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'HEAD'));
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'b.txt');
+  });
+
+  test('書きかけの変更、マージの途中、取り込みで上書きになる追跡されていないファイルが在れば、何も変えない', async () => {
+    const { r } = await merged();
+    appendFileSync(join(r.cwd, 'a.txt'), 'dirty\n');
+    stops(r, /コミットしていない変更/);
+    r.git('checkout', '--', 'a.txt');
+    r.git('merge', '-q', '--no-commit', '--no-ff', '-s', 'ours', 'origin/main');
+    stops(r, /途中/);
+    r.git('merge', '--abort');
+    r.advanceMain();
+    writeFileSync(join(r.cwd, 'other.txt'), 'mine\n');
+    const before = r.snapshot();
+    const got = r.run('--merge', '--apply');
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /何も変えていません[^]*other\.txt/);
+    assert.equal(r.snapshot(), before);
   });
 });

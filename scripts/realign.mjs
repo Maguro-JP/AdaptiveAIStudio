@@ -18,7 +18,12 @@
  * `--new-branch <名前>` を付けると、今のブランチは手元もリモートも動かさずに、載せ直した先頭に新しい名前の
  * ブランチを作って、そこへ切り替える。リモートに在るブランチを書き換えないので、push は普通の push で済む。
  * force push を断られる所（権限の無いリポジトリなど）では、こちらを使う。push の先のブランチが 1 つに決まっている所
- * （作業ブランチの決まっている AI のセッション）では、新しい名前の push も断られるので、人の承認が要る（docs/PR-FLOW.md）。
+ * （作業ブランチの決まっている AI のセッション）では、新しい名前の push も断られるので、`--merge` を使う（docs/PR-FLOW.md）。
+ *
+ * `--merge` は、履歴を書き換えずに続ける道。載せ直さずに、`<remote>/main` を取り込むマージコミットを 1 つ置く。
+ * 書き換える push も、新しい名前のブランチの push も断られる所で使う。普通の `git merge` は、分かれた所を基にするので、
+ * 済んだ変更を両側の変更と読み、同じファイルで衝突する。ここでは、マージ済みの先頭（中身が全部 main に入っているコミット）を
+ * 基にするので、手元の側の差分は、そのあとに積んだ物だけになる。先頭が進むだけなので、スナップショットは要らない。
  *
  * `--apply` なしでも、載せ直しの結果のオブジェクト（どこからも指されない）は .git の中に出来る。git gc が片づける。
  *
@@ -67,11 +72,14 @@ const SHOWN = 10;
 
 const USAGE = [
   '使い方: node scripts/realign.mjs [--apply] [--remote <名前>] [--new-branch <名前>] [--keep <並び> | --squash (-m <題> | -F <ファイル>)]',
+  '        node scripts/realign.mjs --merge [--apply] [--remote <名前>] [--merged-head <sha>] [-m <題> | -F <ファイル>]',
   '  --apply       付け替える（付けなければ、何をするかを言うだけ）',
   '  --remote      比べる相手（既定は origin。fetch はしない）',
   '  --new-branch  今のブランチは動かさずに、新しい名前のブランチを作って切り替える（push に force が要らない）',
   '  --keep        載せ直すコミット。A..B か、sha をカンマで並べた形（載せる順）',
   '  --squash      HEAD のツリーを 1 本のコミットにまとめる（main を取り込み済みのとき）',
+  '  --merge       載せ直さずに、main を取り込むマージコミットを 1 つ置く（履歴を書き換えないので、push は普通の push で済む）',
+  '  --merged-head マージした PR の先頭のコミット（--merge のとき。渡さなければ、main と同じツリーのコミットを探す）',
 ].join('\n');
 
 /** 前に `nextBranchName` が足した時刻。次の名前を作るときに外す（名前が伸び続けないように）。 */
@@ -101,16 +109,17 @@ export class Stop extends Error {
  * 引数を読む。読めなければ Stop を投げる。
  *
  * @param {readonly string[]} argv
- * @returns {{ apply: boolean, remote: string, newBranch?: string, keep?: string, squash: boolean, title?: string, file?: string, help: boolean }}
+ * @returns {{ apply: boolean, remote: string, newBranch?: string, keep?: string, squash: boolean, merge: boolean, mergedHead?: string, title?: string, file?: string, help: boolean }}
  */
 export function parseArgs(argv) {
-  const opts = { apply: false, remote: 'origin', squash: false, help: false };
-  const values = { '--remote': 'remote', '--new-branch': 'newBranch', '--keep': 'keep', '-m': 'title', '-F': 'file' };
+  const opts = { apply: false, remote: 'origin', squash: false, merge: false, help: false };
+  const values = { '--remote': 'remote', '--new-branch': 'newBranch', '--keep': 'keep', '--merged-head': 'mergedHead', '-m': 'title', '-F': 'file' };
   const bad = (why) => new Stop('usage', `${why}\n${USAGE}`);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--apply') opts.apply = true;
     else if (arg === '--squash') opts.squash = true;
+    else if (arg === '--merge') opts.merge = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (Object.hasOwn(values, arg)) {
       const value = argv[++i];
@@ -119,7 +128,9 @@ export function parseArgs(argv) {
     } else throw bad(`${arg} は知らない引数です。`);
   }
   if (opts.squash && opts.keep) throw bad('--keep と --squash は一緒に使えません。');
-  if (!opts.squash && (opts.title || opts.file)) throw bad('-m と -F は --squash と一緒に使います。');
+  if (opts.merge && (opts.squash || opts.keep || opts.newBranch)) throw bad('--merge は、--keep・--squash・--new-branch と一緒に使えません。');
+  if (opts.mergedHead && !opts.merge) throw bad('--merged-head は --merge と一緒に使います。');
+  if (!opts.squash && !opts.merge && (opts.title || opts.file)) throw bad('-m と -F は、--squash か --merge と一緒に使います。');
   if (opts.title && opts.file) throw bad('-m と -F はどちらか一つにしてください。');
   return opts;
 }
@@ -154,6 +165,7 @@ export function autoPicks(chain, main) {
  *   keep?: readonly { sha: string, parents: readonly string[] }[],
  *   squash: boolean,
  *   hasTitle: boolean,
+ *   merge?: boolean,
  *   fresh?: { name: string, valid: boolean, exists: boolean },
  * }} state
  *   dirty   追跡されているファイルと index の変更（git status --porcelain の行）
@@ -161,11 +173,12 @@ export function autoPicks(chain, main) {
  *   branch  HEAD が指すブランチ。detached なら undefined
  *   keep    --keep で渡された並び（載せる順）。渡されていなければ undefined
  *   fresh   --new-branch で渡された名前。valid は git がブランチの名前として受けるか、exists は同じ短い名前で当たる参照（namesakes）がもう在るか
- * @returns {{ action: 'stop', reason: string } | { action: 'aligned' } | { action: 'relink' }
+ *   merge   載せ直さずに、main を取り込むマージコミットを置くか（--merge）
+ * @returns {{ action: 'stop', reason: string } | { action: 'aligned' } | { action: 'relink' } | { action: 'joined' } | { action: 'join' }
  *   | { action: 'replay', picks: string[] } | { action: 'squash' }}
  */
 export function decide(state) {
-  const { dirty, inProgress, branch, head, main, chain, mainIsAncestor, keep, squash, hasTitle, fresh } = state;
+  const { dirty, inProgress, branch, head, main, chain, mainIsAncestor, keep, squash, hasTitle, fresh, merge } = state;
   const stop = (reason) => ({ action: 'stop', reason });
   // 途中の変更は dirty にも出る。「先にコミット」とだけ言うと取りやめる道が見えないので、こちらを先に見る
   if (inProgress) return stop('in-progress');
@@ -178,6 +191,7 @@ export function decide(state) {
     if (fresh.name === branch) return stop('new-same');
     if (fresh.exists) return stop('new-exists');
   }
+  if (merge) return { action: mainIsAncestor ? 'joined' : 'join' };
   if (head.sha === main.sha) return { action: 'aligned' };
   if (head.tree === main.tree) return { action: 'relink' };
   if (squash) {
@@ -209,7 +223,7 @@ export function realignedFrom(reflog) {
 }
 
 /** 止まった理由を、人に見せる文にする。 */
-export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '' } = {}) {
+export function stopMessage(reason, { remote = 'origin', dirty = [], branch = '', unmerged = [], fresh = '', mergedHead = '' } = {}) {
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
   const theirs = quoted(`${remote}/${branch}`);
   const lost = fresh
@@ -225,6 +239,24 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
       ...(unmerged.length > SHOWN ? [`  ほか ${unmerged.length - SHOWN} 本`] : []),
       `先に git merge ${theirs} で取り込んでから、やり直してください（マージが間に入るので、--keep か --squash が要ります）。`,
       `自分が書き直す前のコミットで、中身が要らないと確かめたときだけ、git merge -s ours ${theirs} にします。`,
+    ].join('\n'),
+    'remote-apart': [
+      `${remote}/${branch} に、手元の ${branch} に取り込んでいないコミットが ${unmerged.length} 本在り、書き換えない push は断られます。`,
+      ...unmerged.slice(0, SHOWN).map((l) => `  ${l}`),
+      ...(unmerged.length > SHOWN ? [`  ほか ${unmerged.length - SHOWN} 本`] : []),
+      `要る物なら、先に git merge ${theirs} で取り込んでから、やり直してください。`,
+      `載せ直す前の自分のコミットなどで、中身が要らないと確かめたときだけ、git merge -s ours ${theirs} にします（ファイルは変わらず、履歴だけが繋がります）。`,
+    ].join('\n'),
+    'no-merged-head': [
+      `${remote}/main と同じツリーのコミットが、このブランチだけに在るコミットの中に見つからず、マージ済みの先頭を決められません。`,
+      'マージした PR の先頭のコミットを --merged-head <sha> で渡してください（PR の画面のコミットの一覧の、いちばん後の物）。',
+      `マージした PR のコミットが残っていないなら、普通の git merge ${quoted(`${remote}/main`)} で足ります。`,
+    ].join('\n'),
+    'merged-head-unreadable': `--merged-head の ${mergedHead} をコミットとして読めません。`,
+    'merged-head-apart': `--merged-head の ${mergedHead} は、今のブランチの履歴に在りません。`,
+    'merged-head-unmerged': [
+      `--merged-head の ${mergedHead} の中身が、${remote}/main に全部入っていると確かめられません。このまま基にすると、入っていない変更が消えます。`,
+      `マージした PR の先頭のコミットかを見てください。${remote}/main が古ければ git fetch ${quoted(remote)} main のあとに、やり直してください。`,
     ].join('\n'),
     'in-progress': 'マージ・cherry-pick・revert のどれかの途中です。終えるか、取りやめて（git merge --abort など）から、やり直してください。',
     dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
@@ -311,6 +343,9 @@ export function report({ apply, remote, branch, fresh, hint, oldSha, newSha, mai
   ];
 }
 
+/** `--merge` のコミットの題。-m か -F で渡されなければ、これにする。 @param {string} remote */
+export const mergeTitle = (remote) => `MERGE: squash マージのあとの ${remote}/main を取り込む（履歴は書き換えない）`;
+
 // ---- ここから下は git を呼ぶ ----
 
 /**
@@ -376,8 +411,27 @@ function readKeep(git, value) {
 }
 
 /** ツリーからコミットを作る。メッセージは、渡されたバイトのまま入れる。 */
-function commitTree(git, { tree, parent, message, env }) {
-  return git(['-c', 'i18n.commitEncoding=UTF-8', 'commit-tree', tree, '-p', parent], { input: message, env }).text;
+function commitTree(git, { tree, parents, message, env }) {
+  return git(['-c', 'i18n.commitEncoding=UTF-8', 'commit-tree', tree, ...parents.flatMap((p) => ['-p', p])], { input: message, env }).text;
+}
+
+/** `git merge-tree --merge-base` が使えなければ止まる。 @param {Git} git @param {string} what */
+function needGit(git, what) {
+  const { text } = git(['version']);
+  if (!gitIsEnough(text)) throw new Stop('old-git', `${what}には git ${NEEDS_GIT.join('.')} 以上が要ります（今は ${text}）。`);
+}
+
+/**
+ * 基を決めて 3 者でマージしたツリー。衝突したら、`where` とファイルを言って止まる。
+ *
+ * @param {Git} git @param {{ base: string, ours: string, theirs: string, where: string }} at
+ */
+function mergeTrees(git, { base, ours, theirs, where }) {
+  const merged = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', `--merge-base=${base}`, ours, theirs],
+    { ok: [0, 1] });
+  const [tree, ...files] = merged.raw.toString('utf8').split('\0').filter(Boolean);
+  if (merged.status !== 0) throw new Stop('conflict', `${where}衝突しました。\n${files.map((f) => `  ${f}`).join('\n')}`);
+  return tree;
 }
 
 /** 元のコミットの author とメッセージを読む。 */
@@ -404,9 +458,7 @@ function readAuthorship(git, sha) {
  * @param {{ sha: string, tree: string }} main
  */
 function replay(git, picks, main) {
-  if (!gitIsEnough(git(['version']).text)) {
-    throw new Stop('old-git', `載せ直しには git ${NEEDS_GIT.join('.')} 以上が要ります（今は ${git(['version']).text}）。`);
-  }
+  needGit(git, '載せ直し');
   let onto = main;
   let count = 0;
   let dropped = 0;
@@ -418,17 +470,12 @@ function replay(git, picks, main) {
       count += 1;
       continue;
     }
-    const merged = git(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', `--merge-base=${parent}`, onto.sha, sha],
-      { ok: [0, 1] });
-    const [tree, ...files] = merged.raw.toString('utf8').split('\0').filter(Boolean);
-    if (merged.status !== 0) {
-      throw new Stop('conflict', `${sha.slice(0, 7)} を載せるところで衝突しました。\n${files.map((f) => `  ${f}`).join('\n')}`);
-    }
+    const tree = mergeTrees(git, { base: parent, ours: onto.sha, theirs: sha, where: `${sha.slice(0, 7)} を載せるところで` });
     if (tree === onto.tree) {
       dropped += 1;
       continue;
     }
-    onto = { sha: commitTree(git, { tree, parent: onto.sha, ...readAuthorship(git, sha) }), tree };
+    onto = { sha: commitTree(git, { tree, parents: [onto.sha], ...readAuthorship(git, sha) }), tree };
     count += 1;
   }
   return { ...onto, count, dropped };
@@ -441,17 +488,18 @@ function updateRefs(git, commands) {
 
 /**
  * リモートのブランチに在って、手元のブランチに取り込んでいないコミット。main に入っている物は、push しても消えない。
+ * `all` なら、付け替える前の自分のコミットも数える（書き換えない push は、それが残っていても断られる）。
  *
  * @param {Git} git
- * @param {{ branch: string, headSha: string, mainSha: string, remoteSha: string }} at
+ * @param {{ branch: string, headSha: string, mainSha: string, remoteSha: string, all?: boolean }} at
  * @returns {string[]} 「短い sha と題」の行（新しい順）
  */
-function unmergedOnRemote(git, { branch, headSha, mainSha, remoteSha }) {
+function unmergedOnRemote(git, { branch, headSha, mainSha, remoteSha, all = false }) {
   // 書式の行はタブで始める。git が挟む「commit <sha>」や署名の行と見分けるため
   const lines = (command, format, args) => git([command, `--format=%x09${format}`, ...args]).raw.toString('utf8').split('\n')
     .filter((l) => l.startsWith('\t')).map((l) => l.slice(1));
   // reflog のメッセージ（%gs）は、rev-list では空になる
-  const reflog = lines('log', '%H %gs', ['--no-patch', '--walk-reflogs', `refs/heads/${branch}`, '--'])
+  const reflog = all ? [] : lines('log', '%H %gs', ['--no-patch', '--walk-reflogs', `refs/heads/${branch}`, '--'])
     .map((l) => ({ sha: l.slice(0, l.indexOf(' ')), message: l.slice(l.indexOf(' ') + 1) }));
   return lines('rev-list', '%h %s', [remoteSha, '--not', headSha, mainSha, ...new Set(realignedFrom(reflog)), '--']);
 }
@@ -525,7 +573,74 @@ function branchOff(git, { branch, fresh, newSha }) {
   throw new Stop('moved-dirty', `切り替えている間に変更が入ったので、元のブランチに戻しました。\n${left.map((l) => `  ${l}`).join('\n')}`);
 }
 
-/** squash のメッセージ。空なら undefined。 */
+/** sha が ref の履歴に在るか。 @param {Git} git @param {string} sha @param {string} ref */
+const isAncestor = (git, sha, ref) => git(['merge-base', '--is-ancestor', sha, ref], { ok: [0, 1] }).status === 0;
+
+/**
+ * マージ済みの先頭（中身が全部 main に入っているコミット）を決める。
+ *
+ * 渡されなければ、このブランチだけに在るコミットを新しい順に見て、分かれたあとの main のどれかとツリーが同じ物を採る。
+ * 渡された物は、分かれたあとの main のどれかに中身が全部在ることを確かめる。入っていないコミットを基にすると、
+ * その変更は「main が消した」と読まれ、衝突もせずに消える。
+ *
+ * @param {Git} git @param {{ given: string | undefined, head: string, main: string, remote: string }} at
+ * @returns {string}
+ */
+function findMergedHead(git, { given, head, main, remote }) {
+  const stop = (reason) => new Stop(reason, stopMessage(reason, { remote, mergedHead: given }));
+  const own = (from, not) => readCommits(git, ['--first-parent', from, '--not', not]);
+  const landed = own(main, head);
+  if (given === undefined) {
+    const trees = new Set(landed.map((c) => c.tree));
+    const found = own(head, main).find((c) => trees.has(c.tree));
+    if (!found) throw stop('no-merged-head');
+    return found.sha;
+  }
+  const sha = commitOf(git, given);
+  if (!sha) throw stop('merged-head-unreadable');
+  if (!isAncestor(git, sha, head)) throw stop('merged-head-apart');
+  if (!landed.some((c) => contained(git, sha, c))) throw stop('merged-head-unmerged');
+  return sha;
+}
+
+/**
+ * 履歴を書き換えずに、main を取り込むマージコミットを 1 つ置く。`apply` でなければ、結果だけを言う。
+ *
+ * @param {Git} git
+ * @param {{ apply: boolean, remote: string, branch: string, head: { sha: string }, main: { sha: string, time: number },
+ *   given: string | undefined, message: string }} at
+ * @returns {string[]}
+ */
+function joinMain(git, { apply, remote, branch, head, main, given, message }) {
+  needGit(git, '取り込み');
+  const short = (sha) => sha.slice(0, 7);
+  const remoteSha = commitOf(git, `refs/remotes/${remote}/${branch}`);
+  const unmerged = remoteSha ? unmergedOnRemote(git, { branch, headSha: head.sha, mainSha: main.sha, remoteSha, all: true }) : [];
+  if (unmerged.length > 0) throw new Stop('remote-apart', stopMessage('remote-apart', { remote, branch, unmerged }));
+  const merged = findMergedHead(git, { given, head: head.sha, main: main.sha, remote });
+  const tree = mergeTrees(git, { base: merged, ours: head.sha, theirs: main.sha, where: `${remote}/main を取り込むところで` });
+  if (apply) {
+    const made = commitTree(git, { tree, parents: [head.sha, main.sha], message });
+    git(['merge', '-q', '--ff-only', made]);
+    // 言う前に、出来た物を読む。違っていたら、変えたあとなので「何も変えていません」とは言わない
+    const lost = [head.sha, main.sha].filter((sha) => !isAncestor(git, sha, 'HEAD'));
+    if (lost.length > 0) throw new Stop(RESTORE_FAILED, `取り込んだあとの履歴に ${lost.map(short).join('、')} が在りません。`);
+  }
+  const now = commitOf(git, 'HEAD');
+  const stat = git(['diff', '--shortstat', '--no-relative', ...(apply ? [`${main.sha}...${now}`] : [main.sha, tree])]).text;
+  return [
+    apply ? `${branch} に ${remote}/main を取り込みました。` : `${branch} に ${remote}/main を取り込みます（まだ何も変えていません）。`,
+    `  先頭: ${short(head.sha)} → ${apply ? short(now) : '新しいマージコミット（sha は取り込んだときに決まります）'}`,
+    `  マージ済みの先頭: ${short(merged)}（中身は全部 ${remote}/main に入っています。そのあとの ${git(['rev-list', '--count', `${merged}..${head.sha}`]).text} コミットは、作り直しません）`,
+    `  取り込む ${remote}/main: ${short(main.sha)}（${jst(main.time)} のコミット。古ければ git fetch ${remote} main のあとにやり直してください）`,
+    ...(apply ? [`  履歴: 元の先頭 ${short(head.sha)} も ${remote}/main も、新しい先頭の祖先です（書き換えていません）`] : []),
+    `  ${remote}/main との差分: ${stat || '在りません'}`,
+    `  push: ${pushCommand({ remote, branch, remoteSha: undefined })}`,
+    ...(apply ? [] : ['変えるには --apply を付けてください。']),
+  ];
+}
+
+/** squash か merge のメッセージ。空なら undefined。 */
 function readTitle(opts, cwd) {
   let text = opts.title ?? '';
   if (opts.file) {
@@ -557,7 +672,8 @@ export function realign(opts, { cwd, now }) {
     ...readCommits(git, ['--no-walk', mainSha])[0],
     time: Number(git(['rev-list', '--no-walk', '--timestamp', mainSha]).text.split(' ')[0]),
   };
-  const title = opts.squash ? readTitle(opts, cwd) : undefined;
+  const titled = opts.title !== undefined || opts.file !== undefined;
+  const title = titled ? readTitle(opts, cwd) : undefined;
   const name = opts.newBranch;
   const fresh = name === undefined ? undefined : {
     name,
@@ -568,18 +684,27 @@ export function realign(opts, { cwd, now }) {
   };
   const plan = decide({
     dirty, inProgress: isInProgress(git, cwd), branch, head, main, chain,
-    mainIsAncestor: Boolean(main) && git(['merge-base', '--is-ancestor', main.sha, head.sha], { ok: [0, 1] }).status === 0,
+    mainIsAncestor: Boolean(main) && isAncestor(git, main.sha, head.sha),
     keep: opts.keep ? readKeep(git, opts.keep) : undefined,
     squash: opts.squash,
     hasTitle: Boolean(title),
     fresh,
+    merge: opts.merge,
   });
   if (plan.action === 'stop') throw new Stop(plan.reason, stopMessage(plan.reason, { remote, dirty, fresh: name }));
+
+  if (plan.action === 'joined') {
+    return [`${branch} は ${remote}/main（${main.sha.slice(0, 7)}、${jst(main.time)} のコミット）を取り込み済みです。`];
+  }
+  if (plan.action === 'join') {
+    if (titled && !title) throw new Stop('no-title', '-m か -F の中身が空です。');
+    return joinMain(git, { apply: opts.apply, remote, branch, head, main, given: opts.mergedHead, message: title ?? `${mergeTitle(remote)}\n` });
+  }
 
   let next = { sha: main.sha, tree: main.tree, count: 0, dropped: 0 };
   if (plan.action === 'replay') next = replay(git, plan.picks, main);
   if (plan.action === 'squash') {
-    next = { sha: commitTree(git, { tree: head.tree, parent: main.sha, message: title }), tree: head.tree, count: 1, dropped: 0 };
+    next = { sha: commitTree(git, { tree: head.tree, parents: [main.sha], message: title }), tree: head.tree, count: 1, dropped: 0 };
   }
   // 新しい名前に切り替えるときは、揃っていても先へ進む（同じ名前では force が要る push を、普通の push にするため）
   if (!fresh && next.sha === head.sha) {
