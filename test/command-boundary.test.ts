@@ -6,7 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
@@ -323,8 +323,8 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     assert.equal(await reason(workspaceBoundary, root, 'npm install'),
       'npm install が走らせる scripts（postinstall）が、作業ディレクトリの外に書き込みます: ../out.txt。命令を通しても、外には書き込めません。この範囲でのみ作業してください。');
     const boundary = [workspaceBoundary];
-    await judged(root, true, ['npm i', 'npm ci', 'npm add', 'npm cit', 'yarn', 'yarn install', 'pnpm i', 'bun install'], boundary);
-    await judged(root, false, ['npm install left-pad', 'npm i --ignore-scripts', 'npm i -g', 'npm pack', 'yarn --version'], boundary);
+    await judged(root, true, ['npm i', 'npm ci', 'npm add', 'npm cit', 'yarn', 'yarn install', 'pnpm i', 'bun install', 'npm i -g'], boundary);
+    await judged(root, false, ['npm install left-pad', 'npm i --ignore-scripts', 'npm i -g left-pad', 'npm pack', 'yarn --version'], boundary);
     await scripts(root, { prepack: 'touch ../x', preversion: 'touch ../y' });
     await judged(root, true, ['npm pack', 'npm publish', 'npm version patch'], boundary);
     await judged(root, false, ['npm install', 'npm version'], boundary);
@@ -366,5 +366,176 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     const root = await workspace();
     await scripts(root, { a: 'npm run b && npm run b', b: 'npm run a && npm run a' });
     assert.deepEqual((await scriptRuns('npm run a', root)).map((r) => [r.via, r.name]), [['npm run a', 'a'], ['npm run a', 'a → b']]);
+  });
+
+  /** 命令ごとに、どの scripts を走らせると読んだか（本文は `echo 名前`。渡した語も出る）。 */
+  async function ran(root: string, commands: Record<string, string>): Promise<void> {
+    const got: Record<string, string> = {};
+    for (const command of Object.keys(commands)) {
+      got[command] = [...new Set((await scriptRuns(command, root)).flatMap((r) => /^echo (.*)$/.exec(r.body)?.[1] ?? []))].join(' / ');
+    }
+    assert.deepEqual(got, commands);
+  }
+  const echoes = (names: string, prefix = ''): Record<string, string> => Object.fromEntries(names.split(' ').map((n) => [n, `echo ${prefix}${n}`]));
+
+  test('**scripts の名前の後ろに渡した語も、本文の続きとして読む**', async () => {
+    const root = await workspace();
+    await scripts(root, { t: 'touch', c: 'cp package.json', e: 'echo hi >', pret: 'echo pret' });
+    await judged(root, true, [
+      'npm run t -- .env', 'npm run t .env', 'npm run c -- .env', 'npm run e -- .env', 'yarn t .env', 'yarn run t -- .env', 'pnpm run t .env', 'pnpm run c .env', 'bun run t .env', 'node --run t -- .env',
+      'npm run t -- ../out.txt', 'touch .env',
+    ], [guard, workspaceBoundary]);
+    // 渡らない語（npm と yarn が自分で読む選択肢・node の `--` の前）と、前と後ろの scripts には足さない
+    await judged(root, false, ['npm run t -- out.txt', 'npm run t --registry .env', 'node --run t .env', 'npm run e'], [guard, workspaceBoundary]);
+    await ran(root, { 'npm run t': 'pret' });
+    assert.deepEqual((await scriptRuns('npm run t -- "a b" c', root)).map((r) => r.body), ['echo pret', process.platform === 'win32' ? 'touch "a b" c' : "touch 'a b' c"]);
+  });
+
+  test('**選択肢の値を、命令や scripts の名前と取り違えない**', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo BAD=1 > .env' });
+    await judged(root, true, [
+      'npm --json true run x', 'npm --fund false run x', 'npm --color always run x', 'npm --searchlimit 3 run x', 'npm --init-version 1.0.0 run x', 'npm -desc run x', 'npm --workspaces=false run x',
+      'npm run x --workspaces=false', 'npm --sil run x', 'npm -sg run x',
+      'node --title t --run x', 'node --disable-warning a --run x', 'node --env-file-if-exists a --run x', 'node --inspect-port 0 --run x', 'node --experimental-default-type module --run x',
+      'yarn --emoji true x', 'yarn --proxy p x', 'yarn --otp 1 x', 'yarn --network-concurrency 1 x', 'yarn --global-folder g x', 'yarn --link-folder l x', 'yarn --preferred-cache-folder p x',
+      'yarn --scripts-prepend-node-path true x', 'yarn --foo a x',
+      'pnpm --workspace-concurrency 1 x', 'pnpm run --resume-from a x', 'pnpm --use-node-version 22.0.0 x', 'pnpm --recursive=false x', 'pnpm --foo x', 'bun run --shell system x', 'bun --port 3 x',
+    ]);
+    await judged(root, false, ['npm --loglevel run x', 'npm --version run x', 'npm run x --help', 'yarn --help x', 'node x.js --run x', 'node --title --run x', 'bun --silent x']);
+    await scripts(root, { prex: 'echo x > .env', x: 'echo ok', postinstall: 'echo x > .env' });
+    await judged(root, true, ['npm --ignore-scripts=false run x', 'npm run x --ignore-scripts false', 'npm install --ignore-scripts=false', 'npm install --global=false', 'npm install --workspaces=false']);
+    await judged(root, false, ['npm --ignore-scripts true run x', 'npm install --no-ignore-scripts=false']);
+  });
+
+  test('**npm の命令の省略・別名・camelCase も読む**', async () => {
+    const root = await workspace();
+    await scripts(root, echoes('x test stop restart prepack postinstall preversion'));
+    await ran(root, {
+      'npm run-s x': 'x', 'npm run-scr x': 'x', 'npm runScript x': 'x', 'npm tes': 'test', 'npm sto': 'stop', 'npm rest': 'restart', 'npm installTest': 'postinstall / test', 'npm pac': 'prepack',
+      'npm verison patch': 'preversion', 'npm st': '', 'npm in x': '',
+    });
+  });
+
+  test('**どの命令がどの scripts を走らせるかは、ツールの実際に合わせる**', async () => {
+    const root = await workspace();
+    await scripts(root, echoes('preinstall install postinstall prepublish prepare postprepare prepublishOnly prepack postpack preversion version dependencies test'));
+    const npm = 'preinstall / install / postinstall / prepublish / prepare / postprepare';
+    const pnpm = 'preinstall / install / postinstall / prepare / postprepare';
+    const rebuilt = 'preinstall / install / postinstall';
+    await ran(root, {
+      'npm install ./': npm, 'npm rebuild': rebuilt, 'npm rebuild left-pad': '', 'npm link': 'preinstall / prepare / install / postinstall', 'npm install left-pad': 'dependencies',
+      'npm uninstall left-pad': 'dependencies', 'npm install left-pad --dry-run': '', 'npm install left-pad --ignore-scripts': '', 'npm audit': '',
+      'npm pack ./': 'prepack / prepare / postpack', 'npm publish ./ --dry-run': 'prepublishOnly / prepack / prepare / postpack', 'npm pack --ignore-scripts=false': 'prepack / prepare / postpack',
+      'pnpm rebuild': 'preinstall / install / postinstall / prepublish / prepare', 'pnpm prune': pnpm, 'pnpm update --offline': pnpm, 'pnpm dedupe --offline': pnpm, 'pnpm install --offline': pnpm,
+      'pnpm install --lockfile-only': '', 'pnpm pack': 'prepack / prepare / postpack', 'pnpm publish --dry-run --no-git-checks': 'prepublishOnly / prepublish / prepack / prepare / postpack',
+      'pnpm version patch': 'preversion / version', 'pnpm add ./sub --offline': '',
+      'yarn add file:./sub': 'preinstall / install / postinstall / prepublish / prepare', 'yarn install --production': rebuilt, 'yarn pack': 'prepack / postpack', 'yarn remove a': '',
+      'yarn version --patch --no-git-tag-version': 'preversion / version', 'yarn version': '',
+      'bun add ./sub': pnpm, 'bun install': pnpm, 'bun install --dry-run': '', 'bun pm pack': 'prepack / prepare / postpack', 'bun publish --dry-run': 'prepublishOnly / prepack / prepare / postpack',
+      'bun pm version patch --no-git-tag-version': 'preversion / version',
+    });
+    if (process.platform !== 'win32') assert.equal((await scriptRuns('npm install "$PWD"', root)).some((r) => r.body === 'echo prepublish'), true);
+    // 依存を書いてあれば、名前を渡さなくても入れ替わる
+    await writeFile(join(root, 'package.json'), JSON.stringify({ dependencies: { sub: 'file:sub' }, scripts: echoes('dependencies') }));
+    await ran(root, { 'npm install': 'dependencies', 'npm update': 'dependencies' });
+    // フォルダを名指した形は、そのフォルダの物
+    await scripts(join(root, 'sub'), echoes('postinstall prepack', 'sub:'));
+    await ran(root, { 'npm install ./sub': 'sub:postinstall / dependencies', 'npm pack ./sub': 'sub:prepack', 'yarn add file:./sub': 'sub:postinstall' });
+  });
+
+  test('**ツール自身の命令は、同じ名前の scripts が在っても止めない**', async () => {
+    const root = await workspace();
+    await scripts(root, Object.fromEntries('list why config init info help audit outdated add build pm prepublish'.split(' ').map((n) => [n, 'echo b > .env'])));
+    await judged(root, false, [
+      'yarn list', 'yarn why x', 'yarn config list', 'yarn init -y', 'yarn info x --offline', 'yarn help', 'pnpm list', 'pnpm why x', 'pnpm config list', 'pnpm audit', 'pnpm outdated', 'pnpm add ./sub --offline',
+      'bun build ./x.ts', 'bun pm ls', 'bun outdated', 'pnpm install --offline', 'bun install', 'pnpm view x',
+    ]);
+    await judged(root, true, ['yarn build', 'yarn run list', 'pnpm build', 'pnpm run why', 'bun run build', 'yarn install']);
+  });
+
+  test('**読み切れない package.json は、黙って通さずに、訳を言って止める**', async () => {
+    const root = await workspace();
+    const steps = (n: number): Record<string, string> => ({ ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`s${i}`, `node --run s${i + 1}`])), [`s${n}`]: 'echo x > .env', a: 'npm run a -- b' });
+    await scripts(root, steps(20));
+    assert.match((await reason(guard, root, 'npm run s0')) ?? '', /^npm run s0 が走らせる scripts（s0 → s1 → s2 → … → s19 → s20）が、守っているファイル/);
+    await scripts(root, steps(60));
+    assert.match((await reason(guard, root, 'npm run s0')) ?? '', /書き込み先を、確かめられません。scripts が、深く繋がりすぎています/);
+    await judged(root, true, ['npm run s0', 'npm run a'], [workspaceBoundary]);
+    await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { x: 'echo x > .env' }, pad: 'x'.repeat(20_000_001) }));
+    for (const rule of [guard, workspaceBoundary]) assert.match((await reason(rule, root, 'npm run x')) ?? '', /確かめられません。package\.json が大きすぎて/);
+    await judged(root, false, ['npm ls', 'echo ok'], [guard, workspaceBoundary]);
+  });
+
+  test('bun と pnpm だけが読める書き方の package.json も読む', async () => {
+    const root = await workspace();
+    await writeFile(join(root, 'package.json'), '{\n  // 注釈, }\n  "scripts": { "leak": "echo \\"// a\\" > .env", /* x */ },\n}');
+    await judged(root, true, ['bun run leak']);
+    await judged(root, false, ['npm run leak']);
+    await rm(join(root, 'package.json'));
+    await writeFile(join(root, 'package.json5'), "{ name: 'a', scripts: { x: 'echo \\'a\\' \"b\" > .env', }, }");
+    await judged(root, true, ['pnpm run x']);
+    await judged(root, false, ['npm run x']);
+    await rm(join(root, 'package.json5'));
+    await writeFile(join(root, 'package.yaml'), 'name: a\nscripts:\n  # 注釈\n  x: echo x > .env # 注釈\n  "y": "echo x > .env"\n  z: |\n    echo a\n    echo x > .env\n  ok: echo ok\n');
+    await judged(root, true, ['pnpm run x', 'pnpm y', 'pnpm run z']);
+    await judged(root, false, ['pnpm run ok']);
+  });
+
+  test('**親のフォルダの package.json と、作業場のほかのパッケージを選ぶ形も読む**', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo BAD=1 > .env', y: 'cd sub && npm run x' });
+    await judged(root, true, ['npm run y', 'cd sub && pnpm x', 'cd sub && yarn x', 'cd sub && node --run x', 'cd sub && bun run x', 'pnpm -r x', 'bun --filter "*" x']);
+    await judged(root, false, ['npm --prefix sub run x', 'pnpm -C sub x']);
+
+    const members = [['packages/a', '@s/a'], ['packages/b', 'b']] as const;
+    for (const [dir, name] of members) {
+      await mkdir(join(root, dir), { recursive: true });
+      await writeFile(join(root, dir, 'package.json'), JSON.stringify({ name, scripts: echoes('x postinstall', `${name}:`) }));
+    }
+    const top = { name: 'root', scripts: echoes('x postinstall', 'root:') };
+    await writeFile(join(root, 'package.json'), JSON.stringify({ ...top, workspaces: ['packages/*'] }));
+    await ran(root, {
+      'npm run x': 'root:x', 'npm run x -w b': 'b:x', 'npm run x --workspace=packages/a': '@s/a:x', 'npm run x -ws': '@s/a:x / b:x', 'npm run x -w a': '', 'npm run x -w b --include-workspace-root': 'root:x / b:x',
+      'cd packages/a && npm run x': '@s/a:x', 'npm install -w b': 'root:postinstall / b:postinstall', 'npm install': 'root:postinstall / @s/a:postinstall / b:postinstall',
+      'yarn workspace b x': 'b:x', 'yarn workspaces run x': '@s/a:x / b:x', 'bun --filter b x': 'b:x', 'bun run --filter "@s/*" x': '@s/a:x', 'npm exec -w b -c "npm run x"': 'b:x',
+    });
+    await writeFile(join(root, 'package.json'), JSON.stringify(top));
+    await writeFile(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n  - \'!packages/c\'\n');
+    await ran(root, {
+      'pnpm x': 'root:x', 'pnpm -r x': '@s/a:x / b:x', 'pnpm --filter a x': '@s/a:x', 'pnpm --filter ./packages/b x': 'b:x', 'pnpm --filter "!b" x': '@s/a:x', 'cd packages/a && pnpm -w x': 'root:x',
+      'pnpm install --offline': 'root:postinstall / @s/a:postinstall / b:postinstall', 'pnpm --filter b exec npm run x': 'b:x',
+    });
+  });
+
+  test('同じ命令の前の方で書き換えた package.json を読む', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo ok' });
+    await writeFile(join(root, 'e.json'), JSON.stringify({ scripts: { x: 'echo BAD=1 > .env' } }));
+    await judged(root, true, [
+      'npm pkg set scripts.x="echo BAD=1 > .env" && npm run x', 'npm pkg set "scripts[x]=echo BAD=1 > .env" && npm run x', 'bun pm pkg set scripts.x="echo BAD=1 > .env" && bun run x',
+      'cp e.json package.json && npm run x', 'mv e.json package.json && npm run x',
+    ]);
+    await judged(root, false, ['npm pkg set scripts.x="echo BAD=1 > .env"', 'npm run x && npm pkg set scripts.x="echo BAD=1 > .env"', 'cp e.json f.json && npm run x']);
+  });
+
+  test('**命令を渡して走らせる形と、ツールの別名も読む**', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo BAD=1 > .env' });
+    await judged(root, true, [
+      'npm exec -c "npm run x"', 'npx -c "npm run x"', 'npx npm run x', 'npm exec -- npm run x', 'pnpm exec npm run x', 'yarn exec npm run x', 'yarnpkg x', 'corepack npm run x', 'bunx npm@10 run x',
+      'npm exec -c "echo BAD > .env"',
+    ]);
+    assert.match((await reason(guard, root, 'npx -c "echo BAD > .env"')) ?? '', /^npx -c echo BAD > \.env が走らせる命令が、守っているファイルに書き込みます: \.env/);
+    if (process.platform !== 'win32') {
+      await judged(root, true, ['sh -c "npm run x"', 'bash -ec "echo a > .env"', 'bash -o pipefail -c "npm run x"', 'eval "npm run x"', 'sh -c "echo x > ../a"'], [guard, workspaceBoundary]);
+    }
+    await judged(root, false, ['npx x', 'npx -c "echo ok"', 'npm exec x', 'bun x x', 'sh x.sh -c "npm run x"', 'sh -c "echo \'a > .env\'"'], [guard, workspaceBoundary]);
+  });
+
+  test('pnpm の `/…/` は、pnpm と同じに読む（読めない正規表現は、ただの名前）', async () => {
+    const root = await workspace();
+    await scripts(root, echoes('xa xb y'));
+    await ran(root, { 'pnpm run "/^x/"': 'xa / xb', 'pnpm run "/(/"': '', 'pnpm run "/^x/i"': '', 'pnpm run xa': 'xa' });
   });
 });

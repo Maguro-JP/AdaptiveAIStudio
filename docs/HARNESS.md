@@ -67,11 +67,19 @@
 `grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、
 同じ命令の中で作ったリンクの先は読まない。実行の前の承認で見る。
 
-`workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`pnpm x`・`yarn x`・
-`bun run x`・`node --run x` など）では、scripts の本文も、前と後ろの `prex`・`postx` と、本文の中でまた走らせる scripts まで読む。読むのは、
-命令が走る場所（`cd` で移った先と、`--prefix`・`-C`・`--dir`・`--cwd` の値）の package.json だけで、本文の道もそこから読む。親のフォルダの package.json、
-作業場のほかの package.json を選ぶ形（`-w`・`--filter`）、scripts を並べて走らせるツール（npm-run-all・concurrently）、本文が走らせるファイル（`node x.mjs`）の
-中は読まない。
+`workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
+`bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる
+scripts も読む。どの命令がどの scripts を走らせるかと、選択肢の読み方は、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を走らせて合わせた
+（`src/harness/package-calls.ts`・`package-options.ts`）。
+
+- package.json は、命令が走る場所（`cd` で移った先と、`--prefix`・`-C`・`--dir`・`--cwd` の値）の物を読み、無ければ、ツールと同じに親のフォルダへ探す。作業場のほかの
+  パッケージを選ぶ形（`-w`・`-ws`・`--filter`・`-r`・`yarn workspace`）は、選ばれた物を読む。作業場の外の package.json は読まない
+- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
+- 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
+- 本文を読み切れないとき（package.json が 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える）は、訳を言って止める
+
+読まない物は、ほかの書き換え方（`sed -i`・`echo … > package.json`）の後の package.json、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
+`.yarnrc`・`bunfig.toml`）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中。
 
 ### 実際の挙動
 

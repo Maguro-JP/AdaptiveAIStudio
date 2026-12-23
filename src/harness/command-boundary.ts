@@ -8,14 +8,15 @@
 import { readdir, stat } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { landing, outsideRel } from '../agent/tools/paths.ts';
 import {
-  COMMAND_HOME, globMatcher, hasGlob, hasHome, isDynamic, readShell, spelled, withHome,
+  COMMAND_HOME, globMatcher, hasGlob, hasHome, isDynamic, readShell, spelled, withCwd, withHome,
   type AmpersandKind, type Node, type Part, type Script, type ShellKind,
 } from './shell-words.ts';
 import { isAbsent } from './put-back.ts';
-import { readScripts, scriptCall } from './package-scripts.ts';
+import type { ScriptCall } from './package-calls.ts';
+import { readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
 import { UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
@@ -83,16 +84,25 @@ const MAX_NAMES = 2000;
 const MAX_WORLDS = 32;
 const MAX_STEPS = 5000;
 const MAX_CALLS = 20;
+/** scripts の中でまた scripts を走らせる深さの上限。越えたら、確かめられないとして止める（黙って通さない）。 */
+const MAX_DEEP = 50;
 
-/** package.json の scripts の 1 つを、命令が走らせるところ。 */
+/** 文字列を命令として走らせる殻。 */
+const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash']);
+/** package.json の scripts を走らせるツール。読み方（`package-calls.ts`）は、出たときに読み込む。 */
+const PACKAGE_TOOLS = new Set(['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'node', 'nodejs', 'corepack']);
+
+/** package.json の scripts の 1 つか、渡された命令（`npx -c '命令'`・`sh -c '命令'`）を、命令が走らせるところ。 */
 export interface ScriptRun {
   /** 走らせた命令（`npm test`）。 */
   via: string;
-  /** scripts の名前。本文の中で別の scripts を走らせていれば、順に繋ぐ（`test → leak`）。 */
+  /** scripts の名前。本文の中で別の scripts を走らせていれば、順に繋ぐ（`test → leak`）。渡された命令なら空。 */
   name: string;
-  /** package.json の場所（作業場からの道。作業場の根なら空）と、本文。 */
+  /** 走る場所（作業場からの道。作業場の根なら空）と、本文（渡した語を後ろに足した物）。 */
   dir: string;
   body: string;
+  /** 本文を確かめられない訳。 */
+  unsure?: string;
 }
 
 /** 殻の、ある時点の様子。成否が分かれると、様子も分かれる。 */
@@ -136,16 +146,18 @@ export async function outsideWriteTarget(
   return (await outsideWrite(command, root, shell, ampersand))?.path;
 }
 
-/** `outsideWriteTarget` の道と、scripts の本文が書くものなら、その scripts。 */
+/** `outsideWriteTarget` の道と、scripts の本文が書くものなら、その scripts。本文を確かめられなければ、`script.unsure` に訳が入る。 */
 export async function outsideWrite(
   command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
 ): Promise<{ path: string; script: ScriptRun | undefined } | undefined> {
   const walk = new Walk(root, await landing(root, root, true) ?? root, shell, ampersand);
   const path = await walk.find(readShell(command, shell, ampersand));
-  return path === undefined ? undefined : { path, script: walk.reading };
+  if (path !== undefined) return { path, script: walk.reading };
+  const unsure = walk.scripts.find((run) => run.unsure !== undefined);
+  return unsure && { path: '', script: unsure };
 }
 
-/** 命令が走らせる package.json の scripts の全部（守るファイルの決まりが、本文の書き込み先を照らす）。 */
+/** 命令が走らせる package.json の scripts と、渡された命令の全部（守るファイルの決まりが、本文の書き込み先を照らす）。 */
 export async function scriptRuns(
   command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
 ): Promise<ScriptRun[]> {
@@ -165,6 +177,15 @@ class Walk {
   readonly scripts: ScriptRun[] = [];
   reading: ScriptRun | undefined;
   private readonly seen = new Set<string>();
+  /** 読んだ package.json と、同じ命令の前の方が書き換えた物（写した元の道と、足した scripts）。 */
+  private readonly packages = new Map<string, Package | undefined>();
+  /** 在るのに読めない package.json の場所（ツールも、そこで止まる）。 */
+  private readonly broken = new Set<string>();
+  private readonly replaced = new Map<string, string>();
+  private readonly added = new Map<string, Record<string, string>>();
+  private edits = 0;
+  private deep = 0;
+  private gaveUp = false;
   private found: string | undefined;
   private steps = 0;
   private calls = 0;
@@ -249,8 +270,11 @@ class Walk {
 
   private async node(node: Node, given: World[], depth: number): Promise<World[]> {
     let worlds = given;
-    if (worlds.length === 0 || this.found !== undefined) return worlds;
-    if (this.calls > 0 && (this.steps += 1) > MAX_STEPS) return worlds;
+    if (worlds.length === 0 || this.found !== undefined || this.gaveUp) return worlds;
+    if (this.calls + this.deep > 0 && (this.steps += 1) > MAX_STEPS) {
+      if (this.deep > 0) this.giveUp('走らせる命令が多すぎて、読み切れません');
+      return worlds;
+    }
     for (const sub of node.subs) await this.apart(worlds, (ws) => this.script(sub, ws, depth + 1));
     if (node.writes.length > 0) this.wrote = true;
     for (const path of node.writes) for (const w of worlds) await this.check({ path, kind: 'content' }, w, []);
@@ -352,8 +376,10 @@ class Walk {
         if (this.found !== undefined) return [];
         if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
       }
+      if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
     }
-    await this.packageScripts(words, head, args, { ...w, home }, dirs, depth);
+    if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, home }, dirs, depth);
+    else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, home }, dirs, depth);
     if (this.found !== undefined) return [];
     if (!MAKES_NO_FOLDER.has(head) && !w.ghost) this.ran = true;
     if (head === 'true' || head === ':') return outcomes(w, true, depth);
@@ -362,34 +388,161 @@ class Walk {
     return outcomes(w, ASKS.has(head) ? 'either' : 'likely', depth);
   }
 
-  /** 命令が package.json の scripts を走らせるなら、その本文を、package.json の場所で走らせる。 */
-  private async packageScripts(words: readonly string[], head: string, args: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
-    const call = scriptCall(head.replace(/\.cmd$/, ''), args);
-    if (!call || this.calls >= MAX_CALLS) return;
-    const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
-    // 作業場の外の package.json は読まない（リンクで外を指すものも）
-    if (at === undefined || await this.escapes(at, 'package.json', 'content')) return;
-    const cwd = await landing(at, '.', true);
-    if (cwd === undefined) return;
-    const dir = relative(this.realRoot, cwd);
-    const scripts = await readScripts(cwd);
-    if (!scripts || scripts === 'unreadable') return;
-    const { reading, functions, returns, breaks } = this;
-    for (const name of call.names(scripts)) {
-      const body = Object.hasOwn(scripts, name) ? scripts[name] : undefined;
-      const key = JSON.stringify([dir, name, w.home ?? 0, w.ghost ?? false]);
-      if (typeof body !== 'string' || this.seen.has(key)) continue;
-      this.seen.add(key);
-      this.reading = { via: reading?.via ?? spelled(words.join(' ')), name: reading ? `${reading.name} → ${name}` : name, dir, body };
-      this.scripts.push(this.reading);
-      Object.assign(this, { functions: new Map(), returns: [], breaks: [] });
-      this.calls += 1;
-      await this.apart([{ ...w, cwd: resolve(this.root, dir), stack: [] }], (ws) => this.script(readShell(body, this.shell, this.ampersand), ws, depth + 1));
-      this.calls -= 1;
-      // 見つけたときは、どの scripts かを残す
-      if (this.found !== undefined) return;
+  /** 命令が package.json の scripts か、渡された命令を走らせるなら、その本文を、走る場所で読む。 */
+  private async packageScripts(words: readonly string[], tool: string, args: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
+    if (!PACKAGE_TOOLS.has(tool)) return;
+    const { scriptCalls } = await import('./package-calls.ts');
+    // 命令が受け取る語にしてから読む（殻が広げる `*`・`~`・`$PWD`）
+    if (scriptCalls(tool, args).length === 0 && !args.some((a) => hasGlob(a) || isDynamic(a))) return;
+    const here = w.cwd === undefined ? undefined : await landing(w.cwd, '.', true);
+    const plain: string[] = [];
+    for (const a of args) {
+      for (const name of await this.expand(here === undefined ? a : withCwd(a, here), w)) plain.push(spelled(withHome(name, w.home ?? '~')));
     }
-    Object.assign(this, { reading, functions, returns, breaks });
+    const via = this.reading?.via ?? spelled(words.join(' '));
+    for (const call of scriptCalls(tool, plain)) {
+      const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
+      if (at === undefined) continue;
+      const cwds = [at, ...(w.cwd === undefined ? [] : [w.cwd])];
+      if (call.inner && !call.choose) {
+        await this.runs({ via, dir: at, name: '', body: this.textOf(call.inner) }, w, depth);
+      } else {
+        for (const pkg of await this.packagesOf(call, at, cwds, via)) {
+          if (call.edit) {
+            if (!w.ghost) this.edited(() => this.added.set(pkg.dir, { ...this.added.get(pkg.dir), ...call.edit }));
+            continue;
+          }
+          if (call.inner) await this.runs({ via, dir: pkg.dir, name: '', body: this.textOf(call.inner) }, w, depth);
+          for (const pick of call.picks?.(pkg, { cwds, member: pkg.member }) ?? []) {
+            const body = pick.body ?? (Object.hasOwn(pkg.scripts, pick.name) ? pkg.scripts[pick.name] : undefined);
+            if (typeof body !== 'string') continue;
+            await this.runs({ via, dir: pkg.dir, name: pick.name, body: [body, ...(pick.args ?? []).map((a) => this.quoted(a))].join(' ') }, w, depth);
+            if (this.found !== undefined || this.gaveUp) return;
+          }
+        }
+      }
+      if (this.found !== undefined || this.gaveUp) return;
+    }
+  }
+
+  /** `sh -c '命令'`・`eval 命令` の中の命令を読む。 */
+  private async shellText(words: readonly string[], head: string, args: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
+    let text = head === 'eval' ? args.join(' ') : undefined;
+    for (let i = 0, given = false; head !== 'eval' && i < args.length; i += 1) {
+      const a = args[i]!;
+      if (!/^[-+]./.test(a)) { if (given) text = a; break; }
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a)) given = true;
+      if (/^[-+][A-Za-z]*[oO]$/.test(a)) i += 1;
+    }
+    const at = dirs.reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
+    if (text !== undefined) await this.runs({ via: this.reading?.via ?? spelled(words.join(' ')), dir: at, name: '', body: spelled(text) }, w, depth, head === 'eval' ? this.shell : 'sh');
+  }
+
+  /** 本文を、`dir` で走る命令として読む。 */
+  private async runs(run: { via: string; name: string; dir: string | undefined; body: string }, w: World, depth: number, shell: ShellKind = this.shell): Promise<void> {
+    const cwd = run.dir === undefined ? undefined : await landing(run.dir, '.', true);
+    const dir = cwd === undefined ? '' : relative(this.realRoot, cwd);
+    const key = JSON.stringify([dir, run.name, run.body, w.home ?? 0, w.ghost ?? false, this.edits]);
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
+    const { reading, functions, returns, breaks } = this;
+    const name = [reading?.name, run.name].filter(Boolean).join(' → ');
+    this.reading = { via: run.via, name, dir, body: run.body };
+    this.scripts.push(this.reading);
+    if (this.deep >= MAX_DEEP) { this.giveUp('scripts が、深く繋がりすぎています'); return; }
+    Object.assign(this, { functions: new Map(), returns: [], breaks: [] });
+    this.deep += 1;
+    await this.apart([{ ...w, cwd: cwd && resolve(this.root, dir), stack: [] }], (ws) => this.script(readShell(run.body, shell, this.ampersand), ws, depth + 1));
+    this.deep -= 1;
+    // 見つけたときは、どの scripts かを残す
+    if (this.found === undefined) Object.assign(this, { reading, functions, returns, breaks });
+  }
+
+  /** 本文を確かめられない。続きは読まずに、訳を残す。 */
+  private giveUp(unsure: string, run = this.reading): void {
+    this.gaveUp = true;
+    this.scripts.push({ via: '', name: '', dir: '', ...run, body: '', unsure });
+  }
+
+  /** 命令に渡した語を、殻が同じ語に読む綴りにする。 */
+  private quoted(word: string): string {
+    if (/^[\w@%+=:,./-]+$/.test(word)) return word;
+    if (this.shell === 'cmd') return /^[\w@+=:,./\\-]+$/.test(word) ? word : `"${word}"`;
+    return `'${word.replaceAll("'", "'\\''")}'`;
+  }
+
+  private textOf(inner: { words: string[] } | { text: string }): string {
+    return 'text' in inner ? inner.text : inner.words.map((a) => this.quoted(a)).join(' ');
+  }
+
+  /** `cp e.json package.json` の後は、写した元を package.json として読む。 */
+  private async replaces([from, to, ...more]: readonly string[], w: World): Promise<void> {
+    if (from === undefined || to === undefined || more.length > 0 || w.cwd === undefined) return;
+    const target = this.moved(w, to);
+    const source = this.moved(w, from);
+    if (target === undefined || source === undefined || await this.escapes(w.cwd, source, 'content')) return;
+    const folder = basename(target) === 'package.json' ? dirname(target) : basename(source) === 'package.json' && await isFolder(target) ? target : undefined;
+    const dir = folder === undefined ? undefined : await landing(folder, '.', true);
+    if (dir !== undefined) this.edited(() => this.replaced.set(dir, source));
+  }
+
+  private edited(change: () => void): void {
+    change();
+    this.edits += 1;
+    this.packages.clear();
+  }
+
+  /** `dir` の package.json。作業場の外の物（リンクで外を指すものも）は読まない。 */
+  private async packageAt(dir: string, tool: string, via: string): Promise<Package | undefined> {
+    const key = JSON.stringify([dir, tool === 'pnpm' || tool === 'bun' ? tool : '']);
+    if (!this.packages.has(key)) {
+      const from = this.replaced.get(dir);
+      let got = await this.escapes(dir, 'package.json', 'content') ? undefined : (from && await readPackage(dir, tool, from)) || await readPackage(dir, tool);
+      if (got === 'large') this.giveUp('package.json が大きすぎて、読めません', { via: this.reading?.via ?? via, name: this.reading?.name ?? '', dir: relative(this.realRoot, dir), body: '' });
+      if (typeof got === 'string') { this.broken.add(dir); got = undefined; }
+      this.packages.set(key, got && { ...got, scripts: { ...got.scripts, ...this.added.get(dir) } });
+    }
+    return this.packages.get(key);
+  }
+
+  /** 命令が scripts を走らせるパッケージ。 */
+  private async packagesOf(call: ScriptCall, at: string, cwds: string[], via: string): Promise<Array<Package & { member: boolean }>> {
+    const start = await landing(at, '.', true);
+    if (start === undefined || await this.escapes(at, '.', 'content')) return [];
+    const parents = [start];
+    while (parents.at(-1) !== this.realRoot && parents.at(-1) !== dirname(parents.at(-1)!)) parents.push(dirname(parents.at(-1)!));
+    let near: Package | undefined;
+    for (const dir of call.up ? parents : [start]) {
+      near = await this.packageAt(dir, call.tool, via);
+      // npm は、node_modules の在るフォルダで探すのをやめる
+      if (near || this.gaveUp || this.broken.has(dir) || (call.tool === 'npm' && await isFolder(join(dir, 'node_modules')))) break;
+    }
+    if (this.gaveUp) return [];
+    if (!call.choose) return near ? [{ ...near, member: false }] : [];
+
+    let root = near;
+    let folders: string[] = [];
+    let listed = false;
+    for (const dir of parents.slice(near ? parents.indexOf(near.dir) : 0)) {
+      const pkg = await this.packageAt(dir, call.tool, via);
+      const patterns = await workspacePatterns(pkg, dir, call.tool);
+      if (!patterns) continue;
+      folders = await workspaceFolders(dir, patterns);
+      listed = !near || near.dir === dir || folders.includes(near.dir);
+      if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: patterns };
+      else folders = [];
+      break;
+    }
+    if (!listed && call.loose) folders = await workspaceFolders(near?.dir ?? start, ['**']);
+    root ??= { dir: start, name: undefined, scripts: {}, deps: [], workspaces: undefined };
+    const members: Package[] = [];
+    for (const dir of folders) {
+      const pkg = await this.packageAt(dir, call.tool, via);
+      if (pkg && pkg.dir !== root.dir) members.push(pkg);
+    }
+    if (this.gaveUp) return [];
+    const inside = near === undefined || near.dir === root.dir ? root : members.find((m) => m.dir === near.dir) ?? near;
+    return call.choose({ root, near: inside, members, cwds, listed }).map((pkg) => ({ ...pkg, member: pkg !== root && listed }));
   }
 
   /** `HOME=値` の後の利用者のフォルダ。値を読めなければ undefined。 */

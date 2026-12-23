@@ -39,9 +39,9 @@ export interface Options {
  * 長い名前の省略（`--targ=x`）も同じ選択肢として読む。綴りごとに見ていたので、まとめた旗の値を道と取り違えていた。
  *
  * `short` は getopt の書き方（`:` は値を取る、`::` はくっ付けた値だけ）。`long` は空白で区切り、値を取るものに `=` を付ける。
- * `stop` は、最初の選択肢でない語で終える（後ろは、別の命令）。
+ * `stop` は、最初の選択肢でない語で終える（後ろは、別の命令）。`exact` は、長い名前の省略を受けない（yarn・bun）。
  */
-export function options(args: readonly string[], short: string, long: string, stop = false): Options {
+export function options(args: readonly string[], short: string, long: string, stop = false, exact = false): Options {
   const names = long.split(' ').filter(Boolean);
   const found: Array<[name: string, value: string | undefined]> = [];
   const rest: string[] = [];
@@ -51,7 +51,7 @@ export function options(args: readonly string[], short: string, long: string, st
     if (w.startsWith('--')) {
       const eq = w.indexOf('=');
       const given = w.slice(2, eq < 0 ? undefined : eq);
-      const name = names.find((n) => n.replace('=', '') === given) ?? names.find((n) => n.startsWith(given)) ?? given;
+      const name = names.find((n) => n.replace('=', '') === given) ?? (exact ? undefined : names.find((n) => n.startsWith(given))) ?? given;
       found.push([name.replace('=', ''), eq >= 0 ? w.slice(eq + 1) : name.endsWith('=') ? args[i += 1] : undefined]);
     } else if (w.startsWith('-') && w.length > 1) {
       for (let k = 1; k < w.length; k += 1) {

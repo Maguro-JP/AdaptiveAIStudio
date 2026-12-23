@@ -63,6 +63,11 @@ export function withHome(word: string, home: string): string {
   return word.replace(HOME_MARK, () => home);
 }
 
+/** 今のフォルダを表す `$PWD` を、その道に置き換える。 */
+export function withCwd(word: string, cwd: string): string {
+  return word.replace(/\ue010(?:PWD(?!\w)|\{PWD\})/g, () => cwd);
+}
+
 /** 利用者のフォルダを表す字が在るか。 */
 export function hasHome(word: string): boolean {
   return word.search(HOME_MARK) >= 0;

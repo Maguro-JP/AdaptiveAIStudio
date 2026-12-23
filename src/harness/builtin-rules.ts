@@ -19,7 +19,10 @@ import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from 
 import type { ToolCall } from '../providers/contract.ts';
 
 /** どの scripts の本文が当たったかを、断る文の頭に書く。 */
-const ranBy = (run: ScriptRun): string => `${run.via} が走らせる scripts（${run.name}）が、`;
+const ranBy = (run: ScriptRun): string => `${run.via} が走らせる${run.name ? ` scripts（${chain(run.name)}）` : '命令'}が、`;
+const unsure = (run: ScriptRun): string => `${run.via} が走らせる scripts${run.name ? `（${chain(run.name)}）` : ''} の書き込み先を、確かめられません。${run.unsure}。走らせたい命令を、直に書いてください。`;
+/** 長い繋がりは、頭と終わりだけを出す。 */
+const chain = (name: string): string => name.replace(/^((?:.+? → ){3}).+((?: → .+?){2})$/, (whole, head: string, tail: string) => (whole.split(' → ').length > 7 ? `${head}…${tail}` : whole));
 
 /**
  * 作業ディレクトリの外へ出さない。
@@ -33,6 +36,7 @@ export const workspaceBoundary: Rule = {
     // 命令を通した書き込みも見る。引数の `path` しか見ていなかったので、`echo x > ../out.txt` が外へ書けた（帳簿の B-033）
     if (call.name === 'run_command') {
       const target = await outsideWrite(argString(call, 'command') ?? '', ctx.root);
+      if (target?.script?.unsure) return deny(unsure(target.script));
       if (target?.script) return deny(`${ranBy(target.script)}作業ディレクトリの外に書き込みます: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
       return target === undefined ? allow
         : deny(`作業ディレクトリの外です: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
@@ -89,9 +93,10 @@ export function protectedPaths(given: string[], opts: { nocase?: boolean; window
       // 書くツールの名前しか見ていなかったので、命令を通せば守っているファイルを書き換えられた（hooks に置いたものは次の git で走る）
       if (call.name === 'run_command') {
         const command = argString(call, 'command') ?? '';
-        const said = commandWriteTargets(command, ctx.root).map((target) => ({ target, script: undefined }));
+        const said = commandWriteTargets(command, ctx.root, true).map((target) => ({ target, script: undefined }));
         // `npm run x` のように package.json の scripts を走らせる命令は、本文の書き込み先も、package.json の場所から読んで照らす（帳簿の B-034）
-        const ran = (await scriptRuns(command, ctx.root)).flatMap((script) => commandWriteTargets(script.body, resolve(ctx.root, script.dir))
+        const runs = await scriptRuns(command, ctx.root);
+        const ran = runs.flatMap((script) => commandWriteTargets(script.body, resolve(ctx.root, script.dir), true)
           .map((target) => ({ target: target === UNKNOWN_WRITE || isAbsolute(target) ? target : join(script.dir, target), script })));
         for (const { target, script } of [...said, ...ran]) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
@@ -108,7 +113,8 @@ export function protectedPaths(given: string[], opts: { nocase?: boolean; window
               : `${rel} は保護されています（${hit}）。命令を通しても書き換えられません。`);
           }
         }
-        return allow;
+        const unread = runs.find((run) => run.unsure !== undefined);
+        return unread && patterns.length > 0 ? deny(unsure(unread)) : allow;
       }
       if (!mayWriteFiles(call.name)) return allow;
 
@@ -531,8 +537,9 @@ export function unshell(command: string): string {
  * 命令が書き込む先の道（照らすためだけ。分からない形は拾わない）。リダイレクト（`>`・`>>`・`>|`・`2>`）の行き先、`tee` の行き先、
  * `cp`・`mv`・`install`・`ln` の行き先（`-t` を含む。フォルダならその中）、`mv`・`rm` の元、`sed -i`・`truncate` の対象、`dd of=` の行き先、
  * PowerShell の `Set-Content`・`Add-Content`・`Out-File` の行き先。変数・`python -c` などの中の書き込みは拾わない。
+ * `touches` は、`touch` の対象も拾う（無ければ作るので、守るファイルの決まりは照らす。清掃員は、作るだけの命令を書き換えと数えない）。
  */
-export function commandWriteTargets(command: string, root?: string): string[] {
+export function commandWriteTargets(command: string, root?: string, touches = false): string[] {
   const out: string[] = [];
   const unq = (w: string) => w.replace(/^["']|["']$/g, '');
   // 引用符の中の `>`・`|` は区切りでもリダイレクトでもない（`echo "a > .env"` を書き込みとして止めていた）。`>` の直後の引用符（`> ".env"`）は行き先なので残す
@@ -544,7 +551,7 @@ export function commandWriteTargets(command: string, root?: string): string[] {
     for (const m of part.matchAll(/\d*>>?\s*(?!&)("[^"]+"|'[^']+'|[^\s;|&<>]+)/g)) out.push(unq(m[1]!));
     const words = part.replace(/\d*>>?\s*(?!&)("[^"]+"|'[^']+'|[^\s;|&<>]+)/g, ' ').trim().split(/\s+/).filter(Boolean).map(unq);
     for (const w of writesOf(words, root)) {
-      if (w.only === 'boundary') continue;
+      if (w.only === 'boundary' && !(touches && /(^|[\\/])touch$/i.test(words[0]!))) continue;
       // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）
       out.push(w.kind === 'into' ? `${w.path.replace(/[\\/]+$/, '')}/_` : w.path);
     }
