@@ -10,7 +10,7 @@ import { access, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
-import { workspaceBoundary, protectedPaths, commandWriteTargets, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
+import { workspaceBoundary, protectedPaths, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
 import { Harness } from '../src/harness/harness.ts';
 import { AuditLog } from '../src/harness/audit.ts';
 import { createRunCommandTool } from '../src/agent/tools/shell.ts';
@@ -170,6 +170,7 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
     const root = await workspace();
     const outside = await tempDir('aas-boundary-target-');
     await writeFile(join(outside, 'f.txt'), 'x');
+    await writeFile(join(root, '..', 'x'), 'x');
     try {
       await symlink(outside, join(root, 'dirl'), 'junction');
       await symlink(join(outside, 'f.txt'), join(root, 'link'));
@@ -180,11 +181,13 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
     } catch { t.skip('この機械ではリンクを作れない'); return; }
     await each('sh', root, true, [
       'echo x > dirl/n', 'echo x > link', 'echo mv > link', 'echo rm x > link', 'echo x > dang', 'echo x > twice', 'echo x > loop', 'cp a dirl', 'cp a link', 'tee dang', 'touch dang',
-      'rm dirl/f.txt', 'rm -rf dirl/', 'mv in.txt dirl', 'mv -t dirl in.txt', 'mv a link && echo x > link', 'cd dirl && echo x > a', 'mkdir dirl/x', 'ln -s x dirl',
+      'rm dirl/f.txt', 'rm di*/f.txt', 'rm .[.]/x', 'rm -rf dirl/', 'mv in.txt dirl', 'mv -t dirl in.txt', 'mv a link && echo x > link', 'cd dirl && echo x > a', 'mkdir dirl/x', 'ln -s x dirl',
     ]);
     await each('sh', root, false, [
-      'mv link other', 'mv in.txt link', 'rm link', 'rm dang', 'rm -rf dirl', 'mv dirl other', 'git rm link', 'ln -sfn sub dirl', 'mkdir -p dirl', 'echo x > inner/a', 'mv in.txt inner',
+      'mv link other', 'mv in.txt link', 'rm link', 'rm dang', 'rm -rf dirl', 'mv dirl other', 'git rm link', 'ln -sfn sub dirl', 'mkdir -p dirl', 'rm di*', 'rm -f s*/x*', "rm 'di*/f.txt'", 'echo x > inner/a', 'mv in.txt inner',
     ]);
+    // 消す命令は `.`・`..` を断る
+    await each('sh', root, false, ['rm -f .*']);
     // `dirl/..` は、リンクの先の親（Windows は、開く前に綴りの上で畳む）
     if (process.platform !== 'win32') await each('sh', root, true, ['echo x > dirl/../a']);
   });
@@ -193,11 +196,71 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
     await each('sh', await workspace(), true, [`echo $(${'('.repeat(200_000)}) > ../x`, `${'$('.repeat(20_000)} > ../x`]);
   });
 
-  test('sed の -e の式を書き込み先と読まず、ファイルは残らず拾う', async () => {
-    assert.deepEqual(commandWriteTargets("sed -i -e '/a/d' -e '/b/d' x y"), ['x', 'y']);
-    assert.deepEqual(commandWriteTargets('sed -i --expression=s/a/b/ .env'), ['.env']);
-    assert.deepEqual(commandWriteTargets("sed -i 's/a/b/' x"), ['x']);
+  test('**まとめた旗・くっ付けた値・省略した長い選択肢も、同じ選択肢として読む**', async () => {
+    const root = await workspace();
+    await each('sh', root, true, [
+      'sed -i -es/x/y/ ../x0', 'sed --in-pl s/x/y/ ../x0', "sed -i -re '/a/d' ../x0", "sed -i'../bak/*' s/a/b/ in.txt", 'cp --target=.. a', 'cp -at.. a', 'install -Dm644 a ../b',
+      'mkdir -pm 700 ../x', 'touch -mr a ../x', 'truncate -cs0 ../x',
+      'git init -qb main ../r', 'git clone -qb master . ../c', 'git worktree add -qb n ../wt', 'git worktree add -fb n ../wt', 'git worktree add -qB n ../wt', 'git format-patch -1 -ko ..',
+      'git config --glob a.b c', 'git config --fil ../cfg a.b c',
+      'env -C.. touch o', "env -S 'touch ../o'", 'env - touch ../o', 'timeout inf touch ../o', 'timeout 5e0 touch ../o', 'nice -n5 touch ../o', 'stdbuf -oL touch ../o',
+    ]);
+    await each('sh', root, false, [
+      "sed -i -re '/^#/d' -e '/^$/d' in.txt", "sed -i -ne '/a/p' -e '/b/p' in.txt", "sed -i -Ee '/a/d' -e '/b/d' in.txt", "sed -i -ze '/a/d' -e '/b/d' in.txt", "sed -ie '/a/d' in.txt",
+      'git clone -qb master ../other sub/q', "git stash push -um '/a -> ../b'", 'touch -mr /etc/hosts a', 'touch -cr ../x0 a', 'cp -vS ../x a b', 'git clone -qo up ../x sub/x',
+    ]);
   });
+
+  test('**走らない cd・失敗した cd は、移ったことにしない**', async () => {
+    const root = await workspace();
+    await each('sh', root, true, [
+      '[ -d dist ] && cd dist; echo x > ../o', 'ls; cd none; echo x > ../o', 'mkdir new; cd none; touch ../o', 'false && cd sub; touch ../o', 'true || cd sub; touch ../o', '! true && cd sub; touch ../o',
+      'if false; then cd sub; fi; touch ../o', 'if [ -d none ]; then cd none; else cd sub/..; fi; touch ../o', 'case b in a) cd sub;; esac; touch ../o', 'while false; do cd sub; done; touch ../o',
+      'f() { cd sub; }; touch ../o', '(f() { cd sub; }); f; touch ../o', 'f() { cd ..; }; f; touch o', 'f() { touch ../o; }; trap f EXIT', 'npm test || cd ..; touch o', 'npm test || exit 1; touch ../o', 'grep -q a b && cd sub; touch ../o',
+      '{ cd sub; touch y; } > ../o', '(cd sub; exit 1) || touch ../o',
+    ]);
+    await each('sh', root, false, [
+      '[ -d sub ] && cd sub; touch ../o', 'npm run build && cd dist; touch ../o', 'npm test && cd sub; touch ../o', 'cd none || exit 1; touch ../o', '[ -d none ] && { cd none; touch ../o; }',
+      '[ -d new ] || mkdir new; cd new; touch ../o', 'if [ -d sub ]; then cd sub; else cd ..; fi; touch ../o', 'case a in a) cd sub;; *) cd ..;; esac; touch ../o', 'case sub in x|(s*) cd ..;; esac; ls',
+      'f() { cd sub; }; f; touch ../o', 'for i in 1 2; do (cd sub && touch ../o); done', '{ cd sub; }; touch ../o', 'if true\nthen cd sub\nfi\ntouch ../o',
+      'HOME=$PWD/sub; export HOME; echo x > ~/a', 'HOME=$PWD/sub git config --global a.b c', 'cd sub &\\\n& echo x > ../p',
+    ]);
+    await each('sh', root, true, ['HOME=..; cd; touch o', 'HOME=/tmp; echo x > ~/a']);
+  });
+
+  test('dash の `&>` は「裏へ回す `&`」と `>`。bash では、両方の出力のリダイレクト', async () => {
+    const root = await workspace();
+    assert.equal(await outsideWriteTarget('cd sub && echo x &> ../p', root, 'sh', 'dash'), '../p');
+    assert.equal(await outsideWriteTarget('cd sub && echo x &> ../p', root, 'sh', 'bash'), undefined);
+    for (const kind of ['dash', 'bash'] as const) assert.equal(await outsideWriteTarget('echo x &> ../p', root, 'sh', kind), '../p');
+  });
+
+  test('`case` の選びの `)` で置き換えを終えない。区切りの語へ続く本文の行（`\\` で終わる行）で、本文を終えない', async () => {
+    const root = await workspace();
+    await each('sh', root, true, ['echo $(case a in a) touch ../o;; esac)', 'case x in y) ;; x) touch ../o;; esac', "cat <<'EOF'\nx\\\nEOF\necho x > ../o"]);
+    await each('sh', root, false, ['cat <<EOF > a\nx\\\nEOF\n> ../o\nEOF', 'echo $(case a in a) echo b;; esac) > a']);
+  });
+
+  test('**cmd: if・for・call の後ろの命令も読む**', async () => {
+    const root = await workspace();
+    await writeFile(join(root, 'a'), '');
+    await each('cmd', root, true, [
+      'if not exist ..\\d mkdir ..\\d', 'if not exist ..\\d (mkdir ..\\d)', 'if exist ..\\x0 del ..\\x0', 'if exist a (del ..\\x0) else (del a)', 'if exist a (del a) else del ..\\x0',
+      'if /i "%A%"=="b" del ..\\x', 'if a == b del ..\\x', 'if a equ b del ..\\x', 'for %i in (1 2) do copy a ..\\b', 'call del ..\\x0', 'if exist none (cd sub) & echo x > ..\\a', 'if exist a (del a) & del ..\\x',
+    ]);
+    await each('cmd', root, false, [
+      'if not exist sub\\d mkdir sub\\d', 'if exist a (del a) else (del b)', 'if exist sub (cd sub) & echo x > ..\\a', 'for %i in (..\\1 ..\\2) do echo %i', 'for %i in (1 2) do copy a sub\\b',
+      'call npm test > out.log', 'echo if exist a (del ..\\x)', 'if a==b echo "x > ..\\y"',
+    ]);
+  });
+});
+
+// 外への書き込みの読み方を直しても、守るファイルの決まりが読む道は減らさない（引用符の読み方を替えて、一度減らした）
+test('外した引用符の間の `>` で、守っているファイルに書く命令は止める', async () => {
+  const root = await tempDir('aas-boundary-guarded-');
+  const call = { id: 'c', name: 'run_command', args: { command: 'echo \\" > .env it\\\'s \\"' } };
+  const ctx = { root, history: [], instruction: '', signal: new AbortController().signal };
+  assert.equal((await protectedPaths(['**/.env']).pre!(call, ctx)).kind, 'deny');
 });
 
 // 既定の守りと並べても、作業場の中の普通のファイルへの書き込みは止めない（守るのは守っているファイルだけ、という決まりのまま）

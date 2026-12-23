@@ -9,16 +9,31 @@
 /** 殻の種類。`sh` は `/bin/sh -c`、`cmd` は cmd.exe（`src/agent/shell-exec.ts` の `spawnPlan` が選ぶ方）。 */
 export type ShellKind = 'sh' | 'cmd';
 
-/** 命令 1 つ分。`end` は、その命令を終えた繋ぎ（文字列の終わりなら空）。 */
-export interface ShellCommand {
-  words: string[];
+/** 命令の並び。`background` は、`&` で裏へ回す並び（中でフォルダを移っても、続きの場所は変わらない）。 */
+export type Script = Step[];
+export interface Step { parts: Part[]; background: boolean }
+/** `&&`・`||` で繋いだ 1 つ分（パイプの並び）。`negate` は、頭の `!`。 */
+export interface Part { op: '' | '&&' | '||'; negate: boolean; pipe: Node[] }
+
+interface Common {
   /** リダイレクトで書く道。 */
   writes: string[];
-  end: string;
+  /** 語の中で走る命令（裸の `$( )`・バッククォート・`>( )`）。`"…"` の中のものは入れない（承認が訊く）。 */
+  subs: Script[];
 }
 
-/** 命令の並び。`(` と `)` は、殻がフォルダの移動を中だけに留める範囲（sh の括弧と、裸の `$( )`・バッククォート）。 */
-export type ShellItem = ShellCommand | '(' | ')';
+export type Node = Common & (
+  | { type: 'simple'; words: string[] }
+  /** `( … )`（`sub`）と `{ … }`。cmd の括弧は、フォルダの移動を中に留めないので `{ … }` と同じ。 */
+  | { type: 'group'; sub: boolean; body: Script }
+  | { type: 'if'; arms: Array<{ test: Script; body: Script }>; otherwise?: Script }
+  /** `test` の無いものは `for`。 */
+  | { type: 'loop'; test?: Script; until: boolean; body: Script }
+  | { type: 'case'; word: string; arms: Array<{ patterns: string[]; body: Script; fall: boolean }> }
+  | { type: 'function'; name: string; body: Node }
+  /** cmd の `if` の条件。`exist` は `if exist x` の x（ほかの条件では undefined）。 */
+  | { type: 'exist'; path: string | undefined; negate: boolean }
+);
 
 /** 殻が利用者のフォルダに置き換える綴り。語の中では私用領域の 1 字にしておき、道にするときと人に見せるときに戻す。 */
 const HOME_FORMS = ['~', '$HOME', '${HOME}', '%USERPROFILE%', '%HOMEDRIVE%%HOMEPATH%'];
@@ -28,19 +43,29 @@ const homeMark = (form: string): string => String.fromCharCode(HOME_BASE + HOME_
 /** 走るときに中身が決まる所の頭（変数の `$`・`%`、命令の置き換え）。引用符や `\` で外した、ただの文字の `$` と分ける。 */
 const LIVE_DOLLAR = '\ue010';
 const LIVE_PERCENT = '\ue011';
+/** 在るファイルの名前に広がる `*`・`?`・`[`。引用符や `\` で外したものと分ける。 */
+const GLOB_FORMS = '*?[';
+const GLOB_MARK = /[\ue020-\ue022]/;
+const [ANY, ONE, SET] = ['\ue020', '\ue021', '\ue022'] as const;
 
-/** 利用者のフォルダ（`~`）を指す道。命令に綴りが出ない書き込み先（`git config --global`）を組むため。 */
-export const HOME_WORD = homeMark('~');
+/** 命令が読む利用者のフォルダ（`git config --global` の書く先）。`HOME=x git …` では、語の中の `~` と違う所になる。 */
+export const COMMAND_HOME = '\ue012';
 
 /** 私用領域の字を、書かれていた綴りに戻す。 */
 export function spelled(word: string): string {
   return word.replace(HOME_MARK, (c) => HOME_FORMS[c.charCodeAt(0) - HOME_BASE]!)
-    .replaceAll(LIVE_DOLLAR, '$').replaceAll(LIVE_PERCENT, '%');
+    .replace(/[\ue020-\ue022]/g, (c) => GLOB_FORMS[c.charCodeAt(0) - 0xe020]!)
+    .replaceAll(LIVE_DOLLAR, '$').replaceAll(LIVE_PERCENT, '%').replaceAll(COMMAND_HOME, '~');
 }
 
-/** 利用者のフォルダを表す字を、その道に置き換える。ほかの変数は綴りのまま。 */
+/** 利用者のフォルダを表す字を、その道に置き換える。ほかの私用領域の字は残す。 */
 export function withHome(word: string, home: string): string {
-  return spelled(word.replace(HOME_MARK, () => home));
+  return word.replace(HOME_MARK, () => home);
+}
+
+/** 利用者のフォルダを表す字が在るか。 */
+export function hasHome(word: string): boolean {
+  return word.search(HOME_MARK) >= 0;
 }
 
 /** 走るときに中身が決まる語か（利用者のフォルダは読めるので含めない）。 */
@@ -48,260 +73,500 @@ export function isDynamic(word: string): boolean {
   return word.includes(LIVE_DOLLAR) || word.includes(LIVE_PERCENT);
 }
 
-/** sh で、命令の名前の前に来る予約語。 */
-export const SH_KEYWORDS: ReadonlySet<string> = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}']);
+/** 在るファイルの名前に広がる語か。 */
+export function hasGlob(word: string): boolean {
+  return GLOB_MARK.test(word);
+}
 
-/** 入れ子（`$( $( … ) )`）を読む深さの上限。これより深い所は、ただの文字として読む。 */
+/** `*`・`?`・`[…]` の型（道の 1 区切り、`case` の選び）を、名前と照らす形にする。 */
+export function globMatcher(pattern: string): RegExp {
+  const literal = (text: string): string => spelled(text).replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&');
+  let out = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i]!;
+    if (c === ANY) out += '.*';
+    else if (c === ONE) out += '.';
+    else if (c === SET) {
+      const m = /^([!^]?)(\]?(?:\[:\w+:\]|[^\]])*)\]/.exec(pattern.slice(i + 1).replaceAll(SET, '['));
+      if (!m) { out += '\\['; continue; }
+      const names: Record<string, string> = { alpha: 'A-Za-z', digit: '0-9', alnum: 'A-Za-z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', xdigit: '0-9A-Fa-f' };
+      const body = m[2]!.replace(/[\\\]^[]/g, '\\$&').replace(/\\\[:(\w+):\\\]/g, (_, name: string) => names[name] ?? '');
+      out += `[${m[1] ? '^' : ''}${body}]`;
+      i += m[0].length;
+    } else out += literal(c);
+  }
+  // 逆順の範囲（`[z-a]`）は、何にも当たらない
+  try { return new RegExp(`^${out}$`, 's'); } catch { return /$^/; }
+}
+
+/** 入れ子（`$( $( … ) )`・括弧・`if`）を読む深さの上限。これより深い所の括弧と予約語は、読み飛ばす。 */
 const MAX_DEPTH = 50;
 
-type Expect = 'write' | 'dup' | 'read' | 'body';
+/** `&>` の読み方。bash は両方の出力のリダイレクト、dash は「裏へ回す `&`」と `>`。 */
+export type AmpersandKind = 'bash' | 'dash';
 
-/** 語とリダイレクトを組み立てる所。sh と cmd で同じ。 */
-class Builder {
-  readonly items: ShellItem[] = [];
-  words: string[] = [];
-  writes: string[] = [];
-  /** 書きかけの語。undefined は、語の外。 */
-  cur: string | undefined;
-  /** 書きかけの語が、引用符も `\` も含まないか。 */
-  bare = true;
-  expect: Expect | undefined;
-  /** ヒアドキュメントの区切りの語を読んだ。 */
-  onBody: (delimiter: string) => void = () => {};
-
-  add(text: string, quoted = false): void {
-    this.cur = (this.cur ?? '') + text;
-    if (quoted) this.bare = false;
-  }
-
-  /** 語を閉じる。裸の語（引用符なし）なら、その語を返す。 */
-  word(): string | undefined {
-    const w = this.cur;
-    if (w === undefined) return undefined;
-    const bare = this.bare;
-    this.cur = undefined;
-    this.bare = true;
-    const expect = this.expect;
-    this.expect = undefined;
-    if (expect === undefined) this.words.push(w);
-    // `>&2`・`>&-` は向け先。`>&file` は、bash ではファイルに書く
-    else if (expect === 'write' || (expect === 'dup' && !/^(\d+-?|-)$/.test(w))) this.writes.push(w);
-    else if (expect === 'body') this.onBody(spelled(w));
-    return expect === undefined && bare ? w : undefined;
-  }
-
-  /** リダイレクトの演算子を読んだ。直前に付いた数字（`2>`）は、語ではなく番号。 */
-  redirect(expect: Expect): void {
-    if (this.cur !== undefined && this.bare && /^\d+$/.test(this.cur)) this.cur = undefined;
-    this.word();
-    this.expect = expect;
-  }
-
-  /** 置き換えの中の命令。長いと引数の数の上限に当たるので、広げて渡さない。 */
-  inner(items: readonly ShellItem[]): void {
-    this.items.push('(');
-    for (const item of items) this.items.push(item);
-    this.items.push(')');
-  }
-
-  end(by: string): void {
-    this.word();
-    this.expect = undefined;
-    if (this.words.length > 0 || this.writes.length > 0) this.items.push({ words: this.words, writes: this.writes, end: by });
-    this.words = [];
-    this.writes = [];
-  }
+/** 命令を読む。読み切れない形（閉じていない括弧など）でも、投げずに読めた所までを返す。 */
+export function readShell(command: string, shell: ShellKind, ampersand: AmpersandKind = 'bash'): Script {
+  return shell === 'cmd' ? new CmdReader(command).script(NONE) : new ShReader(command, ampersand, 0).script(NONE);
 }
 
-/** 命令を、繋ぎで分けた命令の並びに読む。 */
-export function readShell(command: string, shell: ShellKind): ShellItem[] {
-  return shell === 'cmd' ? readCmd(command) : new ShReader(command).read('', 0);
-}
+const NONE: ReadonlySet<string> = new Set();
+const ends = (...words: string[]): ReadonlySet<string> => new Set(words);
 
-class ShReader {
-  private i = 0;
-  private readonly src: string;
-  private bodies: Array<{ delimiter: string; tabs: boolean }> = [];
-  /** `((` の閉じを探して見つからなかった回数（探すたびに終わりまで読むので、上限を置く）。 */
-  private misses = 0;
+type Token =
+  | { kind: 'word'; text: string; bare: boolean; subs: Script[] }
+  /** `path` の無いものは、読むだけ・向け先。 */
+  | { kind: 'redirect'; path?: string; subs: Script[] }
+  /** 繋ぎと括弧。空は、文字列の終わり。 */
+  | { kind: 'op'; text: string; at: number };
+
+/** 命令の頭に来たら、命令ではなく構文の一部になる語。 */
+const OPENERS = new Set(['{', 'if', 'while', 'until', 'for', 'case', 'function']);
+const CLOSERS = new Set(['}', 'then', 'elif', 'else', 'fi', 'do', 'done', 'esac']);
+
+/** 並び・`&&`・パイプの組み立て。sh と cmd で同じ。 */
+abstract class Reader {
+  protected i = 0;
+  protected src: string;
+  private held: Token | undefined;
 
   constructor(src: string) { this.src = src; }
 
-  /** `end`（空なら文字列の終わり、`)` なら対の閉じ括弧）まで読む。 */
-  read(end: '' | ')', depth: number): ShellItem[] {
-    const { src } = this;
-    const b = new Builder();
-    let open = 0;
-    /** `[[ … ]]` の中。`>` は比べる演算子で、`&&`・`|`・括弧も命令の繋ぎではない。 */
-    let test = false;
-    const word = (): void => {
-      const w = b.word();
-      if (w === '[[' && b.words.findIndex((x) => !SH_KEYWORDS.has(x)) === b.words.length - 1) test = true;
-      else if (w === ']]') test = false;
-    };
-    while (this.i < src.length) {
-      const c = src[this.i]!;
-      const next = src[this.i + 1] ?? '';
-      if (c === '\\') {
-        this.i += 2;
-        if (next !== '\n') b.add(next === '' ? c : next, true);
-      } else if (c === "'") {
-        const close = src.indexOf("'", this.i + 1);
-        const to = close < 0 ? src.length : close;
-        b.add(src.slice(this.i + 1, to), true);
-        this.i = to + 1;
-      } else if (c === '"') {
-        this.i += 1;
-        this.doubleQuoted(b, depth);
-      } else if (c === '$') {
-        this.dollar(b, false, depth);
-      } else if (c === '`') {
-        // 引用符の外の置き換えは、その場で走る命令。中も読む
-        const inner = this.backquoted();
-        if (depth < MAX_DEPTH) b.inner(new ShReader(inner).read('', depth + 1));
-        b.add(`${LIVE_DOLLAR}(…)`);
-      } else if (c === ' ' || c === '\t') {
-        word();
-        this.i += 1;
-      } else if (c === '\n') {
-        test = false;
-        word();
-        b.end('\n');
-        this.i += 1;
-        this.skipBodies();
-      } else if (c === '#' && b.cur === undefined) {
-        const eol = src.indexOf('\n', this.i);
-        this.i = eol < 0 ? src.length : eol;
-      } else if (c === ';') {
-        test = false;
-        b.end(';');
-        this.i += 1;
-      } else if (test) {
-        b.add(c);
-        this.i += 1;
-      } else if (c === '&' && next === '>') {
-        word();
-        this.i += src[this.i + 2] === '>' ? 3 : 2;
-        b.redirect('write');
-      } else if (c === '&' || c === '|') {
-        const by = next === c ? c + c : c;
-        // `|&` は、標準エラーも渡すパイプ
-        this.i += by.length === 2 || (c === '|' && next === '&') ? 2 : 1;
-        b.end(by);
-      } else if (c === '>' || c === '<') {
-        this.redirect(b);
-      } else if (c === '(') {
-        const at = b.cur === undefined && next === '(' && b.words.every((x) => SH_KEYWORDS.has(x)) ? this.arithmeticEnd(this.i) : -1;
-        if (at >= 0) {
-          this.i = at;
-          b.words.push('((');
-        } else {
-          b.end('(');
-          b.items.push('(');
-          open += 1;
-          this.i += 1;
-        }
-      } else if (c === ')') {
-        if (open === 0 && end === ')') break;
-        b.end(')');
-        // 対の無い `)` は、`case` の選び（`a) 命令 ;;`）
-        if (open > 0) { b.items.push(')'); open -= 1; }
-        this.i += 1;
-      } else if (c === '~' && b.cur === undefined && /^[/\s;|&<>()]?$/.test(next)) {
-        b.add(HOME_WORD);
-        this.i += 1;
-      } else {
-        b.add(c);
-        this.i += 1;
-      }
-    }
-    b.end('');
-    for (; open > 0; open -= 1) b.items.push(')');
-    this.i += 1;
-    return b.items;
+  protected abstract lex(): Token;
+  protected abstract command(): Node;
+
+  protected peek(): Token { return this.held ??= this.lex(); }
+  protected take(): Token { const t = this.peek(); this.held = undefined; return t; }
+  /** 次の語が、引用符の無いこの語（か、この繋ぎ）か。 */
+  protected at(text: string): boolean {
+    const t = this.peek();
+    return t.kind === 'op' ? t.text === text : t.kind === 'word' && t.bare && t.text === text;
   }
 
-  private redirect(b: Builder): void {
-    const { src } = this;
-    const rest = src.slice(this.i, this.i + 3);
+  /** `stop` の語か繋ぎ（命令の頭に来たもの）の手前まで読む。 */
+  script(stop: ReadonlySet<string>): Script {
+    const steps: Script = [];
+    for (;;) {
+      const t = this.peek();
+      if (t.kind === 'op' && t.text === '') return steps;
+      if (t.kind !== 'redirect' && (t.kind === 'op' || t.bare) && stop.has(t.text)) return steps;
+      // 区切りと、対の無い `)`・`;;`
+      if (t.kind === 'op' && t.text !== '(') { this.take(); continue; }
+      const parts = this.parts(stop);
+      const background = this.at('&');
+      steps.push({ parts, background });
+    }
+  }
+
+  private parts(stop: ReadonlySet<string>): Part[] {
+    const parts: Part[] = [];
+    let op: Part['op'] = '';
+    for (;;) {
+      const part: Part = { op, negate: false, pipe: [] };
+      while (this.at('!')) { this.take(); part.negate = !part.negate; }
+      for (;;) {
+        part.pipe.push(this.command());
+        if (!this.at('|')) break;
+        this.take();
+        this.lines();
+      }
+      parts.push(part);
+      const next = this.at('&&') ? '&&' : this.at('||') ? '||' : undefined;
+      if (next === undefined) return parts;
+      op = next;
+      this.take();
+      this.lines();
+      if (this.at('') || [...stop].some((word) => this.at(word))) return parts;
+    }
+  }
+
+  /** 繋ぎの後ろの改行を飛ばす。 */
+  protected lines(): void {
+    while (this.at('\n')) this.take();
+  }
+}
+
+class ShReader extends Reader {
+  private readonly ampersand: AmpersandKind;
+  private depth: number;
+  private bodies: Array<{ delimiter: string; tabs: boolean; quoted: boolean }> = [];
+  /** `[[ … ]]` の中。`>` は比べる演算子で、`&&`・`|`・括弧も命令の繋ぎではない。 */
+  private test = false;
+  /** `((` の閉じを探して見つからなかった回数（探すたびに終わりまで読むので、上限を置く）。 */
+  private misses = 0;
+  private joins = 0;
+
+  constructor(src: string, ampersand: AmpersandKind, depth: number) {
+    super(src);
+    this.ampersand = ampersand;
+    this.depth = depth;
+  }
+
+  private nested(stop: ReadonlySet<string>): Script {
+    const { test } = this;
+    this.test = false;
+    this.depth += 1;
+    const body = this.script(stop);
+    this.depth -= 1;
+    this.test = test;
+    return body;
+  }
+
+  protected command(): Node {
+    const node = { writes: [] as string[], subs: [] as Script[] };
+    // 深すぎる入れ子の始まりと、場所の違う予約語は、読み飛ばす
+    for (;;) {
+      const t = this.peek();
+      if (t.kind === 'op' && t.text === '(' && this.depth >= MAX_DEPTH) this.take();
+      else if (t.kind === 'word' && t.bare && (CLOSERS.has(t.text) || (this.depth >= MAX_DEPTH && OPENERS.has(t.text)))) this.take();
+      else break;
+    }
+    const t = this.peek();
+    if (t.kind === 'op' && t.text === '(') {
+      const end = this.src[t.at + 1] === '(' ? this.arithmeticEnd(t.at) : -1;
+      this.take();
+      if (end >= 0) {
+        this.i = end;
+        return this.redirects({ ...node, type: 'simple', words: ['(('] });
+      }
+      const body = this.nested(ends(')'));
+      this.take();
+      return this.redirects({ ...node, type: 'group', sub: true, body });
+    }
+    if (t.kind !== 'word' || !t.bare) return this.simple(node, []);
+    if (t.text === 'time') {
+      // bash の `time { …; }`。命令の前の `time` は、前に付く命令として読む
+      this.take();
+      const next = this.peek();
+      const compound = next.kind === 'op' ? next.text === '(' : next.kind === 'word' && next.bare && OPENERS.has(next.text);
+      return compound ? this.command() : this.simple(node, ['time']);
+    }
+    if (!OPENERS.has(t.text)) return this.simple(node, []);
+    this.take();
+    switch (t.text) {
+      case '{': return this.redirects({ ...node, type: 'group', sub: false, body: this.until('}') });
+      case 'if': {
+        const arms: Array<{ test: Script; body: Script }> = [];
+        for (;;) {
+          const test = this.until('then');
+          arms.push({ test, body: this.nested(ends('elif', 'else', 'fi')) });
+          if (!this.at('elif')) break;
+          this.take();
+        }
+        const more = this.at('else');
+        this.take();
+        return this.redirects({ ...node, type: 'if', arms, ...(more ? { otherwise: this.until('fi') } : {}) });
+      }
+      case 'for': {
+        const at = this.peek();
+        if (at.kind === 'op' && at.text === '(') {
+          const end = this.arithmeticEnd(at.at);
+          if (end >= 0) { this.take(); this.i = end; }
+        }
+        while (this.peek().kind !== 'op' && !this.at('do')) {
+          const w = this.take();
+          if (w.kind === 'word') node.subs.push(...w.subs);
+        }
+        this.until('do');
+        return this.redirects({ ...node, type: 'loop', until: false, body: this.until('done') });
+      }
+      case 'case': return this.redirects(this.cases(node));
+      case 'function': {
+        const name = this.take();
+        if (this.at('(')) { this.take(); if (this.at(')')) this.take(); }
+        return this.define(node, name.kind === 'word' ? name.text : '');
+      }
+      default: {
+        const test = this.until('do');
+        return this.redirects({ ...node, type: 'loop', test, until: t.text === 'until', body: this.until('done') });
+      }
+    }
+  }
+
+  /** この語の手前までを読んで、その語も読み終える。 */
+  private until(word: string): Script {
+    const body = this.nested(ends(word));
+    this.take();
+    return body;
+  }
+
+  private define(node: Common, name: string): Node {
+    this.lines();
+    this.depth += 1;
+    const body = this.command();
+    this.depth -= 1;
+    return { ...node, type: 'function', name, body };
+  }
+
+  private cases(node: Common): Node {
+    const word = this.take();
+    if (word.kind === 'word') node.subs.push(...word.subs);
+    this.lines();
+    if (this.at('in')) this.take();
+    const arms: Array<{ patterns: string[]; body: Script; fall: boolean }> = [];
+    for (;;) {
+      this.lines();
+      if (this.at('esac') || this.at('')) break;
+      if (this.at('(')) this.take();
+      const patterns: string[] = [];
+      while (!this.at(')') && !this.at('')) {
+        const p = this.take();
+        if (p.kind === 'word') patterns.push(p.text);
+      }
+      this.take();
+      const body = this.nested(ends(';;', ';&', 'esac'));
+      arms.push({ patterns, body, fall: this.at(';&') });
+      if (!this.at('esac')) this.take();
+    }
+    this.take();
+    return { ...node, type: 'case', word: word.kind === 'word' ? word.text : '', arms };
+  }
+
+  /** 構文の後ろに付いたリダイレクト（`{ …; } > x`）。 */
+  private redirects(node: Node): Node {
+    for (;;) {
+      const t = this.peek();
+      if (t.kind !== 'redirect') return node;
+      this.take();
+      this.add(node, t);
+    }
+  }
+
+  private add(node: Common, t: Token): void {
+    if (t.kind === 'op') return;
+    node.subs.push(...t.subs);
+    if (t.kind === 'redirect' && t.path !== undefined) node.writes.push(t.path);
+  }
+
+  private simple(node: Common, words: string[]): Node {
+    for (;;) {
+      const t = this.peek();
+      if (t.kind === 'op') {
+        if (t.text !== '(') return { ...node, type: 'simple', words };
+        this.take();
+        if (words.length === 1 && this.at(')') && !words[0]!.includes('=')) {
+          this.take();
+          return this.define(node, words[0]!);
+        }
+        // bash の `a=(x y)` と、読めない括弧
+        if (this.depth < MAX_DEPTH) {
+          node.subs.push(this.nested(ends(')')));
+          this.take();
+        }
+        continue;
+      }
+      this.take();
+      this.add(node, t);
+      if (t.kind !== 'word') continue;
+      if (words.length === 0 && t.bare && t.text === '[[') this.test = true;
+      words.push(t.text);
+    }
+  }
+
+  protected lex(): Token {
+    for (;;) {
+      const c = this.src[this.i];
+      if (c === ' ' || c === '\t') this.i += 1;
+      else if (c === '\\' && this.src[this.i + 1] === '\n') this.i += 2;
+      else if (c === '#') {
+        const eol = this.src.indexOf('\n', this.i);
+        this.i = eol < 0 ? this.src.length : eol;
+      } else break;
+    }
+    this.join();
+    const at = this.i;
+    const c = this.src[at] ?? '';
+    const next = this.src[at + 1] ?? '';
+    const op = (text: string, length = text.length): Token => { this.i += length; return { kind: 'op', text, at }; };
+    if (c === '') return op('');
+    if (c === '\n') {
+      this.test = false;
+      this.i += 1;
+      this.skipBodies();
+      return { kind: 'op', text: '\n', at };
+    }
+    if (c === ';') {
+      this.test = false;
+      if (this.src.startsWith(';;&', at)) return op(';&', 3);
+      return op(next === ';' || next === '&' ? c + next : c);
+    }
+    if (!this.test) {
+      if (c === '&' && next === '>' && this.ampersand === 'bash') {
+        this.i += this.src[at + 2] === '>' ? 3 : 2;
+        return this.redirect('write');
+      }
+      if (c === '&') return op(next === '&' ? '&&' : '&');
+      // `|&` は、標準エラーも渡すパイプ
+      if (c === '|') return next === '|' ? op('||') : op('|', next === '&' ? 2 : 1);
+      if (c === '(' || c === ')') return op(c);
+      if ((c === '>' || c === '<') && next !== '(') return this.operator();
+    }
+    const word = this.word();
+    // 直前に付いた数字（`2>`）は、語ではなく番号
+    if (word.bare && /^\d+$/.test(word.text) && !this.test && /^[<>]/.test(this.src.slice(this.i, this.i + 1))) {
+      this.join();
+      return this.operator();
+    }
+    if (this.test && word.bare && word.text === ']]') this.test = false;
+    return { kind: 'word', ...word };
+  }
+
+  /** 繋ぎの記号の途中の、行の継ぎ（`&`・`\` と改行・`&`）を詰める。詰めるたびに全部を写すので、上限を置く。 */
+  private join(): void {
+    for (let k = 1; k <= 3 && /[&|;<>($~]/.test(this.src[this.i + k - 1] ?? ''); k += 1) {
+      while (this.src.startsWith('\\\n', this.i + k) && (this.joins += 1) <= 1000) this.src = this.src.slice(0, this.i + k) + this.src.slice(this.i + k + 2);
+    }
+  }
+
+  private operator(): Token {
+    const rest = this.src.slice(this.i, this.i + 3);
     const op = ['<<<', '<<-', '<<', '<>', '<&', '<', '>>', '>|', '>&', '>'].find((o) => rest.startsWith(o))!;
     this.i += op.length;
-    if (op === '<<' || op === '<<-') {
-      b.redirect('body');
-      b.onBody = (delimiter) => this.bodies.push({ delimiter, tabs: op === '<<-' });
-    } else b.redirect(op === '>&' ? 'dup' : op.startsWith('<') && op !== '<>' ? 'read' : 'write');
-    // `>( … )`・`<( … )` は道ではなく、中で走る命令。語が続かないので、行き先は無い（`(` が命令を分ける）
+    if (op === '<<' || op === '<<-') return this.redirect('body', op === '<<-');
+    return this.redirect(op === '>&' ? 'dup' : op.startsWith('<') && op !== '<>' ? 'read' : 'write');
+  }
+
+  /** リダイレクトの演算子の後ろの語まで読む。語が無ければ、行き先は無い。 */
+  private redirect(expect: 'write' | 'dup' | 'read' | 'body', tabs = false): Token {
+    while (/^(?:[ \t]|\\\n)/.test(this.src.slice(this.i, this.i + 2))) this.i += this.src[this.i] === '\\' ? 2 : 1;
+    this.join();
+    const inner = /^[<>]\(/.test(this.src.slice(this.i, this.i + 2));
+    if (!inner && /^[\n;&|<>()]?$/.test(this.src[this.i] ?? '')) return { kind: 'redirect', subs: [] };
+    const { text, bare, subs } = this.word();
+    if (expect === 'body') this.bodies.push({ delimiter: spelled(text), tabs, quoted: !bare });
+    // `>&2`・`>&-` は向け先。`>&file` は、bash ではファイルに書く。`>( … )` は道ではない
+    const writes = !inner && (expect === 'write' || (expect === 'dup' && !/^(\d+-?|-)$/.test(text)));
+    return { kind: 'redirect', subs, ...(writes ? { path: text } : {}) };
   }
 
   /** ヒアドキュメントの本文（区切りの語だけの行まで）を飛ばす。命令ではない。 */
   private skipBodies(): void {
     const { src } = this;
-    for (const { delimiter, tabs } of this.bodies) {
+    for (const { delimiter, tabs, quoted } of this.bodies) {
       while (this.i < src.length) {
-        const eol = src.indexOf('\n', this.i);
-        const line = src.slice(this.i, eol < 0 ? src.length : eol);
-        this.i = eol < 0 ? src.length : eol + 1;
+        let line = '';
+        for (;;) {
+          const eol = src.indexOf('\n', this.i);
+          line += src.slice(this.i, eol < 0 ? src.length : eol);
+          this.i = eol < 0 ? src.length : eol + 1;
+          // 区切りの語に引用符が無ければ、`\` で終わる行は次の行へ続く
+          if (quoted || eol < 0 || !/(?:^|[^\\])(?:\\\\)*\\$/.test(line)) break;
+          line = line.slice(0, -1);
+        }
         if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
       }
     }
     this.bodies = [];
   }
 
-  private doubleQuoted(b: Builder, depth: number): void {
-    const { src } = this;
-    b.add('', true);
-    while (this.i < src.length) {
-      const c = src[this.i]!;
+  /** 語を 1 つ読む。引用符の部分と裸の部分が続いている限り、1 つの語。 */
+  private word(): { text: string; bare: boolean; subs: Script[] } {
+    const start = this.i;
+    const w = { text: '', bare: true, subs: [] as Script[] };
+    const add = (text: string, quoted: boolean): void => {
+      w.text += text;
+      if (quoted) w.bare = false;
+    };
+    while (this.i < this.src.length) {
+      const c = this.src[this.i]!;
+      const next = this.src[this.i + 1] ?? '';
+      if (' \t\n;'.includes(c)) break;
+      if (c === '\\') {
+        this.i += 2;
+        if (next !== '\n') add(next === '' ? c : next, true);
+      } else if (c === "'") {
+        const close = this.src.indexOf("'", this.i + 1);
+        const to = close < 0 ? this.src.length : close;
+        add(this.src.slice(this.i + 1, to), true);
+        this.i = to + 1;
+      } else if (c === '"') {
+        this.i += 1;
+        this.doubleQuoted(add);
+      } else if (c === '$') {
+        this.dollar(add, false, w.subs);
+      } else if (c === '`') {
+        // 引用符の外の置き換えは、その場で走る命令。中も読む
+        const inner = this.backquoted();
+        if (this.depth < MAX_DEPTH) w.subs.push(new ShReader(inner, this.ampersand, this.depth + 1).script(NONE));
+        add(`${LIVE_DOLLAR}(…)`, false);
+      } else if ((c === '<' || c === '>') && next === '(' && !this.test && w.text === '') {
+        this.i += 2;
+        if (this.depth < MAX_DEPTH) {
+          w.subs.push(this.nested(ends(')')));
+          this.take();
+        }
+        add(`${LIVE_DOLLAR}(…)`, false);
+      } else if (!this.test && '&|<>()'.includes(c)) {
+        break;
+      } else if (c === '~' && this.i === start && /^[/\s;|&<>()]?$/.test(next)) {
+        add(homeMark('~'), false);
+        this.i += 1;
+      } else {
+        const glob = this.test ? -1 : GLOB_FORMS.indexOf(c);
+        add(glob < 0 ? c : String.fromCharCode(0xe020 + glob), false);
+        this.i += 1;
+      }
+    }
+    // 閉じの無い `[`（命令の名前の `[`）は、ただの文字
+    if (!w.text.includes(']', w.text.indexOf(SET))) w.text = w.text.replaceAll(SET, '[');
+    return w;
+  }
+
+  private doubleQuoted(add: (text: string, quoted: boolean) => void): void {
+    add('', true);
+    while (this.i < this.src.length) {
+      const c = this.src[this.i]!;
       if (c === '"') { this.i += 1; return; }
       if (c === '\\') {
-        const next = src[this.i + 1] ?? '';
+        const next = this.src[this.i + 1] ?? '';
         // `"…"` の中の `\` は、この字の前でだけ外す。ほかの字の前では、`\` もそのまま残る
-        if (next !== '\n') b.add(/^[$`"\\]$/.test(next) ? next : c + next, true);
+        if (next !== '\n') add(/^[$`"\\]$/.test(next) ? next : c + next, true);
         this.i += 2;
-      } else if (c === '$') this.dollar(b, true, depth);
-      else if (c === '`') { this.backquoted(); b.add(`${LIVE_DOLLAR}(…)`, true); }
-      else { b.add(c, true); this.i += 1; }
+      } else if (c === '$') this.dollar(add, true, []);
+      else if (c === '`') { this.backquoted(); add(`${LIVE_DOLLAR}(…)`, true); }
+      else { add(c, true); this.i += 1; }
     }
   }
 
   /** `$` から始まる形。`quoted` は `"…"` の中（置き換えの中の命令は読まない。承認が訊く）。 */
-  private dollar(b: Builder, quoted: boolean, depth: number): void {
+  private dollar(add: (text: string, quoted: boolean) => void, quoted: boolean, subs: Script[]): void {
+    this.join();
     const { src } = this;
     const rest = src.slice(this.i + 1, this.i + 7);
     if (rest.startsWith('((')) {
       const at = this.arithmeticEnd(this.i + 1);
-      if (at >= 0) { this.i = at; b.add(`${LIVE_DOLLAR}((…))`, quoted); return; }
+      if (at >= 0) { this.i = at; add(`${LIVE_DOLLAR}((…))`, quoted); return; }
     }
-    if (rest.startsWith('(') && depth < MAX_DEPTH) {
+    if (rest.startsWith('(') && this.depth < MAX_DEPTH) {
       this.i += 2;
-      const inner = this.read(')', depth + 1);
-      if (!quoted) b.inner(inner);
-      b.add(`${LIVE_DOLLAR}(…)`, quoted);
+      subs.push(this.nested(ends(')')));
+      this.take();
+      add(`${LIVE_DOLLAR}(…)`, quoted);
     } else if (rest.startsWith('{HOME}')) {
       this.i += 7;
-      b.add(homeMark('${HOME}'), quoted);
+      add(homeMark('${HOME}'), quoted);
     } else if (rest.startsWith('{')) {
       const from = this.i + 1;
-      let depthOf = 0;
+      let open = 0;
       let at = from;
       for (; at < src.length; at += 1) {
         if (src[at] === '\\') at += 1;
-        else if (src[at] === '{') depthOf += 1;
-        else if (src[at] === '}' && (depthOf -= 1) === 0) break;
+        else if (src[at] === '{') open += 1;
+        else if (src[at] === '}' && (open -= 1) === 0) break;
       }
       this.i = at + 1;
-      b.add(LIVE_DOLLAR + src.slice(from, at + 1), quoted);
+      add(LIVE_DOLLAR + src.slice(from, at + 1), quoted);
     } else if (/^HOME(?!\w)/.test(rest)) {
       this.i += 5;
-      b.add(homeMark('$HOME'), quoted);
+      add(homeMark('$HOME'), quoted);
     } else if (!quoted && rest.startsWith("'")) {
       // bash の `$'…'`。中の `\'` では閉じない
       this.i += 2;
-      b.add('', true);
+      add('', true);
       while (this.i < src.length && src[this.i] !== "'") {
         const step = src[this.i] === '\\' ? 2 : 1;
         const text = src.slice(this.i, this.i + step);
-        b.add(/^\\['"\\]$/.test(text) ? text[1]! : text, true);
+        add(/^\\['"\\]$/.test(text) ? text[1]! : text, true);
         this.i += step;
       }
       this.i += 1;
@@ -309,7 +574,7 @@ class ShReader {
       this.i += 1;
       // `$"…"` は、頭の `$` が消える（言語ごとの文に替える、bash の形）
       if (!quoted && rest.startsWith('"')) return;
-      b.add(/^[\w?#*@!$-]/.test(rest) ? LIVE_DOLLAR : '$', quoted);
+      add(/^[\w?#*@!$-]/.test(rest) ? LIVE_DOLLAR : '$', quoted);
     }
   }
 
@@ -343,61 +608,171 @@ class ShReader {
 }
 
 /** cmd.exe の読み方。`^` は次の 1 字をただの文字にし、`"` は入り切り（`\` では外れない）、`'` と `\` はただの文字。 */
-function readCmd(src: string): ShellItem[] {
-  const b = new Builder();
-  let open = 0;
-  let quoted = false;
-  let i = 0;
-  while (i < src.length) {
-    const c = src[i]!;
-    const next = src[i + 1] ?? '';
-    if (c === '%') {
-      const home = /^%(USERPROFILE%|HOMEDRIVE%%HOMEPATH%)/i.exec(src.slice(i, i + 24));
-      const name = home ? undefined : /^%[^%\s<>&|"^]{1,64}%/.exec(src.slice(i, i + 66));
-      if (home) b.add(homeMark(home[0].toUpperCase()), quoted);
-      else b.add(name ? LIVE_PERCENT + name[0].slice(1) : c, quoted);
-      i += (home ?? name)?.[0].length ?? 1;
-    } else if (c === '"') {
-      quoted = !quoted;
-      b.add('', true);
-      i += 1;
-    } else if (c === '\n') {
-      // 閉じていない引用符も、行の終わりで閉じる
-      quoted = false;
-      b.end('\n');
-      i += 1;
-    } else if (quoted) {
-      b.add(c, true);
-      i += 1;
-    } else if (c === '^') {
-      const eol = /^\r?\n/.exec(src.slice(i + 1, i + 3));
-      if (!eol) b.add(next, true);
-      i += eol ? 1 + eol[0].length : 2;
-    } else if (/[\s,;]/.test(c)) {
-      b.word();
-      i += 1;
-    } else if (c === '&' || c === '|') {
-      const by = next === c ? c + c : c;
-      // cmd の `&` は、裏で走らせるのではなく、続けて走らせる繋ぎ
-      b.end(by === '&' ? ';' : by);
-      i += by.length;
-    } else if (c === '>' || c === '<') {
-      const op = ['>>', '>&', '<&', '>', '<'].find((o) => src.startsWith(o, i))!;
-      b.redirect(op === '>&' ? 'dup' : op.startsWith('<') ? 'read' : 'write');
-      i += op.length;
-    } else if (c === '(' && b.cur === undefined && b.words.length === 0) {
-      open += 1;
-      i += 1;
-    } else if (c === ')' && open > 0) {
-      // cmd の括弧は、フォルダの移動を中に留めない
-      b.end(';');
-      open -= 1;
-      i += 1;
-    } else {
-      b.add(c);
-      i += 1;
+class CmdReader extends Reader {
+  /** 開いている括弧の数。閉じる相手の無い `)` は、ただの文字。 */
+  private open = 0;
+  private depth = 0;
+  /** 命令の頭か。`(` を括弧と読むのは、ここだけ（引数の中では、ただの文字）。 */
+  private head = true;
+
+  private static common(): Common { return { writes: [], subs: [] }; }
+  private static step(node: Node): Script { return [{ parts: [{ op: '', negate: false, pipe: [node] }], background: false }]; }
+
+  protected command(): Node {
+    const node = CmdReader.common();
+    while (this.at('(') && this.depth >= MAX_DEPTH) this.take();
+    if (this.at('(')) {
+      this.take();
+      this.open += 1;
+      this.depth += 1;
+      const body = this.script(ends(')'));
+      this.take();
+      this.depth -= 1;
+      this.open -= 1;
+      // 括弧の後ろに付いたリダイレクト
+      while (this.peek().kind === 'redirect') this.add(node, this.take());
+      return { ...node, type: 'group', sub: false, body };
+    }
+    const words: string[] = [];
+    for (;;) {
+      const t = this.peek();
+      if (t.kind === 'op') return { ...node, type: 'simple', words };
+      this.take();
+      if (t.kind === 'redirect') { this.add(node, t); continue; }
+      const head = words.length === 0 && t.bare ? t.text.replace(/^@/, '').toLowerCase() : '';
+      if (head === 'if' && this.depth < MAX_DEPTH) return this.branch(node);
+      if (head === 'for' && this.depth < MAX_DEPTH) return this.each(node);
+      // `call x` は、続く命令を走らせる
+      if (head !== 'call') words.push(t.text);
     }
   }
-  b.end('');
-  return b.items;
+
+  private add(node: Common, t: Token): void {
+    if (t.kind === 'redirect' && t.path !== undefined) node.writes.push(t.path);
+  }
+
+  private text(): string {
+    const t = this.peek();
+    return t.kind === 'word' ? t.text : '';
+  }
+
+  /** `if [/i] [not] exist x 命令 [else 命令]`。括弧の無い本体は、行の終わりまで（`&` の後ろも入る）。 */
+  private branch(node: Common): Node {
+    let negate = false;
+    let path: string | undefined;
+    while (this.text().toLowerCase() === '/i') this.take();
+    if (this.text().toLowerCase() === 'not') { this.take(); negate = true; }
+    const first = this.text();
+    this.take();
+    if (first.toLowerCase() === 'exist') {
+      path = this.text();
+      this.take();
+    } else if (['errorlevel', 'defined', 'cmdextversion'].includes(first.toLowerCase()) || first.endsWith('==')) this.take();
+    else if (!first.includes('==')) {
+      // `a == b`・`a ==b`・`a equ b`
+      const by = this.text();
+      this.take();
+      if (by === '==' || !by.startsWith('==')) this.take();
+    }
+    const [body, block] = this.body();
+    const more = block && this.text().toLowerCase() === 'else';
+    if (more) this.take();
+    const otherwise = more ? this.body()[0] : undefined;
+    return {
+      ...node, type: 'if',
+      arms: [{ test: CmdReader.step({ ...CmdReader.common(), type: 'exist', path, negate }), body }], ...(otherwise ? { otherwise } : {}),
+    };
+  }
+
+  /** `for [/x 選択肢] %i in (組) do 命令`。 */
+  private each(node: Common): Node {
+    for (let n = 0; n < 8 && this.peek().kind === 'word'; n += 1) if ((this.take() as { text: string }).text.toLowerCase() === 'in') break;
+    this.space();
+    if (this.src[this.i] === '(') {
+      const close = this.src.indexOf(')', this.i);
+      this.i = close < 0 ? this.src.length : close + 1;
+    }
+    if (this.text().toLowerCase() === 'do') this.take();
+    const [body] = this.body();
+    return { ...node, type: 'loop', until: false, body };
+  }
+
+  /** `if`・`for` の本体。`block` は、括弧で書いた形か。 */
+  private body(): [body: Script, block: boolean] {
+    this.head = true;
+    this.depth += 1;
+    const block = this.at('(');
+    const body = block ? CmdReader.step(this.command()) : this.script(ends(')', '\n'));
+    this.depth -= 1;
+    return [body, block];
+  }
+
+  private space(): void {
+    while (/[^\S\n]|[,;]/.test(this.src[this.i] ?? '')) this.i += 1;
+  }
+
+  protected lex(): Token {
+    this.space();
+    const t = this.token(this.head);
+    this.head = t.kind === 'op';
+    return t;
+  }
+
+  private token(head: boolean): Token {
+    const at = this.i;
+    const c = this.src[at] ?? '';
+    const next = this.src[at + 1] ?? '';
+    const op = (text: string, length = text.length): Token => { this.i += length; return { kind: 'op', text, at }; };
+    if (c === '' || c === '\n') return op(c);
+    // cmd の `&` は、裏で走らせるのではなく、続けて走らせる繋ぎ
+    if (c === '&') return next === '&' ? op('&&') : op(';', 1);
+    if (c === '|') return op(next === '|' ? '||' : '|');
+    if ((c === ')' && this.open > 0) || (c === '(' && head)) return op(c);
+    if (c === '>' || c === '<') return this.redirect();
+    const word = this.word();
+    if (word.bare && /^\d$/.test(word.text) && /^[<>]/.test(this.src.slice(this.i, this.i + 1))) return this.redirect();
+    return { kind: 'word', ...word, subs: [] };
+  }
+
+  private redirect(): Token {
+    const op = ['>>', '>&', '<&', '>', '<'].find((o) => this.src.startsWith(o, this.i))!;
+    this.i += op.length;
+    this.space();
+    if (/^[\n&|<>]?$/.test(this.src[this.i] ?? '')) return { kind: 'redirect', subs: [] };
+    const { text } = this.word();
+    return { kind: 'redirect', subs: [], ...(op === '>' || op === '>>' || (op === '>&' && !/^\d$/.test(text)) ? { path: text } : {}) };
+  }
+
+  private word(): { text: string; bare: boolean } {
+    const { src } = this;
+    let text = '';
+    let bare = true;
+    let quoted = false;
+    while (this.i < src.length) {
+      const c = src[this.i]!;
+      if (c === '%') {
+        const home = /^%(USERPROFILE%|HOMEDRIVE%%HOMEPATH%)/i.exec(src.slice(this.i, this.i + 24));
+        const name = home ? undefined : /^%[^%\s<>&|"^]{1,64}%/.exec(src.slice(this.i, this.i + 66));
+        text += home ? homeMark(home[0].toUpperCase()) : name ? LIVE_PERCENT + name[0].slice(1) : c;
+        this.i += (home ?? name)?.[0].length ?? 1;
+      } else if (c === '"') {
+        quoted = !quoted;
+        bare = false;
+        this.i += 1;
+      } else if (c === '\n') break; // 閉じていない引用符も、行の終わりで閉じる
+      else if (quoted) {
+        text += c;
+        this.i += 1;
+      } else if (c === '^') {
+        const eol = /^\r?\n/.exec(src.slice(this.i + 1, this.i + 3));
+        if (!eol) { text += src[this.i + 1] ?? ''; bare = false; }
+        this.i += eol ? 1 + eol[0].length : 2;
+      } else if (/[\s,;&|<>]/.test(c) || (c === ')' && this.open > 0)) break;
+      else {
+        text += c;
+        this.i += 1;
+      }
+    }
+    return { text, bare };
+  }
 }
