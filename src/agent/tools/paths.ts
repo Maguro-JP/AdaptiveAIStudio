@@ -126,9 +126,9 @@ export async function landing(base: string, path: string, follow: boolean): Prom
       if (name === '..') { at = dirOf(at); continue; }
       const next = join(at, name);
       if (!last && i === names.length - 1) return next;
-      const real = await realpath(next).catch(() => undefined);
+      const real = await realpath(next).catch(() => undefined); // no-fake: ignore（実体を辿れない名前は、すぐ下で、リンクかどうかを見直す）
       if (real !== undefined) { at = real; continue; }
-      const to = await readlink(next).catch(() => undefined);
+      const to = await readlink(next).catch(() => undefined); // no-fake: ignore（リンクでない・無い・見られない名前は、綴りのまま続ける。見られない道は、殻も辿れず、その先には書けない）
       if (to === undefined) { at = next; continue; }
       if ((hops.left -= 1) < 0) return undefined;
       const seen = await walk(isAbsolute(to) ? parse(to).root : at, parts(to), true);

@@ -56,7 +56,7 @@ export function options(args: readonly string[], short: string, long: string, st
     } else if (w.startsWith('-') && w.length > 1) {
       for (let k = 1; k < w.length; k += 1) {
         const at = w[k] === ':' ? -1 : short.indexOf(w[k]!);
-        const takes = at < 0 ? '' : /^:*/.exec(short.slice(at + 1))![0];
+        const takes = at < 0 ? '' : /^:*/.exec(short.slice(at + 1))![0]; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
         if (takes === '') { found.push([w[k]!, undefined]); continue; }
         found.push([w[k]!, takes === '::' ? w.slice(k + 1) : w.slice(k + 1) || args[i += 1]]);
         break;
@@ -299,7 +299,7 @@ function applyWriteTargets(rest: readonly string[], root?: string): string[] {
     try { text = readFileSync(isAbsolute(patch) ? patch : join(root, patch), 'utf8'); } catch { return [UNKNOWN_WRITE]; }
     const before = out.length;
     for (const line of text.split(/\r?\n/)) {
-      const git = /^diff --git (\S+) (\S+)$/.exec(line);
+      const git = /^diff --git (\S+) (\S+)$/.exec(line); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
       if (git) { add(git[1]!); add(git[2]!); continue; }
       const m = /^(?:---|\+\+\+) (.+)$/.exec(line);
       if (m) { add(m[1]!); continue; }

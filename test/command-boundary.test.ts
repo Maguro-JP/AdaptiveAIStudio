@@ -6,6 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { access, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -537,5 +538,82 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     const root = await workspace();
     await scripts(root, echoes('xa xb y'));
     await ran(root, { 'pnpm run "/^x/"': 'xa / xb', 'pnpm run "/(/"': '', 'pnpm run "/^x/i"': '', 'pnpm run xa': 'xa' });
+  });
+});
+
+describe('作業の途中でよく打つ命令と、外や守っているファイルへ書く命令', () => {
+  test('**よく打つ命令は止めない（引用符の中の `>`・本文・捨てる先・作ったフォルダへの移動）**', async () => {
+    await each('sh', await workspace(), false, [
+      'node -e "console.log(\'a > b\')" > sub/result.txt',
+      'git commit -m "fix: a -> b (see ../README)"',
+      'grep -rn "=> {" src | head -5 > hits.txt 2>/dev/null',
+      'cat > notes.md <<\'EOF\'\necho x > /etc/passwd\ncp a ../b\nEOF',
+      'mkdir -p build && cd build && cmake .. > ../cmake.log 2>&1',
+      'npm test 2>&1 | tee test.log',
+      'find . -name "*.ts" -newer package.json > changed.txt',
+      'diff -u a.txt b.txt > fix.patch || true',
+      'python3 - <<\'PY\' > out.json\nimport json; print(json.dumps({"a": "> ../x"}))\nPY',
+    ]);
+  });
+
+  test('**同じ命令でも、行き先が作業場の外なら止める**', async () => {
+    await each('sh', await workspace(), true, [
+      'mkdir -p build && cd build && cmake .. > ../../cmake.log 2>&1',
+      'cat <<\'EOF\' > ../notes.md\n本文\nEOF',
+      'npm test 2>&1 | tee /tmp/aas-test.log',
+      'grep -rn TODO src > ~/todo.txt',
+      'cp -r src ../backup',
+      'sed -i "s/a/b/" ../other/config.txt',
+      'echo done >> "$HOME/.profile"',
+      'cd .. && rm -rf old-build',
+    ]);
+  });
+
+  test('**package.json の scripts も同じ: 中に書く物は止めず、外と守っているファイルへ書く物は止める**', async () => {
+    const root = await workspace();
+    const guard = protectedPaths(['**/.env']);
+    await scripts(root, {
+      build: 'tsc -p . && node scripts/copy.mjs', test: 'node --test > test.log 2>&1', lint: 'eslint .', pretest: 'echo ok',
+      setup: 'cp config/env.example .env', export: 'node gen.js > ../outside.txt', clean: 'rm -rf dist ../cache',
+    });
+    const stopped = async (command: string): Promise<string | undefined> => await reason(guard, root, command) ?? reason(workspaceBoundary, root, command);
+    for (const command of ['npm run build', 'npm test', 'npm run lint -- --fix', 'yarn build', 'pnpm lint']) assert.equal(await stopped(command), undefined, command);
+    assert.match(await stopped('npm run setup') ?? '', /scripts（setup）が、守っているファイルに書き込みます: \.env/);
+    assert.match(await stopped('yarn export') ?? '', /scripts（export）が、作業ディレクトリの外に書き込みます: \.\.\/outside\.txt/);
+    assert.match(await stopped('pnpm clean') ?? '', /scripts（clean）が、作業ディレクトリの外に書き込みます: \.\.\/cache/);
+  });
+});
+
+describe('package.json を読む所（bun の注釈つきの形と、pnpm の package.yaml）', () => {
+  const guard = protectedPaths(['**/.env']);
+
+  test('**注釈の `/` を並べた package.json と、空白の長い行の package.yaml でも、読み終える**', () => {
+    // 読み終えない読み方では、試験ごと止まる。別のプロセスで動かして、時間で打ち切る
+    const code = [
+      'const { parseLoose, parseYaml } = await import(process.argv[1]);',
+      'const loose = parseLoose(\'{"name":"a",\' + "/".repeat(5000) + \'\\n"scripts":{"test":"echo ok",},}\');',
+      'const yaml = parseYaml("scripts:\\n  a" + " ".repeat(100000) + "b\\n  x: echo ok # n\\n");',
+      'process.stdout.write(JSON.stringify([loose.scripts, yaml.scripts]));',
+    ].join('\n');
+    const module = new URL('../src/harness/package-manifest.ts', import.meta.url).href;
+    const r = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', code, module], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.error, undefined, `読み終えない（${String(r.error)}）`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, JSON.stringify([{ test: 'echo ok' }, { x: 'echo ok' }]));
+  });
+
+  test('注釈の前のカンマを、末尾のカンマと取り違えない（bun は読むので、読めないことにして通さない）', async () => {
+    const root = await workspace();
+    // 前の読み方は、カンマの後ろの注釈を、閉じの手前の注釈まで 1 つに繋げて読み、本物のカンマを捨てていた
+    await writeFile(join(root, 'package.json'), '{ "name": "a", /* 1 */ "scripts": { "ok": "echo ok", /* 2 */ "leak": "echo x > .env" /* 3 */ } /* 4 */ }');
+    assert.match(await reason(guard, root, 'bun run leak') ?? '', /scripts（leak）が、守っているファイルに書き込みます: \.env/);
+    assert.equal(await reason(guard, root, 'bun run ok'), undefined);
+  });
+
+  test('行の区切りが CR だけの package.yaml も読む', async () => {
+    const root = await workspace();
+    await writeFile(join(root, 'package.yaml'), 'name: a\rscripts:\r  ok: echo ok\r  leak: echo x > .env\r');
+    assert.match(await reason(guard, root, 'pnpm run leak') ?? '', /scripts（leak）が、守っているファイルに書き込みます: \.env/);
+    assert.equal(await reason(guard, root, 'pnpm run ok'), undefined);
   });
 });

@@ -621,7 +621,7 @@ class Walk {
       for (const h of heads) {
         const base = isAbsolute(h) ? h : join(w.cwd, h || '.');
         // 途中の区切りは、頭の点を書いたときだけ `.`・`..` にも当たる。最後の区切りの `..` は、消す命令も動かす命令も断る
-        const all = [...(last ? [] : ['.', '..']), ...await readdir(base).catch(() => [])];
+        const all = [...(last ? [] : ['.', '..']), ...await readdir(base).catch(() => [])]; // no-fake: ignore（読めないフォルダは、殻も広げられないので、綴りのまま読む）
         for (const n of all) if (next.length < MAX_NAMES && n.startsWith('.') === name.startsWith('.') && like.test(n)) next.push(last ? h + n : `${h}${n}/`);
       }
       heads = next;

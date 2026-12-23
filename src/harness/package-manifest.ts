@@ -36,31 +36,127 @@ function packageOf(dir: string, data: Json): Package {
 
 const parseJson = (text: string): Json => record(JSON.parse(text.replace(/^\uFEFF/, '')));
 
-/** 注釈・末尾のカンマ・`'…'`・引用符の無い名前のある JSON を読む（bun の package.json と、pnpm の package.json5）。 */
+/** JSON がそのまま受ける、引用符の無い語（真偽・null・数）。ほかの語は、名前として引用符を付ける。 */
+const JSON_WORD = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/;
+const WORD_CHAR = /[\w$.+-]/;
+const SPACE = /\s/;
+
+/**
+ * 注釈・末尾のカンマ・`'…'`・引用符の無い名前のある JSON を読む（bun の package.json と、pnpm の package.json5）。
+ *
+ * 1 字ずつ、戻らずに読む。正規表現 1 本で読んでいたときは、カンマの後ろの注釈を何通りにも分けて試すので、`/` を並べた区切りの線が
+ * 在るだけの package.json で、判定が終わらなかった（規則の判定は同期の処理なので、時間切れも中断も効かず、アプリごと固まる）。
+ */
 export function parseLoose(text: string): Json {
-  const strict = text.replace(/^\uFEFF/, '').replace(
-    /("(?:[^"\\]|\\[^])*")|'((?:[^'\\]|\\[^])*)'|\/\/[^\n]*|\/\*[^]*?\*\/|([\w$.+-]+)|,(?=(?:\s|\/\/[^\n]*|\/\*[^]*?\*\/)*[}\]])/g,
-    (whole, double: string | undefined, single: string | undefined, bare: string | undefined) => {
-      if (double !== undefined) return double.replace(/\\\r?\n/g, '');
-      if (single !== undefined) return `"${single.replace(/\\\r?\n/g, '').replace(/\\'/g, "'").replace(/(\\[^])|"/g, (_, kept: string | undefined) => kept ?? '\\"')}"`;
-      if (bare === undefined) return '';
-      return /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(bare) ? whole : JSON.stringify(bare);
-    },
-  );
-  return record(JSON.parse(strict));
+  const src = text.replace(/^\uFEFF/, '');
+  const out: string[] = [];
+  // まだ出していないカンマ。次の中身が `}`・`]` なら、末尾のカンマなので捨てる
+  let comma = false;
+  const put = (piece: string): void => { out.push(comma ? `,${piece}` : piece); comma = false; };
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === '"' || c === "'") {
+      let body = '';
+      let j = i + 1;
+      for (;;) {
+        const d = src[j];
+        if (d === undefined) throw new SyntaxError('閉じていない文字列');
+        if (d === c) break;
+        if (d !== '\\') { body += d === '"' ? '\\"' : d; j += 1; continue; }
+        const e = src[j + 1] ?? '';
+        // `\` と改行は、行の継ぎ。`'…'` の中の `\'` は、ただの `'`
+        if (e === '\n') j += 2;
+        else if (e === '\r' && src[j + 2] === '\n') j += 3;
+        else { body += c === "'" && e === "'" ? "'" : d + e; j += 2; }
+      }
+      put(`"${body}"`);
+      i = j + 1;
+    } else if (c === '/' && src[i + 1] === '/') {
+      const eol = src.indexOf('\n', i);
+      i = eol < 0 ? src.length : eol;
+    } else if (c === '/' && src[i + 1] === '*') {
+      const close = src.indexOf('*/', i + 2);
+      if (close < 0) throw new SyntaxError('閉じていない注釈');
+      i = close + 2;
+    } else if (c === ',') {
+      if (comma) out.push(',');
+      comma = true;
+      i += 1;
+    } else if (c === '}' || c === ']') {
+      comma = false;
+      out.push(c);
+      i += 1;
+    } else if (WORD_CHAR.test(c)) {
+      let j = i + 1;
+      while (j < src.length && WORD_CHAR.test(src[j]!)) j += 1;
+      const bare = src.slice(i, j);
+      put(JSON_WORD.test(bare) ? bare : JSON.stringify(bare));
+      i = j;
+    } else if (SPACE.test(c)) {
+      // 空白は、語を分けるために 1 つだけ残す（カンマは、次の中身が出るまで決めない）
+      while (i < src.length && SPACE.test(src[i]!)) i += 1;
+      out.push(' ');
+    } else {
+      put(c);
+      i += 1;
+    }
+  }
+  if (comma) out.push(',');
+  return record(JSON.parse(out.join('')));
 }
 
 /** YAML の 1 つの値（引用符の無い語・`'…'`・`"…"`）。 */
 function scalar(text: string): string {
   const quoted = /^"((?:[^"\\]|\\.)*)"|^'((?:[^']|'')*)'/.exec(text);
   if (quoted?.[1] !== undefined) { try { return JSON.parse(`"${quoted[1]}"`) as string; } catch { return quoted[1]; } }
-  return quoted ? quoted[2]!.replaceAll("''", "'") : text.replace(/\s+#.*$/, '').trim();
+  if (quoted) return quoted[2]!.replaceAll("''", "'");
+  // 空白の後ろの `#` から行末までは注釈。空白の並びを読み直さない形で探す（長い空白の行で、判定が終わらなくなるため）
+  const note = text.search(/\s#/);
+  return (note < 0 ? text : text.slice(0, note)).trim();
+}
+
+/**
+ * YAML の 1 行を、名前と値に分ける（`名前: 値`・`名前:`）。その形でなければ undefined。
+ *
+ * 名前は、引用符で囲んだ語か、`#` を含まない最短の綴り。`:` の後ろは、行末か空白。正規表現で分けていたときは、空白の長い行で
+ * 同じ所を何度も読み直した。1 字ずつ、戻らずに読む。
+ */
+function pairOf(line: string): [name: string, value: string] | undefined {
+  const text = line.trimStart();
+  const first = text[0];
+  if (first === undefined || first === '#') return undefined;
+  /** `at` が `:` で、後ろが行末か空白なら、そこで分ける。 */
+  const cut = (at: number): [string, string] | undefined => (
+    text[at] === ':' && (at + 1 === text.length || SPACE.test(text[at + 1]!)) ? [text.slice(0, at).trimEnd(), text.slice(at + 1).trim()] : undefined
+  );
+  if (first === '"' || first === "'") {
+    let end = 1;
+    for (; end < text.length; end += 1) {
+      if (first === '"' && text[end] === '\\') end += 1;
+      else if (text[end] === first) {
+        if (first === "'" && text[end + 1] === "'") end += 1;
+        else break;
+      }
+    }
+    let at = end + 1;
+    while (at < text.length && SPACE.test(text[at]!)) at += 1;
+    const quoted = end < text.length ? cut(at) : undefined;
+    if (quoted) return quoted;
+  }
+  for (let at = 1; at < text.length; at += 1) {
+    if (text[at] === '#') return undefined;
+    const bare = cut(at);
+    if (bare) return bare;
+  }
+  return undefined;
 }
 
 /** YAML から、package.yaml と pnpm-workspace.yaml に出る形（名前と値・字下げした名前と値・`- 値` の並び・`|`・`>`）だけを読む。 */
 export function parseYaml(text: string): Json {
   const out: Json = {};
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  // YAML の行の区切りは、LF・CRLF・CR のどれでもよい
+  const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const indentOf = (line: string): number => line.length - line.trimStart().length;
   const blank = (line: string): boolean => /^\s*(#.*)?$/.test(line);
   let inside: string | undefined;
@@ -68,15 +164,15 @@ export function parseYaml(text: string): Json {
     const line = lines[i]!;
     if (blank(line)) continue;
     const indent = indentOf(line);
-    const item = /^\s*-\s+(.*)$/.exec(line);
+    const item = /^\s*-\s+(.*)$/.exec(line); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
     if (item) {
       if (inside !== undefined) out[inside] = [...strings(out[inside]), scalar(item[1]!)];
       continue;
     }
-    const pair = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#][^#]*?)\s*:(?:\s+(.*))?$/.exec(line);
+    const pair = pairOf(line);
     if (!pair) continue;
-    const key = scalar(pair[1]!);
-    let value = (pair[2] ?? '').trim();
+    const key = scalar(pair[0]);
+    let value = pair[1];
     if (/^[|>][+-]?\d*$/.test(value)) {
       const body: string[] = [];
       while (i + 1 < lines.length && (lines[i + 1]!.trim() === '' || indentOf(lines[i + 1]!) > indent)) body.push(lines[i += 1]!.trim());

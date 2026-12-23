@@ -112,7 +112,7 @@ function edits(given: readonly string[], json: boolean): Record<string, string> 
   const out: Record<string, string> = {};
   const read = (text: string): unknown => { try { return JSON.parse(text); } catch { return undefined; } };
   for (const word of given) {
-    const [, dotted, inside, text] = /^scripts(?:\.([^=[]+)|\[["']?([^\]"']+)["']?\])?=(.*)$/s.exec(word) ?? [];
+    const [, dotted, inside, text] = /^scripts(?:\.([^=[]+)|\[["']?([^\]"']+)["']?\])?=(.*)$/s.exec(word) ?? []; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
     if (text === undefined) continue;
     const value = json ? read(text) : text;
     const name = dotted ?? inside;
@@ -238,7 +238,7 @@ function pnpmCalls(args: readonly string[]): ScriptCall[] {
     const name = fallback && (rest[0] === 't' || rest[0] === 'tst') ? 'test' : rest[0];
     if (!name) return [];
     // `/…/` は、当たる名前を全部。読めない正規表現なら、pnpm はただの名前として探す。後ろに旗を付けた形は断る
-    const [, pattern, flags] = /^\/((?:\\\/|[^/])+)\/([dgimuvys]*)$/.exec(name) ?? [];
+    const [, pattern, flags] = /^\/((?:\\\/|[^/])+)\/([dgimuvys]*)$/.exec(name) ?? []; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
     let like: RegExp | undefined;
     try { like = pattern === undefined ? undefined : new RegExp(pattern); } catch { /* ただの名前 */ }
     if (like && flags !== '') return [];

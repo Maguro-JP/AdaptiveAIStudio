@@ -92,7 +92,7 @@ export function globMatcher(pattern: string): RegExp {
     if (c === ANY) out += '.*';
     else if (c === ONE) out += '.';
     else if (c === SET) {
-      const m = /^([!^]?)(\]?(?:\[:\w+:\]|[^\]])*)\]/.exec(pattern.slice(i + 1).replaceAll(SET, '['));
+      const m = /^([!^]?)(\]?(?:\[:\w+:\]|[^\]])*)\]/.exec(pattern.slice(i + 1).replaceAll(SET, '[')); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
       if (!m) { out += '\\['; continue; }
       const names: Record<string, string> = { alpha: 'A-Za-z', digit: '0-9', alnum: 'A-Za-z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', xdigit: '0-9A-Fa-f' };
       const body = m[2]!.replace(/[\\\]^[]/g, '\\$&').replace(/\\\[:(\w+):\\\]/g, (_, name: string) => names[name] ?? '');
@@ -756,8 +756,8 @@ class CmdReader extends Reader {
     while (this.i < src.length) {
       const c = src[this.i]!;
       if (c === '%') {
-        const home = /^%(USERPROFILE%|HOMEDRIVE%%HOMEPATH%)/i.exec(src.slice(this.i, this.i + 24));
-        const name = home ? undefined : /^%[^%\s<>&|"^]{1,64}%/.exec(src.slice(this.i, this.i + 66));
+        const home = /^%(USERPROFILE%|HOMEDRIVE%%HOMEPATH%)/i.exec(src.slice(this.i, this.i + 24)); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+        const name = home ? undefined : /^%[^%\s<>&|"^]{1,64}%/.exec(src.slice(this.i, this.i + 66)); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
         text += home ? homeMark(home[0].toUpperCase()) : name ? LIVE_PERCENT + name[0].slice(1) : c;
         this.i += (home ?? name)?.[0].length ?? 1;
       } else if (c === '"') {
@@ -769,7 +769,7 @@ class CmdReader extends Reader {
         text += c;
         this.i += 1;
       } else if (c === '^') {
-        const eol = /^\r?\n/.exec(src.slice(this.i + 1, this.i + 3));
+        const eol = /^\r?\n/.exec(src.slice(this.i + 1, this.i + 3)); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
         if (!eol) { text += src[this.i + 1] ?? ''; bare = false; }
         this.i += eol ? 1 + eol[0].length : 2;
       } else if (/[\s,;&|<>]/.test(c) || (c === ')' && this.open > 0)) break;

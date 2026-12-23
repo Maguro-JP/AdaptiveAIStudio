@@ -28,7 +28,7 @@ export interface Spec {
 function spec(names: string, short: Record<string, string>): Spec {
   return {
     types: new Map(names.split(' ').map((n) => {
-      const [, name, kind, words] = /^([^=:?~|]+)([=:?~|]?)(.*)$/.exec(n)!;
+      const [, name, kind, words] = /^([^=:?~|]+)([=:?~|]?)(.*)$/.exec(n)!; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
       return [name!, { kind: kind as Kind, words: words ? words.split('|') : [] }];
     })),
     short: Object.fromEntries(Object.entries(short).map(([k, v]) => [k, v.split(' ')])),
