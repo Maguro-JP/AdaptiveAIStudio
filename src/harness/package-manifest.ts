@@ -478,7 +478,14 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
     }
     if (kind === 'word') out.set(name, wordYaml(value) ?? (empty ? null : unknown()));
     i += 1;
-    if (empty && kind !== 'word') out.set(name, kind === 'list' ? list() : pairs());
+    if (empty && kind !== 'word') {
+      // 値の `[ … ]`・`{ … }` が、次の行から始まる形（整形ツールは、長い 1 行の並びを、この形に直す）
+      const inner = next();
+      if (inner > 0 && lines[i]![inner] === (kind === 'list' ? '[' : '{')) {
+        out.set(name, flow(inner));
+        i += 1;
+      } else out.set(name, kind === 'list' ? list() : pairs());
+    }
   }
   return Object.fromEntries(out);
 }

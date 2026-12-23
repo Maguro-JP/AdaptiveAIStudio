@@ -926,6 +926,35 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     assert.equal((await pnpm('p/.h', '!p/*')).length, 1);
   });
 
+  test('**値の `[ … ]`・`{ … }` が次の行から始まる形（整形ツールの出す形）も読む**', async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    await mkdir(join(root, 'packages', 'a'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r' }));
+    const member = (body: string): Promise<void> => writeFile(join(root, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { build: body } }));
+    for (const text of [
+      "packages:\n  [\n    'packages/*',\n    'apps/*'\n  ]\n", "packages:\n  ['packages/*', 'apps/*']\n",
+      "packages:\n  # 注釈\n\n  [\n    'packages/*', # 注釈\n  ]\ncatalog:\n  a: ^1\n",
+    ]) {
+      await writeFile(join(root, 'pnpm-workspace.yaml'), text);
+      await member('echo ok');
+      assert.deepEqual(await stopped(['pnpm -r run build', 'pnpm install']), [], text);
+      // 読めているので、並びのパッケージの scripts が守っているファイルに書くなら、止める
+      await member('echo x > .env');
+      assert.match((await stopped(['pnpm -r run build']))[0] ?? '', /scripts（build）が、守っているファイルに書き込みます: packages\/a\/\.env/, text);
+    }
+    // 字下げの無い `[` は、pnpm も読めない（10.28.0 は終了コード 1）。読めないとして止める
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n[\n  'packages/*'\n]\n");
+    assert.match((await stopped(['pnpm -r run build']))[0] ?? '', /pnpm-workspace\.yaml の 2 行目を読めません/);
+    // scripts の `{ … }` も同じ
+    await rm(join(root, 'pnpm-workspace.yaml'));
+    await rm(join(root, 'package.json'));
+    await writeFile(join(root, 'package.yaml'), "name: r\nscripts:\n  {\n    build: 'echo ok'\n  }\n");
+    assert.deepEqual(await stopped(['pnpm run build']), []);
+    await writeFile(join(root, 'package.yaml'), "name: r\nscripts:\n  {\n    build: 'echo x > .env'\n  }\n");
+    assert.match((await stopped(['pnpm run build']))[0] ?? '', /scripts（build）が、守っているファイルに書き込みます: \.env/);
+  });
+
   test('**workspaces の書いていない所でも、bun の `--filter` は、下のフォルダの scripts を走らせる**', async () => {
     const root = await workspace();
     await mkdir(join(root, 'p', 'a', 'q'), { recursive: true });
