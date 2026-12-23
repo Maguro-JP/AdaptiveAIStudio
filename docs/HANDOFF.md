@@ -7,7 +7,7 @@
 
 | 知りたいこと | 読む所 |
 |---|---|
-| 版 | `package.json` の `version`。入れた物の版は `npm run doctor` の一行目 |
+| 版 | `package.json` の `version`。リポジトリでは `npm run doctor` が、結果の最初に出す。入れた物では、画面の「設定 → 情報」の「版」 |
 | 配る形 | `setup.exe` だけ。入れて、アプリのウィンドウで開く。portable と Zip 版は配らない。組むのは `.github/workflows/release.yml` |
 | いま作っている物と、その完成条件 | [成果物](reports/deliverables.md) |
 | 直していないバグ | [バグの帳簿](reports/bugs.md) |

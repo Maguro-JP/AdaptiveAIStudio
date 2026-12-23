@@ -124,14 +124,14 @@ VRAM 8GB でモデルを増やす方向は行き止まりになるため。
 
 ### 3.4 起動はクリック1回
 
-配布形態は NSIS のインストーラ（`AdaptiveAIStudio-Setup.exe`）と portable の ZIP。
+配布形態は NSIS のインストーラ（`AdaptiveAIStudio-Setup.exe`）だけ。portable と Zip 版は配らない（[決めたこと](DECISIONS.md)）。
 
 - インストールするとスタートメニュー / デスクトップにアイコンが出る
 - 起動すると Core Daemon が常駐し、UIが開く
 - Ollama が起動していなければ自動で起動を試みる
 
-開発中は `npm run chat` のままでよいが、
-Phase が進んだ時点で クリック起動を満たさない状態を「未完成」とみなす。
+端末で動かす入口（`npm run chat` など）は、アプリケーション版に絞ったので無くした。開発中は `npm run ui` で画面を開く。
+クリック起動を満たさない状態を「未完成」とみなす。
 
 #### 配布は段階を踏む（2026-08 の判断）
 
