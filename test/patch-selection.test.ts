@@ -10,13 +10,15 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir, symlink, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tempDir } from './tmp.ts';
 import { until } from './until.ts';
 import { createReplaceSelectionTool, type EditorSelection } from '../src/agent/tools/patch.ts';
+import { Harness } from '../src/harness/harness.ts';
+import { workspaceBoundary } from '../src/harness/builtin-rules.ts';
 
 process.env.AAS_STATE_DIR = await tempDir('aas-patch-state-');
 const { UiServer } = await import('../src/ui/server.ts');
@@ -98,6 +100,46 @@ describe('選んでいる所を書き換える（replace_selection）', () => {
     const got = await tool.run({ text: 42 } as never, ctxFor(root));
     assert.equal(got.isError, true);
   });
+});
+
+/**
+ * リンク越しに、作業場の外へ書かない（帳簿の B-047）。
+ *
+ * このツールはディスクに書かず、画面へ送るだけ。だから書くツール（write_file・edit_file）の「リンク越しには書かない」は持たず、
+ * 保存のときに画面の側が断る（test/files-new.test.ts）。ここでディスクに書くように変えると、まだ無い外のファイルを指すリンクから
+ * 外にファイルができるので、どのリンクでも何も書かないことを見る。
+ */
+describe('リンクを選んでいても、ディスクには何も書かない', { skip: process.platform === 'win32' }, () => {
+  for (const harnessed of [false, true]) {
+    test(harnessed ? 'ハーネスの規則を通した形' : 'ツールだけの形', async () => {
+      const root = await place();
+      const outer = await tempDir('aas-patch-outer-');
+      await writeFile(join(outer, 'there.txt'), 'そと\n');
+      await symlink(join(outer, 'there.txt'), join(root, 'to-file'));
+      await symlink(join(outer, 'new.txt'), join(root, 'to-new'));
+      await symlink(outer, join(root, 'to-dir'));
+      await symlink('src/a.ts', join(root, 'inside'));
+      const run = async (path: string) => {
+        const seen: string[] = [];
+        const bare = createReplaceSelectionTool(() => picked(path), (at) => seen.push(at.path));
+        const tool = harnessed ? new Harness({ rules: [workspaceBoundary] }).wrap(bare, () => '') : bare;
+        const got = await tool.run({ text: '書き換え' }, ctxFor(root));
+        return { failed: got.isError === true, seen };
+      };
+      // 実体が外に在る道は断り、画面へも送らない
+      for (const path of ['to-file', 'to-dir/there.txt', 'to-dir/new.txt']) {
+        assert.deepEqual(await run(path), { failed: true, seen: [] }, path);
+      }
+      // 作業場の中の普通のファイルと、中を指すリンクは止めない
+      for (const path of ['src/a.ts', 'inside']) {
+        assert.deepEqual(await run(path), { failed: false, seen: [path] }, path);
+      }
+      await run('to-new');
+      assert.deepEqual(await readdir(outer), ['there.txt'], '外にファイルを作った');
+      assert.equal(await readFile(join(outer, 'there.txt'), 'utf8'), 'そと\n');
+      assert.equal(await readFile(join(root, 'src', 'a.ts'), 'utf8'), 'const x = 1;\nconst y = 2;\n');
+    });
+  }
 });
 
 /** 一度だけ `replace_selection` を呼んで、そのあと終わる相手。 */
