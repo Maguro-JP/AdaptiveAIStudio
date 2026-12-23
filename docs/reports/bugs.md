@@ -657,3 +657,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+
+## B-052 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:42
+- 知った所: long-dev 2026-12-23（B-048 の担当が、playwright-core を足して npm run check:bundle を回した報告）
+- Issue: #299
+- 症状: 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
+- 再現の手順: node-llama-cpp と playwright-core の在る node_modules で npm run check:bundle を回すと、試験は fail 0 で、smoke は通り、sweep の「同じ案内を、二度出していない」の 1 件で終了コード 1 になる。「コードの作業に使うモデル」が 2 回（src/ui/web/index.html の 233 行の見出しと、239 行の欄の名前が同じ文）、「・コードの作業: 測っていない）」が 6 回（出所は調べていない）。親は再現していない（手元に playwright-core が無い）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-052（Agent、opus）（2026-12-23 13:42）
