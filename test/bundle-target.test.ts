@@ -205,18 +205,20 @@ import * as fsForPayload from 'node:fs';
 import * as pathForPayload from 'node:path';
 import { execFileSync as execFileSyncForPayload } from 'node:child_process';
 import { PAYLOAD as PAYLOAD_LIST } from '../scripts/bundle.mjs';
+import { SOURCE_ONLY, TestSource } from './source-only.ts';
 
-test('**試験が読むリポジトリ直下のフォルダは、配る形（PAYLOAD）にも入れる（帳簿の B-022、CI #564 の ENOENT）**', () => {
+test('**試験が読むリポジトリ直下のフォルダとファイルは、配る形（PAYLOAD）にも入れる（帳簿の B-022、CI #564 の ENOENT）**', () => {
   const root = pathForPayload.join(import.meta.dirname, '..');
-  // installer は作業場にしか無い（delete-advice.test.ts は bundle では飛ばす）
-  const sourceOnly = new Set(['installer']);
+  // 作業場にしか無い物（SOURCE_ONLY）は入れない。読む試験は bundle の中で飛ばす（source-only.test.ts が見る）。
+  // launcher.cmd は、一つ上に AdaptiveAIStudio.cmd の名前で置く
+  const elsewhere = new Set([...SOURCE_ONLY, 'launcher.cmd']);
   const missing = new Set<string>();
-  const tracked = (dir: string) => execFileSyncForPayload('git', ['ls-files', '--', dir], { cwd: root, encoding: 'utf8' }).trim() !== '';
+  // 在るかではなく、git が持っているかで見る（手元で組んだ dist などは、配る形の中身ではない）
+  const tracked = (name: string) => execFileSyncForPayload('git', ['ls-files', '--', name], { cwd: root, encoding: 'utf8' }).trim() !== '';
   for (const f of fsForPayload.readdirSync(pathForPayload.join(root, 'test')).filter((n) => n.endsWith('.ts'))) {
     const text = fsForPayload.readFileSync(pathForPayload.join(root, 'test', f), 'utf8');
-    for (const m of text.matchAll(/join\((?:root|import\.meta\.dirname, '\.\.'), '([a-z][\w-]*)'/g)) {
-      // 在るかではなく、git が持っているかで見る（手元で組んだ dist などは、配る形の中身ではない）
-      if (tracked(m[1]!) && !PAYLOAD_LIST.includes(m[1]!) && !sourceOnly.has(m[1]!)) missing.add(`${m[1]}（${f}）`);
+    for (const name of new Set(new TestSource(text).reads().map((r) => r.path.split('/')[0]!))) {
+      if (name !== '..' && !PAYLOAD_LIST.includes(name) && !elsewhere.has(name) && tracked(name)) missing.add(`${name}（${f}）`);
     }
   }
   assert.deepEqual([...missing], [], '配る形で試験が ENOENT になる');

@@ -8,6 +8,8 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
@@ -75,21 +77,46 @@ describe('外のツールの道', () => {
 });
 
 describe('命令を通した書き込み（DECISIONS 10-11、117 回目）', () => {
-  const ask = async (command: string) => {
+  /** `shell` を渡さなければ、動いている OS の殻の読み方で読む（Windows は cmd）。 */
+  const ask = async (command: string, shell?: 'sh' | 'cmd') => {
     const root = await tempDir('aas-guard-cmd-');
-    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+    const rule = protectedPaths(['**/.env', '**/.git/**', '**/*.key'], shell === undefined ? {} : { shell });
     return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
       { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
   };
+  // sh にしか無い書き方。cmd.exe では `>` の後ろに行き先が無く、何も走らない（下の「Windows の実機」で、cmd.exe に流して確かめる）
+  const SH_ONLY = ['echo a >| .env'];
   test('守っているファイルへの書き込みは、命令を通しても止める', async () => {
-    for (const command of [
-      'echo x > .env', 'echo x >> sub/.env', 'printf a 2> .env', 'cat a | tee .git/config', 'tee -a .env < a',
-      'cp /tmp/h .git/hooks/pre-commit', 'mv x server.key', "sed -i 's/a/b/' .env", 'dd if=a of=.env', 'echo x >".env"',
-      // 118 回目: `-t`・フォルダへ写す形・`>|`・動かす/消す元・PowerShell の書き込み
-      'cp -t .git/hooks x', 'cp x .git/', 'cp -r x .git', 'install -t .git/hooks x', 'echo a >| .env',
-      'mv .env y', 'rm .env', 'Set-Content .env x', 'Set-Content -Path .env -Value x', 'echo x | Out-File -FilePath .env',
-    ]) assert.equal(await ask(command), 'deny', `通ってしまった: ${command}`);
+    // 殻の種類を渡して、両方の読み方で確かめる。渡さないと、走らせる機械で結果が変わる（Windows は cmd の読み方になり、`>|` で落ちた）
+    for (const shell of ['sh', 'cmd'] as const) {
+      for (const command of [
+        'echo x > .env', 'echo x >> sub/.env', 'printf a 2> .env', 'cat a | tee .git/config', 'tee -a .env < a',
+        'cp /tmp/h .git/hooks/pre-commit', 'mv x server.key', "sed -i 's/a/b/' .env", 'dd if=a of=.env', 'echo x >".env"',
+        // 118 回目: `-t`・フォルダへ写す形・`>|`・動かす/消す元・PowerShell の書き込み
+        'cp -t .git/hooks x', 'cp x .git/', 'cp -r x .git', 'install -t .git/hooks x', 'echo a >| .env',
+        'mv .env y', 'rm .env', 'Set-Content .env x', 'Set-Content -Path .env -Value x', 'echo x | Out-File -FilePath .env',
+      ]) {
+        const want = shell === 'cmd' && SH_ONLY.includes(command) ? 'allow' : 'deny';
+        assert.equal(await ask(command, shell), want, `${shell} の読み方で、${want === 'deny' ? '通ってしまった' : '止めてしまった'}: ${command}`);
+      }
+    }
   });
+  // cmd の読み方が「書き込みではない」と読む、sh だけの書き方を、cmd.exe に流して確かめる（判定の関数を動かすだけでは、cmd.exe の動きは分からない）。
+  // linux には cmd.exe が無いので走らせられない。飛ばして、飛ばしたと言う
+  test('Windows の実機: sh だけの書き方（`>|`・`\\"` の間の `>`）は、cmd.exe では守っているファイルを書かない',
+    { skip: process.platform === 'win32' ? false : 'cmd.exe が要ります（linux では、cmd の読み方の判定だけを見る）' }, async () => {
+      // アプリが run_command を走らせるのと同じ形で渡す（`shell: true`。src/agent/shell-exec.ts の spawnPlan）
+      const wrote = async (command: string): Promise<boolean> => {
+        const root = await tempDir('aas-guard-real-cmd-');
+        spawnSync(command, { cwd: root, shell: true, stdio: 'ignore', timeout: 30_000, windowsHide: true });
+        return existsSync(join(root, '.env'));
+      };
+      assert.equal(await wrote('echo a > .env'), true, '対: 普通のリダイレクトで .env ができない（確かめの仕組みが動いていない）');
+      for (const command of [...SH_ONLY, 'echo \\" > .env it\'s \\"']) {
+        assert.equal(await ask(command, 'cmd'), 'allow', `cmd の読み方が止めた: ${command}`);
+        assert.equal(await wrote(command), false, `cmd.exe が .env を書いた（cmd の読み方は通している）: ${command}`);
+      }
+    });
   test('守っていないファイルへの書き込みと、読むだけの命令は止めない（対）', async () => {
     for (const command of [
       'echo x > out.txt', 'cat .env', 'cp .env backup.txt', 'npm test 2>&1', 'git status', 'echo x >&2',

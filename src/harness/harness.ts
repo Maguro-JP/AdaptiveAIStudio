@@ -9,7 +9,7 @@
  */
 import type { ToolCall } from '../providers/contract.ts';
 import type { Tool, ToolContext, ToolResult } from '../agent/tools/types.ts';
-import { type Rule, type RuleContext, hasArg } from './rules.ts';
+import { type PreDecision, type Rule, type RuleContext, deny, hasArg } from './rules.ts';
 import { AuditLog } from './audit.ts';
 import { fingerprint, markSeen, lastPrint, markFailedWrite, markNotWritten } from './seen.ts';
 import { isWriteTool } from '../agent/tools/write-kind.ts';
@@ -122,7 +122,15 @@ export class Harness {
         // 実行前の判定
         for (const rule of this.#rules) {
           if (!rule.pre) continue;
-          const decision = await rule.pre(call, ctx);
+          let decision: PreDecision;
+          try {
+            decision = await rule.pre(call, ctx);
+          } catch (e) {
+            // 利用者が止めたときは、そのまま返す
+            if (toolCtx.signal.aborted) throw e;
+            // 規則が判定の途中で投げたら、確かめられていない。訳の無い失敗にせず、通さずに断る（帳簿の B-056）
+            decision = deny(`規則の判定の途中で、内部の誤りが起きました（${e instanceof Error ? e.message : String(e)}）。確かめられないので、走らせません。`);
+          }
           if (decision.kind === 'deny') {
             await this.#audit.record({
               tool: call.name, outcome: 'denied',

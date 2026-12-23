@@ -14,6 +14,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { codingFitness } from '../src/runtime/coding-fitness.ts';
+import { AVAILABLE_MODELS } from '../src/runtime/model-catalog.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const html = readFileSync(join(root, 'src/ui/web/index.html'), 'utf8');
@@ -49,3 +51,44 @@ for (const [id, want] of Object.entries(LABELS)) {
       `${id} の札に、ほかのものの名前を付けている: ${m![1]}`);
   });
 }
+
+/**
+ * **設定のモデルの頁で、同じ一文を二度出さない。**
+ *
+ * 数え方は sweep（`scripts/sweep.mjs` の「同じ案内を、二度出していない」）と同じ
+ * （行と「。」で切り、12 文字より短いものは数えない）。sweep はブラウザの在る所でしか回らず、
+ * 見出しと欄の名前が同じ文のまま、取ってくる一覧の行も同じ切れ端で終わるまま、手元では通っていた。
+ */
+const twice = (text: string): string[] => {
+  const seen = new Map<string, number>();
+  for (const one of text.split(/\n|(?<=。)/).map((l) => l.trim())) {
+    if (one.length >= 12) seen.set(one, (seen.get(one) ?? 0) + 1);
+  }
+  return [...seen].filter(([, n]) => n > 1).map(([line, n]) => `${line}（${n} 回）`);
+};
+
+test('設定の画面に、同じ一文を二度書いていない', () => {
+  const from = html.indexOf('<dialog id="settings"');
+  const dialog = html.slice(from, html.indexOf('</dialog>', from));
+  assert.ok(from > 0 && dialog.includes('id="codingChoice"'), '設定の画面を切り出せていない');
+  assert.deepEqual(twice(dialog.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]*>/g, '\n')), []);
+});
+
+test('取ってくる一覧の行が、どれも同じ一文で終わらない', async () => {
+  // 画面の loadCatalog をそのまま動かす（一覧は、本体が返すものと同じ所から作る）
+  const app = readFileSync(join(root, 'src/ui/web/app.js'), 'utf8').replace(/\r\n/g, '\n');
+  const from = app.indexOf('async function loadCatalog()');
+  const body = app.slice(from, app.indexOf('\n}\n', from) + 2);
+  const { default: make } = await import(`data:text/javascript,${encodeURIComponent(
+    `export default ($, getJson, document) => { ${body}\nreturn loadCatalog; };`)}`);
+  const rows: Array<{ textContent: string }> = [];
+  const sel = { children: rows, replaceChildren: () => { rows.length = 0; }, append: (o: { textContent: string }) => { rows.push(o); } };
+  const catalog = AVAILABLE_MODELS.map((m) => ({
+    id: m.id, note: m.note, approxGB: m.approxGB, coding: codingFitness(m.id, []).line,
+  }));
+  await make(() => sel, async () => ({ catalog }), { createElement: () => ({ textContent: '' }) })();
+  assert.equal(rows.length, AVAILABLE_MODELS.length);
+  // 測っていないことは、どの行にも出したまま（消して通さない）
+  for (const o of rows) assert.match(o.textContent, /コードの作業: 測っていない/);
+  assert.deepEqual(twice(rows.map((o) => o.textContent).join('\n')), []);
+});

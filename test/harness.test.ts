@@ -38,6 +38,38 @@ function harness(rules: Rule[], audit = new AuditLog()) {
   return new Harness({ rules, audit });
 }
 
+describe('規則が判定の途中で投げたとき（帳簿の B-056）', () => {
+  const broken: Rule = { name: 'broken', description: '判定の途中で投げる', pre: async () => { throw new RangeError('Maximum call stack size exceeded'); } };
+
+  test('**ツールを走らせずに、訳を言って断り、記録に残す**', async () => {
+    const root = await project({ 'a.txt': 'old' });
+    const audit = new AuditLog();
+    const write = harness([broken], audit).wrap(writeFileTool, () => '');
+    const out = await write.run({ path: 'a.txt', content: 'new' }, ctx(root));
+    assert.equal(out.isError, true);
+    assert.match(out.content, /BLOCKED by broken: 規則の判定の途中で、内部の誤りが起きました（Maximum call stack size exceeded）。確かめられないので、走らせません。/);
+    assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'old', '規則が確かめていないのに、書き込んだ');
+    assert.equal(audit.entries().filter((e) => e.outcome === 'denied' && e.rule === 'broken').length, 1);
+  });
+
+  test('利用者が止めたあとの例外は、断る文にせず、そのまま返す（対）', async () => {
+    const root = await project({ 'a.txt': 'old' });
+    const stop = new AbortController();
+    const aborting: Rule = { name: 'aborting', description: '止められて投げる', pre: async () => { stop.abort(); throw new Error('aborted'); } };
+    const write = harness([aborting]).wrap(writeFileTool, () => '');
+    await assert.rejects(write.run({ path: 'a.txt', content: 'new' }, { ...ctx(root), signal: stop.signal }), /aborted/);
+    assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'old');
+  });
+
+  test('投げない規則は、今までどおり通す（対）', async () => {
+    const root = await project({ 'a.txt': 'old' });
+    const fine: Rule = { name: 'fine', description: '通す', pre: async () => ({ kind: 'allow' }) };
+    const out = await harness([fine]).wrap(writeFileTool, () => '').run({ path: 'a.txt', content: 'new' }, ctx(root));
+    assert.notEqual(out.isError, true);
+    assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'new');
+  });
+});
+
 describe('規則: 保護対象', () => {
   test('保護されたファイルへの書き込みを止める', async () => {
     const root = await project({ '.env': 'SECRET=1', 'src/a.ts': 'x' });

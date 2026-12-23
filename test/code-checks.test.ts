@@ -19,6 +19,13 @@ const list = readChecks(text) as Check[];
 const ids = readFileSync(join(root, 'checks', 'code.ids'), 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 const src = readFileSync(join(root, 'scripts', 'check-code.mjs'), 'utf8');
 
+/**
+ * ci.yml は bundle に入らない（作業場にしか無い）。在るかで決めず、bundle であること（一つ上に `.portable`）か、
+ * git の clone でないことで決める（在るかで決めると、消したとき黙って飛ぶ）。
+ */
+const inBundle = existsSync(join(root, '..', '.portable')) || !existsSync(join(root, '.git'));
+const sourceOnly = inBundle ? { skip: 'ci.yml は作業場にしか無いので、bundle では確かめられません' } : {};
+
 describe('物差しは足すだけ', () => {
   test('一度載せた id は、全部いまの一覧にある', () => {
     const now = new Set(list.map((c) => c.id));
@@ -169,7 +176,7 @@ describe('2 組（狭く切った 1 つの仕事・何手も続く作業）', ()
   });
 });
 
-describe('CI', () => {
+describe('CI', sourceOnly, () => {
   const ci = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
   test('CI の code が check-code を、setup.exe で入れた形で回す', () => {
     assert.match(ci, /^ {6}code:\n/m, '入力 code が無い');

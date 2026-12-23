@@ -8,6 +8,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { minimatch } from '../src/harness/glob.ts';
 
 /** 当たるべき組と、当たってはいけない組。 */
@@ -53,6 +54,18 @@ describe('保護パターンの照合', () => {
   test('Windows の区切りでも同じに見る', () => {
     assert.equal(minimatch('.git\\config', '.git/**'), true);
   });
+  test('**`**\/` や `*a` を重ねた型でも、照らし終える（帳簿の B-049）**', () => {
+    // 照らし終えない読み方では、試験ごと止まる。別のプロセスで動かして、時間で打ち切る
+    const code = [
+      'const { minimatch } = await import(process.argv[1]);',
+      'const path = "p/a/b/c/d/e/f/g/" + "a".repeat(60);',
+      'const got = ["**/".repeat(300) + "x", "**/".repeat(300) + "a*", "**/" + "*a".repeat(40) + "b", "**/" + "*a".repeat(40)].map((p) => minimatch(path, p));',
+      'process.stdout.write(JSON.stringify(got));',
+    ].join('\n');
+    const r = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', code, new URL('../src/harness/glob.ts', import.meta.url).href], { encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.error, undefined, `照らし終えない（${String(r.error)}）`);
+    assert.equal(r.stdout, '[false,true,false,true]');
+  });
 });
 
 describe('大小を区別しない機械の守り', () => {
@@ -63,4 +76,14 @@ describe('大小を区別しない機械の守り', () => {
   test('既定では区別する（対）。Linux では別のファイル', () => {
     assert.equal(minimatch('.ENV', '.env'), false);
   });
+});
+
+test('**`**` は、名前に改行を含む道にも当たる**（守る型 `secrets/**` が、改行を挟んだ名前のファイルを守れていなかった）', () => {
+  for (const path of ['secrets/x\ny', 'secrets/a\r', 'secrets/\u2028', 'secrets/sub/x\ny', 'secrets/\u2029/k']) assert.equal(minimatch(path, 'secrets/**'), true, JSON.stringify(path));
+  assert.equal(minimatch('x\ny/.env', '**/.env'), true);
+  assert.equal(minimatch('a\nb.pem', '**.pem'), true);
+  // 当たらない物は、今までどおり当たらない
+  assert.equal(minimatch('other/x\ny', 'secrets/**'), false);
+  assert.equal(minimatch('secrets/a\n/b', 'secrets/*'), false);
+  assert.equal(minimatch('secrets', 'secrets/**'), false);
 });

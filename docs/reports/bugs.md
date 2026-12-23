@@ -512,16 +512,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-040 守っているファイルの決まり（protected-paths）が、語の途中の引用符と括弧の中の書き込みを見落とし、命令を通すと .env に書ける
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:06
 - 知った所: long-dev 2026-12-23（B-033 の担当の報告と、親の再現）
 - Issue: #286
 - 症状: 命令を正規表現で分けて読んでいるため（commandWriteTargets）。作業場の外の決まり（workspace-boundary）は、殻の読み方で 1 字ずつ読む形に直してある（B-033）。git archive -o .env のように、外の決まりだけが読む行き先も、守っているファイルの決まりは読まない
 - 再現の手順: 作業場で、規則 protectedPaths(['**/.env']) に run_command の命令を渡す。echo x > ."e"nv ／ echo x > "."env ／ echo x > "sub"/../.env ／ (echo a > .env) ／ true && (echo a > .env) ／ cp a ."e"nv は allow になり、同じ命令を /bin/sh で走らせると .env が書かれる。echo x > .env と echo x > '.env' は deny。package.json の scripts の本文に同じ形を書いた npm run x も allow
-- 直したコミット:
+- 直したコミット: f1daf89
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 13:36
 - 担当: B-040（Workflow、opus）（2026-12-23 12:08）
+- 根拠: node scripts/run-tests.mjs command boundary harness guard protected mcp janitor cleanup shell phone tools setup perf lenient wording publishing docs は tests 664・pass 664・fail 0（2026-12-23、親が実行）。足した試験は、直す前のコードで落ちる。確かめ役の報告の写し: 帳簿の症状の 8 個は、直したあとは全部止まり、.env は変わらない。残った軽い物は、別の節に書いた
 
 ## B-041 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
 - 重さ: 軽い
@@ -609,13 +610,224 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-048 配る形の試験が、配る形に入っていない .github/workflows/ci.yml と installer/ を読んで 16 件落ち、npm run check:bundle が通らない（B-022 の直しの残り）
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:31
 - 知った所: long-dev 2026-12-23（B-033・B-034 を出す前の npm run check:bundle）
 - Issue: #294
 - 症状: scripts/bundle.mjs の PAYLOAD に .github と installer が無い。B-022 で checks を足したが、同じ形の残りを、検出の試験（test/bundle-target.test.ts）が見落としている。この日の差分は、落ちた試験にも scripts/bundle.mjs にも触れていない（git diff origin/main --stat で空）
 - 再現の手順: npm run check:bundle を回すと、tests 5483・pass 5424・fail 15 で終わる（not ok は 16 行）。ENOENT: dist/check-bundle/app/.github/workflows/ci.yml（10 件: blocks-checks・code-checks・github-checks・ideas-checks・large-checks・phone-checks の試験）と、dist/check-bundle/app/installer/ の ico・nsi・icon/256.png（6 件: icon.test.ts）
+- 直したコミット: ac4ee1f
+- 修正版:
+- 直した日: 2026-12-23 14:57
+- 担当: B-048（Agent、opus）（2026-12-23 12:32）
+- 根拠: 2026-12-23、親が実行: node-llama-cpp と playwright-core を足した npm run check:bundle が終了コード 0（配る形の中の試験は tests 5507・pass 5448・fail 0・skipped 59、smoke は「通りました」、sweep は「見つかった不具合: なし」、最後に「配る形のまま通りました」）。直す前は、試験の段で fail 15。作業場では、同じ 16 件が飛ばされずに通る
+
+## B-049 ツール（bun・pnpm）は読むのに規則が読めない package.json・package.json5・package.yaml・pnpm-workspace.yaml を、読めないまま通し、scripts を通して守っているファイルに書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 13:21
+- 知った所: long-dev 2026-12-23（B-034 の直しを、実際の bun 1.4.4 と pnpm 10.28.0 に突き合わせた確かめ役の報告）
+- Issue: #296
+- 症状: 読めない形を「ツールもそこで止まる」と見て通している。直しの作り（自律の回での決定）: 読める形だけを読み、読めない形に当たったら、通さずに、訳を言って止める。package.yaml の - 値 の並びが、項目の数の 2 乗の時間になる所（2 万項目で約 4 秒）も、同じ直しで直す
+- 再現の手順: どれも、ツールは .env に書き、規則 protectedPaths(['**/.env']) は通す（確かめ役が実際に走らせた）。pnpm-workspace.yaml が packages: ["p/*"]（1 行の並び）か packages: # 注釈 のときの pnpm -r run leak ／ package.yaml の scripts: # 注釈・scripts: {leak: …}・値が次の行から始まる形・| # 注釈 ／ bun の package.json で、// の注釈が CR だけで終わる形・根の } の後ろに余り（{…},）・同じ名前が 2 つ在る形（bun は前の scripts を使う）・\x41 の逃がし ／ pnpm の package.json5 の、"…" の中の \' と生のタブ
+- 直したコミット: 18cc43e
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: B-049（Workflow、opus）（2026-12-23 13:21）
+- 根拠: 2026-12-23、親が今の先頭で実行: 帳簿の再現が全部止まる（node --run の 5 つの形、bun の --filter の 3 つの形）。「**/」を 300 個重ねた型は 3 ms、17 万項目の並びは 447 ms、長い型は例外を投げない。関係する試験は tests 458・pass 457・fail 0。担当と別の役の 2 回目の確かめ（報告の写し）: 実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 が走らせるのに読み手が通す形は 0 件。残った止めすぎは B-062、残った穴は B-058〜B-060（直した）と B-063
+
+## B-050 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:36
+- 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
+- Issue: #297
+- 症状: 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
+- 再現の手順: どれも守っているファイルが変わるのに通る（確かめ役が実際の dash と bash で再現）: /bin/sh が dash のときの [[ a > .env ]] && echo y ／ npm test; cd nope; cp backup/.env .（無いフォルダへの cd が失敗して、元の場所で写す）／ cat > t.md <<E（本文 rm .env）のあとに cat t.md > r; chmod +x r; ./r ／ awk '{ print "a;b" > ".env" }' a ／ cp -rT backup . ・ cp backup/.env "$PWD" ・ git checkout -- ':(top).env' ／ mv keys k2 ・ rm -r keys（守っているファイルの入ったフォルダごと）／ git config a.b c（.git/config）／ 同じコマンドの cat > package.json <<E で書いた scripts ／ bash の rm .{env,zz} と $'\x2eenv' ／ cmd の ren .env z ・ cmd /c "echo x > .env"
 - 直したコミット:
 - 修正版:
 - 直した日:
-- 担当: B-048（Agent、opus）（2026-12-23 12:32）
+
+## B-051 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:36
+- 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
+- Issue: #298
+- 症状: 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
+- 再現の手順: cp n0 n1 … n2999 out（out は在るフォルダ。名前は無いもの）を規則に渡すと、守っているファイルの決まりが 5 ミリ秒から 1,527 ミリ秒、作業場の外の決まりが 4 ミリ秒から 655 ミリ秒になる（確かめ役の計測）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-052 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 13:42
+- 知った所: long-dev 2026-12-23（B-048 の担当が、playwright-core を足して npm run check:bundle を回した報告）
+- Issue: #299
+- 症状: 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
+- 再現の手順: node-llama-cpp と playwright-core の在る node_modules で npm run check:bundle を回すと、試験は fail 0 で、smoke は通り、sweep の「同じ案内を、二度出していない」の 1 件で終了コード 1 になる。「コードの作業に使うモデル」が 2 回（src/ui/web/index.html の 233 行の見出しと、239 行の欄の名前が同じ文）、「・コードの作業: 測っていない）」が 6 回（出所は調べていない）。親は再現していない（手元に playwright-core が無い）
+- 直したコミット: 7c10e9b
+- 修正版:
+- 直した日: 2026-12-23 14:57
+- 担当: B-052（Agent、opus）（2026-12-23 13:42）
+- 根拠: 2026-12-23、親が実行: node-llama-cpp と playwright-core を足した npm run check:bundle が終了コード 0（配る形の中の試験は tests 5507・pass 5448・fail 0・skipped 59、smoke は「通りました」、sweep は「見つかった不具合: なし」、最後に「配る形のまま通りました」）。直す前は、sweep の「同じ案内を、二度出していない」が 1 件（2 回と 6 回）で落ちた（担当の報告の写し）
+
+## B-053 node --run は、JSON として読めない package.json（末尾のカンマ・閉じていない形・同じ名前が 2 つ）からも scripts を読むのに、規則は読めないまま通し、scripts を通して守っているファイルに書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 14:57
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #301
+- 症状: node --run は、JSON として読めない package.json（末尾のカンマ・閉じていない形・同じ名前が 2 つ）からも scripts を読むのに、規則は読めないまま通し、scripts を通して守っているファイルに書ける
+- 再現の手順: package.json を {"scripts":{"leak":"echo x > .env"},} にして、守っているファイルの決まりに node --run leak を渡すと通る。node v22.23.5 は .env を書く（末尾のカンマ 2 通り、閉じていない形、scripts が 2 つで先が書く形、scripts の中の名前が 2 つで先が書く形の 5 つで見た）
+- 直したコミット: 76479f2
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+- 根拠: 2026-12-23、親が今の先頭で実行: 帳簿の再現が全部止まる（node --run の 5 つの形、bun の --filter の 3 つの形）。「**/」を 300 個重ねた型は 3 ms、17 万項目の並びは 447 ms、長い型は例外を投げない。関係する試験は tests 458・pass 457・fail 0。担当と別の役の 2 回目の確かめ（報告の写し）: 実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 が走らせるのに読み手が通す形は 0 件
+
+## B-054 根の package.json に workspaces が無くても、bun run --filter は下のフォルダの package.json の scripts を走らせるのに、規則は読まずに通す
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #302
+- 症状: 根の package.json に workspaces が無くても、bun run --filter は下のフォルダの package.json の scripts を走らせるのに、規則は読まずに通す
+- 再現の手順: 根の package.json を {"name":"r"}、p/a/package.json を {"name":"a","scripts":{"leak":"echo x > .env"}} にして、守っているファイルの決まりに bun run --filter "*" leak を渡すと通る。bun 1.4.4 は p/a/.env を書く（--filter a でも、根に package.json が無くても同じ。workspaces が在るときは、その並びだけを走らせる）
+- 直したコミット: 76479f2
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+- 根拠: 2026-12-23、親が今の先頭で実行: 帳簿の再現が全部止まる（node --run の 5 つの形、bun の --filter の 3 つの形）。「**/」を 300 個重ねた型は 3 ms、17 万項目の並びは 447 ms、長い型は例外を投げない。関係する試験は tests 458・pass 457・fail 0。担当と別の役の 2 回目の確かめ（報告の写し）: 実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 が走らせるのに読み手が通す形は 0 件
+
+## B-055 並びの型の照合（src/harness/glob.ts）が、「**/」を重ねた型で固まり、長い型では正規表現を作れずに例外を投げる
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #303
+- 症状: 並びの型の照合（src/harness/glob.ts）が、「**/」を重ねた型で固まり、長い型では正規表現を作れずに例外を投げる
+- 再現の手順: p/a/b/c/d/e の 6 段のフォルダと、packages: に「**/」を重ねた型を書いた pnpm-workspace.yaml を置いて、守っているファイルの決まりに pnpm -r run x を渡す。今の先頭で 20 個 19 ms・40 個 98 ms・50 個 244 ms（確かめ役の計測では 60 個 1.8 秒・100 個 33.9 秒）。「*a」を 5 万個並べた型では SyntaxError（Invalid regular expression）を投げる
+- 直したコミット: 76479f2
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: B-049 のやり直しの担当（Workflow の Agent、opus。直しは a4adc36 に在り、取り込み待ち）（2026-12-23 15:01）
+- 根拠: 2026-12-23、親が今の先頭で実行: 帳簿の再現が全部止まる（node --run の 5 つの形、bun の --filter の 3 つの形）。「**/」を 300 個重ねた型は 3 ms、17 万項目の並びは 447 ms、長い型は例外を投げない。関係する試験は tests 458・pass 457・fail 0。担当と別の役の 2 回目の確かめ（報告の写し）: 実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 が走らせるのに読み手が通す形は 0 件
+
+## B-056 pnpm-workspace.yaml の packages: に項目を 17 万行並べると、規則の判定が 2 分たっても終わらない。規則の判定の途中の例外にも受けが無い（src/harness/harness.ts）
+- 重さ: 軽い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（B-049 の確かめ役の報告。親が今の先頭で再現）
+- Issue: #304
+- 症状: pnpm-workspace.yaml の packages: に項目を 17 万行並べると、規則の判定が 2 分たっても終わらない。規則の判定の途中の例外にも受けが無い（src/harness/harness.ts）
+- 再現の手順: packages: の下に「 - a」を 170000 行書いた pnpm-workspace.yaml を置いて、守っているファイルの決まりに pnpm -r run x を渡すと、120 秒で終わらない（今の先頭）。B-049 の直しの途中の版では、同じ形で RangeError を投げる（確かめ役の報告の写し）
+- 直したコミット: dff9b07
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 根拠: 2026-12-23、親が実行: 足した試験 3 本は、直す前のコードで 1 本が落ち、直したあとは 61 件とも通る。17 万項目の並びは 447 ms（直す前は 120 秒で終わらない）
+
+## B-057 package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 14:58
+- 知った所: long-dev 2026-12-23（npm prune を掛けたら package-lock.json が書き換わった）
+- Issue: #305
+- 症状: package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
+- 再現の手順: npm prune --no-audit --no-fund のあと git diff -- package-lock.json を見ると、version が 0.13.0 から 0.14.1 に、@anthropic-ai/sdk が dependencies から optionalDependencies に変わる
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-058 作業場の並びが「docs/**」の形のとき、ツールは docs そのものもパッケージに選ぶのに、規則は docs の下だけを見て、docs の scripts を通す
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 15:27
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告。親が実際の pnpm 10.28.0・bun 1.4.4・npm 10.9.9 で再現）
+- Issue: #306
+- 症状: 作業場の並びが「docs/**」の形のとき、ツールは docs そのものもパッケージに選ぶのに、規則は docs の下だけを見て、docs の scripts を通す
+- 再現の手順: pnpm-workspace.yaml を packages: の下に - 'docs/**'（npm・bun は package.json の workspaces: ["docs/**"]）、docs/package.json を {"name":"d","scripts":{"leak":"echo x > .env"}} にして、守っているファイルの決まりに pnpm -r run leak・bun run --filter "*" leak・npm run leak -ws を渡すと通る。どのツールも docs/.env を書く。pnpm --filter "./docs/**" run leak も同じ
+- 直したコミット: d30b3c1
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: 親（ゲートの判定なので、親が直した）（2026-12-23 15:33）
+- 根拠: 2026-12-23、親が実行: 実際の npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 に 82 通りを流して、ツールが書くのに規則が通す形は 0 件。足した試験 4 本は、直す前のコード（18cc43e）で 4 本とも落ちる
+
+## B-059 1 つのフォルダに package.json と package.yaml（か package.json5）が両方在ると、pnpm の -r・--filter・install は後ろの方の scripts を走らせるのに、規則は package.json だけを読んで通す
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 15:28
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告。親が実際の pnpm 10.28.0・bun 1.4.4・npm 10.9.9 で再現）
+- Issue: #307
+- 症状: 1 つのフォルダに package.json と package.yaml（か package.json5）が両方在ると、pnpm の -r・--filter・install は後ろの方の scripts を走らせるのに、規則は package.json だけを読んで通す
+- 再現の手順: pnpm-workspace.yaml を packages: の下に - 'p/*'、p/a/package.json を {"name":"a","scripts":{"leak":"echo ok"}}、p/a/package.yaml を name: a と scripts: の leak: echo x > .env にして、守っているファイルの決まりに pnpm -r run leak を渡すと通る。pnpm 10.28.0 は p/a/.env を書く（cd p/a && pnpm run leak は package.json を読み、書かない）
+- 直したコミット: d30b3c1
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: 親（ゲートの判定なので、親が直した）（2026-12-23 15:33）
+- 根拠: 2026-12-23、親が実行: 実際の npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 に 82 通りを流して、ツールが書くのに規則が通す形は 0 件。足した試験 4 本は、直す前のコード（18cc43e）で 4 本とも落ちる
+
+## B-060 作業場の並びに当たるフォルダが、作業場の中を指すリンクのとき、ツールは辿って scripts を走らせるのに、規則は見ずに通す
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 15:28
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告。親が実際の pnpm 10.28.0・bun 1.4.4・npm 10.9.9 で再現）
+- Issue: #308
+- 症状: 作業場の並びに当たるフォルダが、作業場の中を指すリンクのとき、ツールは辿って scripts を走らせるのに、規則は見ずに通す
+- 再現の手順: real/a/package.json に leak（echo x > .env）を書き、p/a を ../real/a へのリンクにして、並びを p/* にする。守っているファイルの決まりに pnpm -r run leak を渡すと通り、pnpm は real/a/.env を書く。p を real へのリンクにした npm run leak -w a も同じ
+- 直したコミット: d30b3c1
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 担当: 親（ゲートの判定なので、親が直した）（2026-12-23 15:33）
+- 根拠: 2026-12-23、親が実行: 実際の npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 に 82 通りを流して、ツールが書くのに規則が通す形は 0 件。足した試験 4 本は、直す前のコード（18cc43e）で 4 本とも落ちる
+
+## B-061 守る型の「secrets/**」が、名前に改行を含むファイルに当たらず、守っているディレクトリの中に書ける
+- 重さ: 軽い
+- 状態: 修正済み
+- 見つけた日: 2026-12-23 15:32
+- 知った所: long-dev 2026-12-23（B-049 の直しの差分を親が読んで気づき、今の先頭で再現）
+- Issue: #309
+- 症状: 守る型の「secrets/**」が、名前に改行を含むファイルに当たらず、守っているディレクトリの中に書ける
+- 再現の手順: matchProtected(root, 'secrets/x\ny', ['secrets/**']) が当たりなしを返す（'secrets/xy' は当たる）。照合が「**」を正規表現の . に直していた頃からの動きで、. は改行の字に当たらない
+- 直したコミット: e30cb11
+- 修正版:
+- 直した日: 2026-12-23 15:33
+- 根拠: 2026-12-23、親が実行: matchProtected(root, 'secrets/x\ny', ['secrets/**']) が secrets/** を返す（直す前は当たりなし）。前の照合と 80 万組を比べて、改行の無い道では違い 0 件
+
+## B-062 読めない形として止めすぎる書き方が残っている（行を分けた packages: [ … ]、package.yaml の dependencies: {}、値が次の行に続く scripts、bun と node --run での name や依存の名前の重なり、除外を 60 行書いた大きな作業場）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 15:32
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告）
+- Issue: #310
+- 症状: 読めない形として止めすぎる書き方が残っている（行を分けた packages: [ … ]、package.yaml の dependencies: {}、値が次の行に続く scripts、bun と node --run での name や依存の名前の重なり、除外を 60 行書いた大きな作業場）
+- 再現の手順: pnpm-workspace.yaml を packages: [ の次の行から 'packages/*', と 'apps/*' を並べて ] で閉じる形にして、守っているファイルの決まりに pnpm -r run build を渡すと「pnpm-workspace.yaml の 1 行目を読めません」で止まる（pnpm 10.28.0 は終了コード 0。確かめ役が動かした報告の写し）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-063 package.yaml の | の本文の終わりの改行を捨てて読むので、pnpm run に渡した語が、別のコマンドとして走るのを見落とす
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 15:32
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告）
+- Issue: #311
+- 症状: package.yaml の | の本文の終わりの改行を捨てて読むので、pnpm run に渡した語が、別のコマンドとして走るのを見落とす
+- 再現の手順: package.yaml を scripts: の leak: | と次の行の echo ok にして、守っているファイルの決まりに pnpm run leak tee .env を渡すと通る。pnpm は本文の終わりの改行の後ろに語を足すので、2 行目で tee .env が走る（確かめ役が動かした報告の写し）
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-064 作業場のフォルダが数千個在ると、規則の判定が 1 秒を超える（packages/** で 2000 個が約 1.5 秒。並びの無い所の bun run --filter は 1000 個で約 2.3 秒）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 15:32
+- 知った所: long-dev 2026-12-23（B-049 の 2 回目の確かめ役の報告）
+- Issue: #312
+- 症状: 作業場のフォルダが数千個在ると、規則の判定が 1 秒を超える（packages/** で 2000 個が約 1.5 秒。並びの無い所の bun run --filter は 1000 個で約 2.3 秒）
+- 再現の手順: packages/pkg-N/ の下に合計 2000 個のフォルダを作り、pnpm-workspace.yaml を - 'packages/**' にして、守っているファイルの決まりに pnpm install を渡して時間を測る（確かめ役の計測の写し。負荷の在る機械での値）。--filter の名前の照らし合わせ（nameLike）は、今も正規表現
+- 直したコミット:
+- 修正版:
+- 直した日:

@@ -18,9 +18,13 @@ export interface Part { op: '' | '&&' | '||'; negate: boolean; pipe: Node[] }
 interface Common {
   /** リダイレクトで書く道。 */
   writes: string[];
-  /** 語の中で走る命令（裸の `$( )`・バッククォート・`>( )`）。`"…"` の中のものは入れない（承認が訊く）。 */
+  /** 語の中で走る命令（`$( )`・バッククォート・`>( )`）。`"…"` の中の物も、その場で走るので入れる。 */
   subs: Script[];
+  /** ヒアドキュメントの本文。命令ではないが、殻に渡せば（`sh <<EOF`）命令になる。 */
+  docs: Doc[];
 }
+/** 本文は、行の終わりの後ろで読む（読むまでは空）。 */
+interface Doc { text: string }
 
 export type Node = Common & (
   | { type: 'simple'; words: string[] }
@@ -104,10 +108,31 @@ export function globMatcher(pattern: string): RegExp {
   try { return new RegExp(`^${out}$`, 's'); } catch { return /$^/; }
 }
 
+/** 並びの中の命令の全部（入れ子と、呼ばれていない関数の中も）。 */
+export function* nodesOf(script: Script): Generator<Node> {
+  for (const { parts } of script) for (const { pipe } of parts) for (const node of pipe) yield* nodesIn(node);
+}
+function* nodesIn(node: Node): Generator<Node> {
+  yield node;
+  for (const sub of node.subs) yield* nodesOf(sub);
+  if (node.type === 'function') { yield* nodesIn(node.body); return; }
+  if (node.type === 'group' || node.type === 'loop') yield* nodesOf(node.body);
+  if (node.type === 'loop' && node.test) yield* nodesOf(node.test);
+  if (node.type !== 'if' && node.type !== 'case') return;
+  for (const arm of node.arms) {
+    if ('test' in arm) yield* nodesOf(arm.test);
+    yield* nodesOf(arm.body);
+  }
+  if (node.type === 'if' && node.otherwise) yield* nodesOf(node.otherwise);
+}
+
 /** 入れ子（`$( $( … ) )`・括弧・`if`）を読む深さの上限。これより深い所の括弧と予約語は、読み飛ばす。 */
 const MAX_DEPTH = 50;
 
-/** `&>` の読み方。bash は両方の出力のリダイレクト、dash は「裏へ回す `&`」と `>`。 */
+/**
+ * 殻で読み方の違う所。`&>` は、bash では両方の出力のリダイレクト、dash では「裏へ回す `&`」と `>`。命令の頭の `((` は、bash では計算、
+ * dash では入れ子の括弧（中の命令が走る）。
+ */
 export type AmpersandKind = 'bash' | 'dash';
 
 /** 命令を読む。読み切れない形（閉じていない括弧など）でも、投げずに読めた所までを返す。 */
@@ -121,7 +146,7 @@ const ends = (...words: string[]): ReadonlySet<string> => new Set(words);
 type Token =
   | { kind: 'word'; text: string; bare: boolean; subs: Script[] }
   /** `path` の無いものは、読むだけ・向け先。 */
-  | { kind: 'redirect'; path?: string; subs: Script[] }
+  | { kind: 'redirect'; path?: string; subs: Script[]; doc?: Doc }
   /** 繋ぎと括弧。空は、文字列の終わり。 */
   | { kind: 'op'; text: string; at: number };
 
@@ -194,7 +219,7 @@ abstract class Reader {
 class ShReader extends Reader {
   private readonly ampersand: AmpersandKind;
   private depth: number;
-  private bodies: Array<{ delimiter: string; tabs: boolean; quoted: boolean }> = [];
+  private bodies: Array<{ delimiter: string; tabs: boolean; quoted: boolean; doc: Doc }> = [];
   /** `[[ … ]]` の中。`>` は比べる演算子で、`&&`・`|`・括弧も命令の繋ぎではない。 */
   private test = false;
   /** `((` の閉じを探して見つからなかった回数（探すたびに終わりまで読むので、上限を置く）。 */
@@ -218,7 +243,7 @@ class ShReader extends Reader {
   }
 
   protected command(): Node {
-    const node = { writes: [] as string[], subs: [] as Script[] };
+    const node: Common = { writes: [], subs: [], docs: [] };
     // 深すぎる入れ子の始まりと、場所の違う予約語は、読み飛ばす
     for (;;) {
       const t = this.peek();
@@ -228,10 +253,10 @@ class ShReader extends Reader {
     }
     const t = this.peek();
     if (t.kind === 'op' && t.text === '(') {
-      const end = this.src[t.at + 1] === '(' ? this.arithmeticEnd(t.at) : -1;
+      const end = this.src[t.at + 1] === '(' && this.ampersand === 'bash' ? this.arithmeticEnd(t.at) : -1;
       this.take();
       if (end >= 0) {
-        this.i = end;
+        this.arithmetic(end, node.subs);
         return this.redirects({ ...node, type: 'simple', words: ['(('] });
       }
       const body = this.nested(ends(')'));
@@ -266,7 +291,7 @@ class ShReader extends Reader {
         const at = this.peek();
         if (at.kind === 'op' && at.text === '(') {
           const end = this.arithmeticEnd(at.at);
-          if (end >= 0) { this.take(); this.i = end; }
+          if (end >= 0) { this.take(); this.arithmetic(end, node.subs); }
         }
         while (this.peek().kind !== 'op' && !this.at('do')) {
           const w = this.take();
@@ -340,7 +365,9 @@ class ShReader extends Reader {
   private add(node: Common, t: Token): void {
     if (t.kind === 'op') return;
     node.subs.push(...t.subs);
-    if (t.kind === 'redirect' && t.path !== undefined) node.writes.push(t.path);
+    if (t.kind !== 'redirect') return;
+    if (t.path !== undefined) node.writes.push(t.path);
+    if (t.doc) node.docs.push(t.doc);
   }
 
   private simple(node: Common, words: string[]): Node {
@@ -438,16 +465,18 @@ class ShReader extends Reader {
     const inner = /^[<>]\(/.test(this.src.slice(this.i, this.i + 2));
     if (!inner && /^[\n;&|<>()]?$/.test(this.src[this.i] ?? '')) return { kind: 'redirect', subs: [] };
     const { text, bare, subs } = this.word();
-    if (expect === 'body') this.bodies.push({ delimiter: spelled(text), tabs, quoted: !bare });
+    const doc = expect === 'body' ? { text: '' } : undefined;
+    if (doc) this.bodies.push({ delimiter: spelled(text), tabs, quoted: !bare, doc });
     // `>&2`・`>&-` は向け先。`>&file` は、bash ではファイルに書く。`>( … )` は道ではない
     const writes = !inner && (expect === 'write' || (expect === 'dup' && !/^(\d+-?|-)$/.test(text)));
-    return { kind: 'redirect', subs, ...(writes ? { path: text } : {}) };
+    return { kind: 'redirect', subs, ...(writes ? { path: text } : {}), ...(doc ? { doc } : {}) };
   }
 
-  /** ヒアドキュメントの本文（区切りの語だけの行まで）を飛ばす。命令ではない。 */
+  /** ヒアドキュメントの本文（区切りの語だけの行まで）を、命令とは別に取っておく。 */
   private skipBodies(): void {
     const { src } = this;
-    for (const { delimiter, tabs, quoted } of this.bodies) {
+    for (const { delimiter, tabs, quoted, doc } of this.bodies) {
+      const lines: string[] = [];
       while (this.i < src.length) {
         let line = '';
         for (;;) {
@@ -458,8 +487,11 @@ class ShReader extends Reader {
           if (quoted || eol < 0 || !/(?:^|[^\\])(?:\\\\)*\\$/.test(line)) break;
           line = line.slice(0, -1);
         }
-        if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
+        if (tabs) line = line.replace(/^\t+/, '');
+        if (line === delimiter) break;
+        lines.push(line);
       }
+      doc.text = lines.join('\n');
     }
     this.bodies = [];
   }
@@ -486,13 +518,12 @@ class ShReader extends Reader {
         this.i = to + 1;
       } else if (c === '"') {
         this.i += 1;
-        this.doubleQuoted(add);
+        this.doubleQuoted(add, w.subs);
       } else if (c === '$') {
         this.dollar(add, false, w.subs);
       } else if (c === '`') {
         // 引用符の外の置き換えは、その場で走る命令。中も読む
-        const inner = this.backquoted();
-        if (this.depth < MAX_DEPTH) w.subs.push(new ShReader(inner, this.ampersand, this.depth + 1).script(NONE));
+        this.ticks(w.subs);
         add(`${LIVE_DOLLAR}(…)`, false);
       } else if ((c === '<' || c === '>') && next === '(' && !this.test && w.text === '') {
         this.i += 2;
@@ -517,7 +548,7 @@ class ShReader extends Reader {
     return w;
   }
 
-  private doubleQuoted(add: (text: string, quoted: boolean) => void): void {
+  private doubleQuoted(add: (text: string, quoted: boolean) => void, subs: Script[]): void {
     add('', true);
     while (this.i < this.src.length) {
       const c = this.src[this.i]!;
@@ -527,20 +558,25 @@ class ShReader extends Reader {
         // `"…"` の中の `\` は、この字の前でだけ外す。ほかの字の前では、`\` もそのまま残る
         if (next !== '\n') add(/^[$`"\\]$/.test(next) ? next : c + next, true);
         this.i += 2;
-      } else if (c === '$') this.dollar(add, true, []);
-      else if (c === '`') { this.backquoted(); add(`${LIVE_DOLLAR}(…)`, true); }
+      } else if (c === '$') this.dollar(add, true, subs);
+      else if (c === '`') { this.ticks(subs); add(`${LIVE_DOLLAR}(…)`, true); }
       else { add(c, true); this.i += 1; }
     }
   }
 
-  /** `$` から始まる形。`quoted` は `"…"` の中（置き換えの中の命令は読まない。承認が訊く）。 */
+  /** `$` から始まる形。`quoted` は `"…"` の中。置き換え（`$( )`）の中の命令は、引用符の中でもその場で走るので、同じに読む。 */
   private dollar(add: (text: string, quoted: boolean) => void, quoted: boolean, subs: Script[]): void {
     this.join();
     const { src } = this;
     const rest = src.slice(this.i + 1, this.i + 7);
     if (rest.startsWith('((')) {
       const at = this.arithmeticEnd(this.i + 1);
-      if (at >= 0) { this.i = at; add(`${LIVE_DOLLAR}((…))`, quoted); return; }
+      if (at >= 0) {
+        this.i += 3;
+        this.arithmetic(at, subs);
+        add(`${LIVE_DOLLAR}((…))`, quoted);
+        return;
+      }
     }
     if (rest.startsWith('(') && this.depth < MAX_DEPTH) {
       this.i += 2;
@@ -552,15 +588,20 @@ class ShReader extends Reader {
       add(homeMark('${HOME}'), quoted);
     } else if (rest.startsWith('{')) {
       const from = this.i + 1;
-      let open = 0;
-      let at = from;
-      for (; at < src.length; at += 1) {
-        if (src[at] === '\\') at += 1;
-        else if (src[at] === '{') open += 1;
-        else if (src[at] === '}' && (open -= 1) === 0) break;
+      const { bodies } = this;
+      this.bodies = [...bodies];
+      if (this.misses <= 100 && this.braced(quoted, subs)) add(LIVE_DOLLAR + this.src.slice(from, this.i), quoted);
+      else {
+        // 閉じていない `${` は、殻も走らせない。後ろを呑み込まずに、ただの字として続ける
+        this.misses += 1;
+        this.i = from;
+        this.bodies = bodies;
+        add(LIVE_DOLLAR, quoted);
       }
-      this.i = at + 1;
-      add(LIVE_DOLLAR + src.slice(from, at + 1), quoted);
+    } else if (rest.startsWith('$')) {
+      // `$$`（殻の番号）。後ろの `{` は、変数の形の始まりではない
+      this.i += 2;
+      add(`${LIVE_DOLLAR}$`, quoted);
     } else if (/^HOME(?!\w)/.test(rest)) {
       this.i += 5;
       add(homeMark('$HOME'), quoted);
@@ -581,6 +622,50 @@ class ShReader extends Reader {
       if (!quoted && rest.startsWith('"')) return;
       add(/^[\w?#*@!$-]/.test(rest) ? LIVE_DOLLAR : '$', quoted);
     }
+  }
+
+  /**
+   * `${…}` の中を、対の `}` の後ろまで読む。終わりまでに閉じなければ false。中の引用符・`\`・置き換えの `}` では閉じない。
+   * `"…"` の中の `'` は、型を消す形（`${x#'}'}`）と bash では引用符で、dash のほかの形ではただの字。
+   */
+  private braced(quoted: boolean, subs: Script[]): boolean {
+    const nothing = (): void => {};
+    this.i += 2;
+    const quotes = !quoted || this.ampersand === 'bash' || /^[\w@*?!$-]+[#%]/.test(this.src.slice(this.i, this.i + 200));
+    this.depth += 1;
+    while (this.i < this.src.length && this.src[this.i] !== '}') {
+      const c = this.src[this.i]!;
+      if (c === '\\') this.i += 2;
+      else if (c === "'" && quotes) {
+        const close = this.src.indexOf("'", this.i + 1);
+        this.i = close < 0 ? this.src.length : close + 1;
+      } else if (c === '"') { this.i += 1; this.doubleQuoted(nothing, subs); }
+      else if (c === '$' && this.depth < MAX_DEPTH) this.dollar(nothing, quoted, subs);
+      else if (c === '`') this.ticks(subs);
+      else this.i += 1;
+    }
+    this.depth -= 1;
+    this.i += 1;
+    return this.i <= this.src.length;
+  }
+
+  /** 計算の中の置き換え（`$(( $(命令) ))`）を読んで、`end` まで進める。 */
+  private arithmetic(end: number, subs: Script[]): void {
+    this.depth += 1;
+    while (this.i < end && this.depth < MAX_DEPTH) {
+      const c = this.src[this.i]!;
+      if (c === '$') this.dollar(() => {}, false, subs);
+      else if (c === '`') this.ticks(subs);
+      else this.i += c === '\\' ? 2 : 1;
+    }
+    this.depth -= 1;
+    this.i = end;
+  }
+
+  /** バッククォートの中の命令を読む。 */
+  private ticks(subs: Script[]): void {
+    const inner = this.backquoted();
+    if (this.depth < MAX_DEPTH) subs.push(new ShReader(inner, this.ampersand, this.depth + 1).script(NONE));
   }
 
   /** バッククォートの中身を返して、その後ろまで進める。 */
@@ -620,7 +705,7 @@ class CmdReader extends Reader {
   /** 命令の頭か。`(` を括弧と読むのは、ここだけ（引数の中では、ただの文字）。 */
   private head = true;
 
-  private static common(): Common { return { writes: [], subs: [] }; }
+  private static common(): Common { return { writes: [], subs: [], docs: [] }; }
   private static step(node: Node): Script { return [{ parts: [{ op: '', negate: false, pipe: [node] }], background: false }]; }
 
   protected command(): Node {

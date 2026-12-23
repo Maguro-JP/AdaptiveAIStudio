@@ -6,11 +6,12 @@
  */
 import { isWriteTool, isExternalTool, mayWriteFiles, plannedContent } from '../agent/tools/write-kind.ts';
 import { lstat } from 'node:fs/promises';
-import { relative, isAbsolute, dirname, join, resolve, sep } from 'node:path';
+import { relative, isAbsolute, dirname, join, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { minimatch } from './glob.ts';
 import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
-import { outsideWrite, outsideWriteTarget, scriptRuns, type ScriptRun } from './command-boundary.ts';
+import type { ScriptRun } from './command-boundary.ts';
+import type { ShellKind } from './shell-words.ts';
 import { UNKNOWN_WRITE, writesOf } from './command-writes.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
@@ -18,9 +19,15 @@ import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from 
 import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from './rules.ts';
 import type { ToolCall } from '../providers/contract.ts';
 
+/**
+ * 命令を殻の読み方で読む部分（`command-boundary.ts` と、その先の package.json を読む所）は、最初の run_command の判定で読み込む。
+ * 起動で読む .ts の量を増やさないため（`test/perf-guards.test.ts`）。
+ */
+const boundary = (): Promise<typeof import('./command-boundary.ts')> => import('./command-boundary.ts');
+
 /** どの scripts の本文が当たったかを、断る文の頭に書く。 */
 const ranBy = (run: ScriptRun): string => `${run.via} が走らせる${run.name ? ` scripts（${chain(run.name)}）` : '命令'}が、`;
-const unsure = (run: ScriptRun): string => `${run.via} が走らせる scripts${run.name ? `（${chain(run.name)}）` : ''} の書き込み先を、確かめられません。${run.unsure}。走らせたい命令を、直に書いてください。`;
+const unsure = (run: ScriptRun): string => `${run.via} が走らせる scripts${run.name ? `（${chain(run.name)}）` : ''} の書き込み先を、確かめられません。${run.unsure}。${run.file ? 'そのファイルの書き方を直すか、' : ''}走らせたい命令を、直に書いてください。`;
 /** 長い繋がりは、頭と終わりだけを出す。 */
 const chain = (name: string): string => name.replace(/^((?:.+? → ){3}).+((?: → .+?){2})$/, (whole, head: string, tail: string) => (whole.split(' → ').length > 7 ? `${head}…${tail}` : whole));
 
@@ -35,7 +42,7 @@ export const workspaceBoundary: Rule = {
   async pre(call, ctx) {
     // 命令を通した書き込みも見る。引数の `path` しか見ていなかったので、`echo x > ../out.txt` が外へ書けた（帳簿の B-033）
     if (call.name === 'run_command') {
-      const target = await outsideWrite(argString(call, 'command') ?? '', ctx.root);
+      const target = await (await boundary()).outsideWrite(argString(call, 'command') ?? '', ctx.root);
       if (target?.script?.unsure) return deny(unsure(target.script));
       if (target?.script) return deny(`${ranBy(target.script)}作業ディレクトリの外に書き込みます: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
       return target === undefined ? allow
@@ -52,13 +59,14 @@ export const workspaceBoundary: Rule = {
  * 守る道に当たるか。当たった型を返す（当たらなければ undefined）。綴りだけでなく、書いたときに当たる実体でも照らす
  * （Windows の `ENV~1` は `.env`、`g -> .git` の `g/config` は `.git/config`）。Windows は名前の末尾の点・空白と ADS を落としてから照らす。
  * AI の書き込み（下の規則）と画面の手書きで同じものを使う（画面の手書きが守りを通っていなかった）。
+ * `link` は、道がリンクそのものか、もう辿ってある道（先のファイルでは照らさない）。
  */
 export async function matchProtected(
-  root: string, path: string, patterns: readonly string[], opts: { nocase?: boolean; windows?: boolean } = {},
+  root: string, path: string, patterns: readonly string[], opts: { nocase?: boolean; windows?: boolean; link?: boolean } = {},
 ): Promise<string | undefined> {
   const name = opts.windows ? windowsName : (p: string): string => p;
   const rel = normalize(root, path);
-  const real = await canonicalRel(root, path);
+  const real = opts.link ? undefined : await canonicalRel(root, path);
   return patterns.find((p) => minimatch(name(rel), p, opts) || (real !== undefined && minimatch(name(real), p, opts)));
 }
 
@@ -78,7 +86,8 @@ export function protectedPattern(pattern: string): string {
   return p;
 }
 
-export function protectedPaths(given: string[], opts: { nocase?: boolean; windows?: boolean } = {}): Rule {
+/** `shell` は、命令を読む殻の種類（無ければ、動いている OS の殻。作業場の外の決まりと同じ）。 */
+export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: boolean; windows?: boolean; shell?: ShellKind } = {}): Rule {
   const patterns = given.map(protectedPattern).filter((p) => p.length > 0);
   // Windows は名前の末尾の点・空白を落とし、`:` から後ろを流れ（ADS）の名前として読む。`.env `・`id.pem.`・`.env::$DATA` は
   // `.env` や `id.pem` に書かれるのに、綴りのまま照らしていたので当たらなかった。照らす前に、Windows が読む名前に揃える
@@ -91,30 +100,33 @@ export function protectedPaths(given: string[], opts: { nocase?: boolean; window
       // 置くと、ここが丸ごと素通りする（`mayWriteFiles`）。
       // 命令を通した書き込み（`echo x > .env`・`cp x .git/hooks/pre-commit`・`sed -i … .env`）も、書き込み先を取り出して照らす。
       // 書くツールの名前しか見ていなかったので、命令を通せば守っているファイルを書き換えられた（hooks に置いたものは次の git で走る）
+      // 命令は、作業場の外の決まりと同じ読み方で読む。正規表現で分けていたので、`> ."e"nv` や `(echo a > .env)` を見落とした（帳簿の B-040）。
+      // `npm run x` のように package.json の scripts を走らせる命令は、本文の書き込み先も、package.json の場所から読む（帳簿の B-034）
       if (call.name === 'run_command') {
-        const command = argString(call, 'command') ?? '';
-        const said = commandWriteTargets(command, ctx.root, true).map((target) => ({ target, script: undefined }));
-        // `npm run x` のように package.json の scripts を走らせる命令は、本文の書き込み先も、package.json の場所から読んで照らす（帳簿の B-034）
-        const runs = await scriptRuns(command, ctx.root);
-        const ran = runs.flatMap((script) => commandWriteTargets(script.body, resolve(ctx.root, script.dir), true)
-          .map((target) => ({ target: target === UNKNOWN_WRITE || isAbsolute(target) ? target : join(script.dir, target), script })));
-        for (const { target, script } of [...said, ...ran]) {
+        if (patterns.length === 0) return allow;
+        const { writes, scripts } = await (await boundary()).commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
+        for (const { path, kind, place, same, link, script } of writes) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
-          if (target === UNKNOWN_WRITE) {
-            if (patterns.length === 0) continue;
+          if (path === UNKNOWN_WRITE) {
             return deny(`${script ? `${ranBy(script)}書き換える先の読めない git の命令を使います。` : ''}`
               + 'git stash の書き換え（pop・apply・drop など）や中身を読めない git apply は、守っているファイルに触れないかを確かめられません。'
               + '`git stash show --name-only` で中身を見て `git checkout stash@{0} -- <道>` で一つずつ戻すか、パッチをファイルにして `git apply <ファイル>` で当ててください。');
           }
-          const hit = await matchProtected(ctx.root, target, patterns, opts);
+          // 書いてある綴りと、実際に書かれる場所（`cd` で移った先から読んで、リンクを辿った先）の両方で照らす。
+          // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）
+          const into = (p: string): string => (kind === 'into' ? `${p.replace(/[\\/]+$/, '')}/_` : p);
+          const said = into(path);
+          const at = place === undefined || place === normalize(ctx.root, path) ? undefined : into(place);
+          const seen = await matchProtected(ctx.root, said, patterns, { ...opts, link: same });
+          const hit = seen ?? (at === undefined ? undefined : await matchProtected(ctx.root, at, patterns, { ...opts, link }));
           if (hit) {
-            const rel = normalize(ctx.root, target);
+            const rel = normalize(ctx.root, seen === undefined ? at! : said);
             return deny(script ? `${ranBy(script)}守っているファイルに書き込みます: ${rel}（${hit}）。命令を通しても書き換えられません。`
               : `${rel} は保護されています（${hit}）。命令を通しても書き換えられません。`);
           }
         }
-        const unread = runs.find((run) => run.unsure !== undefined);
-        return unread && patterns.length > 0 ? deny(unsure(unread)) : allow;
+        const unread = scripts.find((run) => run.unsure !== undefined);
+        return unread ? deny(unsure(unread)) : allow;
       }
       if (!mayWriteFiles(call.name)) return allow;
 
@@ -534,12 +546,13 @@ export function unshell(command: string): string {
 }
 
 /**
- * 命令が書き込む先の道（照らすためだけ。分からない形は拾わない）。リダイレクト（`>`・`>>`・`>|`・`2>`）の行き先、`tee` の行き先、
+ * 清掃員が照らす、命令が書き込む先の道（分からない形は拾わない。守るファイルの決まりは `commandWrites` を使う）。
+ * リダイレクト（`>`・`>>`・`>|`・`2>`）の行き先、`tee` の行き先、
  * `cp`・`mv`・`install`・`ln` の行き先（`-t` を含む。フォルダならその中）、`mv`・`rm` の元、`sed -i`・`truncate` の対象、`dd of=` の行き先、
  * PowerShell の `Set-Content`・`Add-Content`・`Out-File` の行き先。変数・`python -c` などの中の書き込みは拾わない。
- * `touches` は、`touch` の対象も拾う（無ければ作るので、守るファイルの決まりは照らす。清掃員は、作るだけの命令を書き換えと数えない）。
+ * `touch` の対象も拾わない（清掃員は、作るだけの命令を書き換えと数えない）。
  */
-export function commandWriteTargets(command: string, root?: string, touches = false): string[] {
+export function commandWriteTargets(command: string): string[] {
   const out: string[] = [];
   const unq = (w: string) => w.replace(/^["']|["']$/g, '');
   // 引用符の中の `>`・`|` は区切りでもリダイレクトでもない（`echo "a > .env"` を書き込みとして止めていた）。`>` の直後の引用符（`> ".env"`）は行き先なので残す
@@ -550,9 +563,9 @@ export function commandWriteTargets(command: string, root?: string, touches = fa
     // リダイレクトの行き先（`>x`・`> x`・`2>>x`・`&>x`）。`>&2` のような向け先は道ではない
     for (const m of part.matchAll(/\d*>>?\s*(?!&)("[^"]+"|'[^']+'|[^\s;|&<>]+)/g)) out.push(unq(m[1]!));
     const words = part.replace(/\d*>>?\s*(?!&)("[^"]+"|'[^']+'|[^\s;|&<>]+)/g, ' ').trim().split(/\s+/).filter(Boolean).map(unq);
-    for (const w of writesOf(words, root)) {
-      if (w.only === 'boundary' && !(touches && /(^|[\\/])touch$/i.test(words[0]!))) continue;
-      // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）
+    for (const w of writesOf(words)) {
+      if (w.only === 'boundary') continue;
+      // フォルダへ写す形（`cp x .git/`）は、その中に書くものとして照らす
       out.push(w.kind === 'into' ? `${w.path.replace(/[\\/]+$/, '')}/_` : w.path);
     }
   }
@@ -724,6 +737,8 @@ export function normalize(root: string, path: string): string {
   return isAbsolute(rel) ? path : rel.split(sep).join('/');
 }
 
-export { isTestFile, outsideWriteTarget, UNKNOWN_WRITE };
+/** 命令が作業場の外に書く道（`command-boundary.ts` の同じ名前の物。読み込みを遅らせて渡す）。 */
+export const outsideWriteTarget: typeof import('./command-boundary.ts').outsideWriteTarget = async (...args) => (await boundary()).outsideWriteTarget(...args);
+export { isTestFile, UNKNOWN_WRITE };
 
 export type { Rule, RuleContext, ToolCall };

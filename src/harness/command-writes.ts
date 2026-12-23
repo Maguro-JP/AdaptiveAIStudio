@@ -1,6 +1,6 @@
 /**
- * 命令ごとの、書き込む先の読み方。作業場の外の決まり（`command-boundary.ts`）と、守るファイルの決まり・清掃員
- * （`builtin-rules.ts` の `commandWriteTargets`）が、別の分け方をした語の並びで、ここを使う。
+ * 命令ごとの、書き込む先の読み方。作業場の外の決まりと守るファイルの決まり（`command-boundary.ts`）、清掃員
+ * （`builtin-rules.ts` の `commandWriteTargets`）が、ここを使う。清掃員だけは、語の分け方が違う。
  */
 import { isAbsolute, join } from 'node:path';
 import { readFileSync } from 'node:fs';
@@ -11,14 +11,19 @@ import { COMMAND_HOME, spelled } from './shell-words.ts';
  *   - `content`: 中身を書く。道がリンクなら、書かれるのは先のファイル
  *   - `name`: 名前を作る・変える・消す。道がリンクなら、変わるのはリンクそのもの
  *   - `into`: 在るフォルダなら、その中へ置く
- * `from` は、道を読む前に移るフォルダ（`git -C`）。`only` は、片方の決まりだけが照らす道（守るファイルの決まりと清掃員が
- * 照らす道は、作業場の外の決まりに合わせて変えない）。
+ * `from` は、道を読む前に移るフォルダ（`git -C`）。`only` は、片方だけが照らす道（`protected` は守るファイルの決まりと清掃員、
+ * `boundary` は作業場の外の決まり）。守るファイルの決まりは、`boundary` の道も照らす（清掃員が照らす道は、変えない）。
+ * `names` は、その中へ置く元の道（`<道>/<元の名前>` に書かれる）。`tree` は、元がフォルダなら中身ごと写す形（`cp -r`）。
+ * `repo` は、書く道ではなく、git が動かすリポジトリの場所（`git --git-dir .git status`）。守るファイルの決まりは照らさない。
  */
 export interface WriteTarget {
   path: string;
   kind: 'content' | 'name' | 'into';
   from?: string[];
   only?: 'protected' | 'boundary';
+  names?: string[];
+  tree?: boolean;
+  repo?: true;
 }
 
 const targets = (kind: WriteTarget['kind'], paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind }));
@@ -88,14 +93,15 @@ const OPTIONS: Record<string, [short: string, long: string]> = {
 const NO_OPTIONS: [string, string] = ['', ''];
 const read = (head: string, args: readonly string[]): Options => options(args, ...(Object.hasOwn(OPTIONS, head) ? OPTIONS[head]! : NO_OPTIONS));
 
-const COPIES = ['cp', 'install', 'copy', 'xcopy'];
+export const COPIES = ['cp', 'install', 'copy', 'xcopy'];
 const MOVES = ['mv', 'move'];
 const REMOVES = ['rm', 'unlink', 'del', 'erase', 'remove-item', 'ri'];
 const FOLDERS = ['mkdir', 'md', 'rmdir', 'rd'];
+const AWKS = ['awk', 'gawk', 'mawk', 'nawk'];
 /** PowerShell の書き込み。 */
 const CMDLETS = ['set-content', 'add-content', 'out-file', 'sc', 'ac'];
 /** 書き込む先を読む命令の名前。 */
-export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...REMOVES, ...FOLDERS, ...CMDLETS]);
+export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...REMOVES, ...FOLDERS, ...AWKS, ...CMDLETS]);
 
 /** 語の並び（命令の名前から）を受け取り、書き込む先を返す。語への分け方は問わない。 */
 export function writesOf(words: readonly string[], root?: string): WriteTarget[] {
@@ -122,7 +128,12 @@ export function writesOf(words: readonly string[], root?: string): WriteTarget[]
     const dirs = got.values('t', 'target-directory');
     // リンクのフォルダを、フォルダとして扱わない旗（`ln -sfn new link` は、リンクそのものを置き換える）
     const whole = got.has('T', 'no-target-directory') || (head === 'ln' && got.has('n', 'no-dereference'));
-    return split(guarded, pair(got.rest, dirs.length > 0 ? dirs : got.rest.length >= 2 ? got.rest.slice(-1) : [], whole));
+    // 元だけを書いた形は、今のフォルダに置く（`ln -s a/x`・cmd の `copy a\x`）
+    const alone = got.rest.length === 1 && ['ln', 'copy', 'xcopy', 'move'].includes(head) ? ['.'] : [];
+    const to = dirs.length > 0 ? dirs : got.rest.length >= 2 ? got.rest.slice(-1) : alone;
+    const names = dirs.length > 0 || alone.length > 0 ? got.rest : got.rest.slice(0, -1);
+    const tree = head === 'cp' && got.has('r', 'R', 'a', 'recursive', 'archive');
+    return split(guarded, pair(got.rest, to, whole).map((w) => (w.kind === 'into' ? { ...w, names, tree } : w)));
   }
   if (REMOVES.includes(head)) return split(targets('name', plain), targets('name', read(head, args).rest));
   if (head === 'sed') {
@@ -149,6 +160,10 @@ export function writesOf(words: readonly string[], root?: string): WriteTarget[]
     const got = read(head, args);
     return split([], targets(got.has('h', 'no-dereference') ? 'name' : 'content', got.rest));
   }
+  if (AWKS.includes(head)) {
+    // 式の中の `print > "x"`。比べる `>`（`$1 > "x"`）と分けるために、`print` の後ろだけを読む
+    return split([], targets('content', [...args.join('\n').matchAll(/\bprintf?\b[^;{}\n>]*>>?\s*"([^"\n]+)"/g)].map((m) => m[1]!)));
+  }
   if (FOLDERS.includes(head)) return split([], targets('name', read('mkdir', args).rest));
   return [];
 }
@@ -174,7 +189,7 @@ function gitWriteTargets(args: readonly string[], root?: string): WriteTarget[] 
     // 別のリポジトリを動かす形。外を指せば、何をする命令でも止める
     if (['-C', '--git-dir', '--work-tree'].includes(name)) {
       const path = given ?? args[i + 1] ?? '';
-      boundary.push({ path, kind: 'content', from: [...from] });
+      boundary.push({ path, kind: 'content', from: [...from], repo: true });
       if (name === '-C') from.push(path);
     }
     i += GIT_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
@@ -192,6 +207,7 @@ const GIT_OPTIONS: Record<string, [short: string, long: string]> = {
   archive: ['o:vl', 'output= format= prefix= add-file= add-virtual-file= mtime= remote= exec= list verbose worktree-attributes'],
   'format-patch': ['o:nNkspv:qzaM::C::B::U:O:S:G:l:', 'output-directory= numbered no-numbered start-number= numbered-files signoff stdout cover-letter suffix= subject-prefix= reroll-count= '
     + 'filename-max-length= cover-from-description= description-file= in-reply-to= to= cc= from thread attach inline base= signature= signature-file= interdiff= range-diff= creation-factor= quiet keep-subject'],
+  'checkout-index': ['aufqnz', 'all force index quiet no-create prefix= stage= stdin temp ignore-skip-worktree-bits'],
   bundle: ['q', 'quiet progress all-progress all-progress-implied version='],
   worktree: ['fdb:B:q', 'force detach checkout no-checkout lock reason= orphan quiet track no-track guess-remote relative-paths'],
   init: ['qb:', 'quiet bare shared template= separate-git-dir= initial-branch= object-format= ref-format='],
@@ -211,6 +227,8 @@ function gitOutputs(sub: string, rest: readonly string[]): WriteTarget[] {
   }
   const got = options(rest, ...spec);
   if (sub === 'archive') return targets('content', got.values('o', 'output'));
+  // 索引の中身を、作業ツリーへ書き出す
+  if (sub === 'checkout-index') return targets('content', got.rest.map((p) => (got.values('prefix').at(-1) ?? '') + p));
   if (sub === 'format-patch') return targets('content', got.values('o', 'output-directory'));
   // 行き先の無い `git init`・`git clone` は、今のフォルダに作る
   if (sub !== 'config') return targets('content', [got.rest[sub === 'init' ? 0 : 1] ?? '.', ...got.values('separate-git-dir')]);
@@ -238,13 +256,14 @@ function gitTreeWrites(sub: string, rest: readonly string[], root?: string): Wri
   if (output.length > 0) {
     return [...targets('content', output), ...gitTreeWrites(sub, rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output'), root)];
   }
+  if (sub === 'mv' && plain.length > 1) return [...targets('name', plain), ...split([], [{ path: plain.at(-1)!, kind: 'into', names: plain.slice(0, -1) }])];
   if (sub === 'rm' || sub === 'mv' || sub === 'restore') return targets('name', plain);
   if (sub === 'checkout') {
     const dash = rest.indexOf('--');
     // `--` が無いと、一つ目の語はブランチか版か道（`git checkout .env` は道として戻す）。分からないので、一つ目の語も道として照らす（帳簿の B-013）
     return targets('name', dash >= 0 ? rest.slice(dash + 1) : plain);
   }
-  // 旗をまとめた形（`-um 文`）の文を道と読まないのは、作業場の外の決まりだけ（守るファイルの決まりは、読む道を減らさない）
+  // 旗をまとめた形（`-um 文`）の文を道と読まないのは、`boundary` の方だけ（清掃員が照らす道は、変えない）
   if (sub === 'stash') return split(targets('name', stashWriteTargets(rest)), targets('name', stashPaths(rest)));
   if (sub === 'apply') return targets('name', applyWriteTargets(rest, root));
   return [];
@@ -266,7 +285,9 @@ function stashWriteTargets(rest: readonly string[]): string[] {
 function stashPaths(rest: readonly string[]): string[] {
   const action = rest[0] !== undefined && !rest[0].startsWith('-') ? rest[0].toLowerCase() : '';
   if (action !== '' && action !== 'push') return [];
-  return options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
+  const paths = options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
+  // 道を渡さない形は、どのファイルも変える
+  return paths.length > 0 ? paths : [UNKNOWN_WRITE];
 }
 
 function applyWriteTargets(rest: readonly string[], root?: string): string[] {

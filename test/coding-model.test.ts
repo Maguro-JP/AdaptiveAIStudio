@@ -388,7 +388,7 @@ describe('設定の API と画面', () => {
   test('設定の画面に、選ぶ所と、結果を言う所が在る', async () => {
     const html = await readFile(join(import.meta.dirname, '..', 'src', 'ui', 'web', 'index.html'), 'utf8');
     const js = await readFile(join(import.meta.dirname, '..', 'src', 'ui', 'web', 'app.js'), 'utf8');
-    assert.match(html, /<select id="codingChoice">/);
+    assert.match(html, /<select id="codingChoice" aria-label="コードの作業に使うモデル">/);
     assert.match(html, /id="codingStatus"[^>]*role="status"/);
     assert.match(html, /<label[^>]*for="codingChoice"/);
     assert.match(js, /void loadCoding\(\);/);

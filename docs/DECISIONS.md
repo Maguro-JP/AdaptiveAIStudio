@@ -167,6 +167,12 @@
 - squash マージのあとの作業ブランチは、main を取り込まずに、origin/main の上に載せ直す
 - 命令（run_command）の書き込み先は、動いている OS の殻の読み方で読む
 - package.json の scripts の本文も、命令として読んで照らす
+- 守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む
+- 配る形に無い物を読む試験は、配る形の中では訳を言って飛ばす（前の決まりのまま）
+- 設定のモデルの頁で、同じ一文を二度出さない
+- 読めない package.json などは、通さずに、訳を言って止める
+- 作業場のパッケージは、ツールが選ぶ物を落とさない側で読む
+- コマンドを読む部分は、最初の run_command の判定で読み込む
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14538,7 +14544,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 
 - 決めたこと: 作業場の外へ書かせない規則（workspace-boundary）は、run_command の命令も見る。命令は、正規表現で引用符を消して読まず、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で 1 字ずつ読む（`src/harness/shell-words.ts`）。読むのは、リダイレクトと、ファイルを書く基本の命令（tee・cp・mv・rm・ln・touch・mkdir・sed -i・dd など）と、行き先を書いた git まで。道は cd で移った先から読み、中身を書く道はリンクを辿った先で、名前を変える・消す道はリンクそのもので決める。成否の分からない命令は成功と見て、調べる命令（grep など）は成功と失敗の両方を追う
 - 理由: 規則が引数の path しか見ていなかったので、`echo x > ../out.txt` が作業場の外へ書けた（帳簿の B-033）。正規表現の読み方のままの最初の直しは、`\"` の入った普通の命令を止め、引用符を挟んだ行き先を通した。止めてはいけない形を止めると、利用者の作業が進まない
-- 読まない物（分からない形は拾わない。2026-10-11 の決まりのまま）: ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、同じ命令の中で作ったリンクの先。実行の前の承認で見る。確かめ役が見つけて残っている形は、帳簿の B-041〜B-045
+- 読まない物（分からない形は拾わない。2026-10-11 の決まりのまま）: ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、同じ命令の中で作ったリンクの先。実行の前の承認で見る。確かめ役が見つけて残っている形は、帳簿の B-041〜B-045（このうち `"$(…)"` の中は、同じ日の「守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む」で、読む形に置き換え済み）
 - 選ばなかった案: sh の命令を cmd の読み方でも読む（止めてはいけない形を止める）／読めない命令は全部止める（普通の作業が進まない）
 - 確かめ: 担当と別のエージェントが、実際の `/bin/sh`（dash と bash）に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い問題 0 件・軽い 8 件）。よく打つ命令 9 個を止めず、行き先だけが外の 8 個を止めることを、試験に足した（止める側は、規則が命令を見ない頃には全部通っていた）
 - 触る場所: `src/harness/shell-words.ts`、`src/harness/command-boundary.ts`、`src/harness/command-writes.ts`、`src/agent/tools/paths.ts`（landing）、`src/harness/builtin-rules.ts`（workspaceBoundary）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
@@ -14554,3 +14560,68 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: scripts を走らせる命令を全部止める（`npm test` も走らせられない）／scripts は読まずに承認に任せる（承認の文に本文が出ないので、利用者が気づけない）
 - 触る場所: `src/harness/package-calls.ts`、`src/harness/package-options.ts`、`src/harness/package-manifest.ts`、`src/harness/package-scripts.ts`、`src/harness/command-boundary.ts`（scriptRuns）、`src/harness/builtin-rules.ts`（protectedPaths）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
 - 確かめていないこと: Windows の実機。守っているファイルの決まりそのものの読み方には、語の途中の引用符と括弧の中を見落とす抜けが残っている（帳簿の B-040。直しの途中）
+
+## 2026-12-23 守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む
+
+- 決めたこと: 守っているファイルの決まり（protected-paths）は、コマンドと、それが走らせる package.json の scripts の本文を、作業場の外の決まりと同じ読み方（`src/harness/shell-words.ts`・`src/harness/command-boundary.ts`）で読み、書いてある綴りと、実際に書かれる場所（`cd` で移った先、リンクを辿った先）の両方を、守る型と照らす。在るフォルダへ写す形（`cp backup/.env .`）は、元の名前を付けた行き先でも照らす
+- ヒアドキュメントの本文: 同じコマンドの中に、文を走らせうるコマンド（sh・npm・node など）が在るときだけ、コマンドとして読む。文書を書くだけの `cat > notes.md <<EOF` は止めない
+- `"$(…)"` の中のコマンド: その場で走るので、引用符の外と同じに読む（作業場の外の決まりも同じ。同じ日の「読まない」を置き換える）
+- 理由: 正規表現で分けて読んでいたので、語の途中の引用符（`echo x > ."e"nv`）、括弧の中（`(echo a > .env)`）、`git archive -o .env HEAD` を見落とし、守っているファイルに書けた（帳簿の B-040）
+- 選ばなかった案: ヒアドキュメントの本文を、いつもコマンドとして読む（前の動き。文書や試験を書くだけのコマンドを止める）／いつも読まない（`sh <<EOF` や、書いたスクリプトを走らせる形を通す）
+- 確かめ: 担当と別の役が、実際の dash と bash に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い 1 件と軽い 7 件。重い 1 件は `"$(…)"` の中で、直して試験に足した。軽い物は、帳簿の B-050 と B-051）
+- 触る場所: `src/harness/builtin-rules.ts`（protectedPaths）、`src/harness/command-boundary.ts`（commandWrites）、`src/harness/shell-words.ts`、`src/harness/command-writes.ts`、`test/command-boundary.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows の実機の cmd.exe、macOS、`/bin/sh` が bash の機械
+- Windows（同じ日に書き足す）: Windows は、run_command に渡したコマンドを cmd.exe で走らせる（`src/agent/shell-exec.ts`）ので、cmd の読み方で読む。sh だけの書き方（`>|` と、`\"` の間の `>`）は、Windows では書き込みと読まない（前の正規表現の読み方は、どの OS でも止めていた）。この 2 つの形で cmd.exe が守っているファイルを書かないことは、Windows の CI で cmd.exe に流して見る（`test/guard-bypass-gaps.test.ts`。linux では飛ばす）。殻の読み方を使う規則の試験は、殻の種類を書く（書かない試験が、Windows の CI で落ちて分かった）。scripts の本文の道を断る文に出すときは、区切りを `/` に揃える
+
+## 2026-12-23 配る形に無い物を読む試験は、配る形の中では訳を言って飛ばす（前の決まりのまま）
+
+- 決めたこと: 作業場にしか無い物（`.github`・`.githooks`・`.gitattributes`・`installer`）を読む試験は、配る形（bundle）の中では、訳を言って飛ばす。配る形に入れる物（`scripts/bundle.mjs` の PAYLOAD）は増やさない。2026-09-16「配る形でも全部回す。作業場にしか無いものは、飛ばしてそう言う」と、2026-09-27 の「installer は bundle に入らない」を変えない
+- 理由: `npm run check:bundle` の試験の段が、配る形に無い `.github/workflows/ci.yml` と `installer/` を読む 16 件で落ちていた（帳簿の B-048）。飛ばす手を持たない試験を見つける検出（`test/source-only.test.ts`）は、ファイルのどこかに `skip:` の字が在れば通していて、この 16 件を見落としていた
+- 選ばなかった案: 試験が読むファイルを配る形に入れる（利用者の PC に、使わない CI の設定と installer の素材が入る。前の決まりと逆。最初の直しはこの形で、取り込まなかった）
+- 検出の作り: 作業場にしか無い物を開く試験は、試験の 2 つ目の引数が、作業場でないときに飛ばす手であることを見る。道を組む関数や、名前を付けた道を通す形も読む。`test/source-only.test.ts` と `test/bundle-target.test.ts` は、同じ読み方（`test/source-only.ts`）を使う
+- 確かめ: `npm run check:bundle` の試験の段は fail 0（直す前は fail 15）。作業場では、同じ 16 件が飛ばされずに通る
+- 触る場所: `test/source-only.ts`、`test/source-only.test.ts`、`test/bundle-target.test.ts`、`test/blocks-checks.test.ts` などの `*-checks` の試験、`test/icon.test.ts`
+- 確かめていないこと: Windows と macOS で組んだ配る形（自律の回での決定。前の決まりに合わせた）
+
+## 2026-12-23 設定のモデルの頁で、同じ一文を二度出さない
+
+- 決めたこと: 設定の「モデル」の頁の、コードの作業に使うモデルを選ぶ欄は、見えている名前を「使うモデル」にし、読み上げ用の名前（aria-label）に「コードの作業に使うモデル」を持たせる。取ってくるモデルの一覧の行は、コードの作業の段の 1 行を、説明の前に出す（「…・コードの作業: 測っていない・説明。）」の並び）
+- 理由: 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちていた（帳簿の B-052）。見出しと欄の名前が同じ文で、一覧の 6 行が、どれも同じ切れ端（「・コードの作業: 測っていない）」）で終わっていた
+- 選ばなかった案: sweep の判定を変える（同じ案内の重なりを見つけられなくなる）／見出しを変える（`docs/CODING.md` が、この見出しで案内している）／「測っていない」を出さない（測っていないことが見えなくなる）
+- 確かめ: sweep と同じ数え方の試験を `test/labels.test.ts` に足した（sweep はブラウザの在る所でしか回らない）
+- 触る場所: `src/ui/web/index.html`、`src/ui/web/app.js`（loadCatalog）、`test/labels.test.ts`
+- 確かめていないこと: Windows での表示、読み上げソフトでの読まれ方（自律の回での決定。利用者は言っていない）
+
+## 2026-12-23 読めない package.json などは、通さずに、訳を言って止める
+
+- 決めたこと: ツールは読むのに規則が読めない形の package.json（bun の注釈つきの形）・package.json5・package.yaml・pnpm-workspace.yaml は、読めないまま通さずに、ファイルの場所と行を言って止める。読み手は、知っている形だけを受ける（形に当たらない行を飛ばさない）。止めるのは、そのファイルの scripts を走らせるコマンドだけ
+- `node --run`: node は、JSON として読めない package.json（末尾のカンマ、閉じていない形）も読み、同じ名前が 2 つ在れば先の方を走らせる。JSON として読めない物と、同じ名前の重なる物は、訳を言って止める（帳簿の B-053）
+- bun の `run --filter` と `run --workspaces`: workspaces の書いていない所でも、下のフォルダの package.json の scripts を走らせるので、下のフォルダを全部見る（帳簿の B-054）
+- 並びの型の照合（`src/harness/glob.ts`）: 正規表現に直さず、1 字ずつ照らす。`**/` を重ねた型で、判定が固まっていた（帳簿の B-055）。当たり方は、前の正規表現と同じ（乱数の 200 万組で違い 0 件。確かめ役の報告の写し）。そのあと、`**` が改行の字にも当たるようにした（正規表現の `.` は改行に当たらず、守る型の `secrets/**` が、名前に改行を含むファイルを守れていなかった。帳簿の B-061。前の照合と 80 万組を比べて、改行の無い道では違い 0 件）
+- 規則が判定の途中で例外を投げたら、ツールを走らせずに、訳を言って断る（帳簿の B-056）
+- 理由: 読めないファイルを「ツールもそこで止まる」と見て通していたので、bun と pnpm だけが読む書き方にすると、scripts を通して守っているファイルに書けた（帳簿の B-049）
+- 選ばなかった案: 読めない形は今までどおり通す（穴のまま）／YAML を全部読める読み手を持つ（実行時の依存を増やさない決まりで、自前で全部は持てない）／scripts を走らせるコマンドを全部止める（普通の作業が進まない）
+- 止めすぎとして残っている物（帳簿に足す）: 行を分けた `packages: [ … ]`、package.yaml の `dependencies: {}`、値が次の行に続く scripts、bun と node --run での name や依存の名前の重なり。どれも、ファイルの場所と行を言って止まる
+- 確かめ: 担当と別の役が、実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 に、手書きと乱数の形を流して、判定と突き合わせた（報告の写し: 2 回目の確かめで、ツールが走らせるのに読み手が通す形は 0 件。pnpm の中の YAML の読み手と 1,200 万個ずつ比べて、違いは 1 件）。親が今の先頭で、帳簿の再現（node --run の 5 つ、bun の --filter の 3 つ、`**/` を 300 個重ねた型、17 万項目の並び）を流して、止まる・固まらないのを見た
+- 触る場所: `src/harness/package-manifest.ts`、`src/harness/package-calls.ts`、`src/harness/command-boundary.ts`（packageAt・packagesOf）、`src/harness/glob.ts`、`src/harness/harness.ts`、`test/command-boundary.test.ts`、`test/glob.test.ts`、`test/harness.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows と macOS、ほかの版のツール、yarn berry（自律の回での決定。利用者は言っていない）
+
+## 2026-12-23 作業場のパッケージは、ツールが選ぶ物を落とさない側で読む
+
+- 決めたこと: 作業場の並び（workspaces・pnpm-workspace.yaml の packages）は、ツールと同じに「並び + /package.json」のファイルで照らす（`docs/**` は、docs そのものも選ぶ。`--filter` に道の型を書く形も同じ）。並びに当たるフォルダが、作業場の中を指すリンクなら、辿って読む。除外（`!型`）は、ツールが確かに外す形だけを使う
+- 除外の読み方（npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 で見た動き）: yarn は除外を読まない。bun は、型でなく道で書いたフォルダを外さない。名前の途中の `**`（ツールは `*` と読む）、ほかの記号の入った型、`.` で始まる名前のフォルダは、外さない。`!(x)/*` は、除外でなく型として読む
+- 同じフォルダに package.json・package.json5・package.yaml のうち 2 つが在るとき: pnpm は、`-r`・`--filter`・install では、1 つを読む時と違う方の scripts を走らせる。どちらを読むかを決めずに、訳を言って止める（1 つを読む形は、package.json を読むので止めない）
+- 理由: どれも、ツールは scripts を走らせるのに、規則は読まずに通していた（帳簿の B-058・B-059・B-060。実際のツールで再現した）
+- 選ばなかった案: 除外を全部読まない（除外した試験用のフォルダの、壊れた package.json で止まる）／2 つ在るときに pnpm の読む順を真似る（順は pnpm の中の作りで、版で変わりうる）／作業場の外を指すリンクの先も読む（外の物は読まない決まりのまま。外の scripts は、今までどおり見ない）
+- 確かめ: 実際のツールに 82 通り（穴の形 34、除外の形 48）を流して、ツールが書くのに規則が通す形は 0 件。足した試験 4 本は、直す前のコードで落ちる
+- 触る場所: `src/harness/package-manifest.ts`（workspaceFolders・readPackage・selectFiltered）、`src/harness/command-boundary.ts`（packagesOf）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows（リンクの試験は飛ばす）、乱数での突き合わせ、フォルダが数千個在る作業場での速さ（自律の回での決定。利用者は言っていない）
+
+## 2026-12-23 コマンドを読む部分は、最初の run_command の判定で読み込む
+
+- 決めたこと: コマンドを殻の読み方で読む部分（`src/harness/command-boundary.ts` と、その先の package.json を読む所）は、起動では読まず、最初の run_command の判定で読み込む（`src/harness/builtin-rules.ts` の boundary）
+- 理由: B-040 と B-049 の直しを合わせると、起動で読む .ts の量が上限（`test/perf-guards.test.ts` の 3,150,000 バイト）を超えた。上限は「超えたら、遅く読むか分けるかを考えてから上げる」と決めてある
+- 選ばなかった案: 上限を上げる（起動が遅くなる方へ、試験を合わせることになる）
+- 確かめ: 起動で読む量の試験が通る。起動では読まないことを、同じ試験に足した（静的に辿れる形に戻すと落ちる）
+- 触る場所: `src/harness/builtin-rules.ts`、`test/perf-guards.test.ts`
+- 確かめていないこと: 最初の判定で読み込みにかかる時間（測っていない）
