@@ -13,7 +13,7 @@ long-dev が周ごとに書く。新しく分かったことを、将来読み�
 
 | 知りたいこと | 読む所 |
 |---|---|
-| いま何が在って、何が無いか・未解決のもの | `docs/HANDOFF.md` |
+| いまの状態をどこで読むか・手元で確かめられないこと | `docs/HANDOFF.md` |
 | 作りの地図 | `docs/ARCHITECTURE.md`、`docs/UI.md` |
 | モデル・実行の知見 | `docs/LOCAL-MODEL.md`、`docs/GGUF.md`、`docs/RUNNING-LARGE-MODELS.md`、`docs/PLACEMENT.md`、`docs/MODEL-EFFICIENCY.md` |
 | まだ無いもの・完成の定義 | `docs/ROADMAP.md`、`docs/RETHINK.md` |
