@@ -8,6 +8,7 @@ import {
   walkSteps, nextStepId, availableOutputs, compileWorkflow, runWorkflow, graphToWorkflow, workflowToGraph, dailyDue,
   serializeFile, parseFile, isDirection, autoLayout, sampleFizzBuzz, sampleHello, sampleUmbrella, sampleCount, parseGraph,
   normalizeDirection, isBranch, WHEN_FIELDS, WHEN_OP, COMPARE_WORDS, VIEWS, workflowFormatGuide, parseWorkflow,
+  placePopup,
 } from './blocks-core.js';
 
 const $ = (id) => document.getElementById(id);
@@ -453,11 +454,16 @@ function wireStage() {
   });
 }
 
+/** ポップアップを、画面からはみ出さない所に置く。大きさを測るので、中身を入れて画面に出してから呼ぶ。 */
+function putPopup(box, left, top) {
+  const at = placePopup({ left, top }, box.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight });
+  box.style.left = `${at.left}px`;
+  box.style.top = `${at.top}px`;
+}
+
 function openFinder(cx, cy) {
   const f = $('finder');
   f.hidden = false;
-  f.style.left = `${cx}px`;
-  f.style.top = `${cy}px`;
   const input = $('finderInput');
   input.value = '';
   const list = () => {
@@ -474,6 +480,7 @@ function openFinder(cx, cy) {
     e.stopPropagation();
   };
   list();
+  putPopup(f, cx, cy);
   input.focus();
 }
 document.addEventListener('pointerdown', (e) => { if (!e.target.closest('#finder')) $('finder').hidden = true; if (!e.target.closest('.bk-menu')) document.querySelector('.bk-menu')?.remove(); }, true);
@@ -489,9 +496,8 @@ function menu(at, items) {
   document.querySelector('.bk-menu')?.remove();
   const r = at.getBoundingClientRect();
   const m = el('div', { class: 'bk-menu', role: 'menu' }, items.map(([label, fn]) => el('button', { type: 'button', class: 'ghost', role: 'menuitem', onclick: () => { m.remove(); fn(); } }, label)));
-  m.style.left = `${r.left}px`;
-  m.style.top = `${r.bottom + 4}px`;
   document.body.append(m);
+  putPopup(m, r.left, r.bottom + 4);
 }
 
 function addMenu(at, list) {

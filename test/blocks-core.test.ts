@@ -9,7 +9,7 @@ import {
   makeHistory, searchBlocks, exportScript, sampleFizzBuzz, sampleHello, sampleUmbrella, runWorkflow, compileWorkflow,
   graphToWorkflow, workflowToGraph, availableOutputs, makeStep, emptyWorkflow, serializeFile, parseFile, autoLayout,
   dailyDue, graphFormatGuide, workflowFormatGuide, parseWorkflow, sampleCount, normalizeDirection, readingOrder,
-  COMPARE_WORDS, WRAP_STEP, type Graph, type Workflow,
+  COMPARE_WORDS, WRAP_STEP, placePopup, POPUP_MARGIN, type Graph, type Workflow,
 } from '../src/ui/web/blocks-core.js';
 
 const FIZZ = '1,2,Fizz,4,Buzz,Fizz,7,8,Fizz,Buzz,11,Fizz,13,14,FizzBuzz';
@@ -397,5 +397,20 @@ describe('ブロックの形（手順の形と同じ中身）と、AI に手順�
     assert.ok(got.problems.some((p) => /知らない手順/.test(p)));
     assert.equal(parseWorkflow('{"nodes":[]}').workflow, undefined);
     assert.match(parseWorkflow('{').problems[0]!, /読めませんでした/);
+  });
+});
+
+describe('ポップアップ（名前で探す所と「＋」のメニュー）を開く所（B-070）', () => {
+  const screen = { width: 1280, height: 800 };
+  const size = { width: 260, height: 512 };
+  test('入るなら、出したい所のまま', () => {
+    assert.deepEqual(placePopup({ left: 560, top: 200 }, size, screen), { left: 560, top: 200 });
+  });
+  test('下に入らなければ上へ、右に入らなければ左へずらし、画面の中に収める', () => {
+    assert.deepEqual(placePopup({ left: 560, top: 600 }, size, screen), { left: 560, top: 800 - POPUP_MARGIN - 512 });
+    assert.deepEqual(placePopup({ left: 1270, top: 200 }, size, screen), { left: 1280 - POPUP_MARGIN - 260, top: 200 });
+  });
+  test('画面より大きいポップアップは、左上の端に付ける（上や左へはみ出さない）', () => {
+    assert.deepEqual(placePopup({ left: 100, top: 100 }, size, { width: 200, height: 320 }), { left: POPUP_MARGIN, top: POPUP_MARGIN });
   });
 });

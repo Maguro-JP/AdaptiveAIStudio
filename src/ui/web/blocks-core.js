@@ -827,3 +827,14 @@ export function sampleCount() {
   wf.steps.push(r);
   return wf;
 }
+
+/** ポップアップ（名前で探す所と「＋」のメニュー）と画面の端の間。blocks.css の max-height の 16px は、この上下の 2 つ分。 */
+export const POPUP_MARGIN = 8;
+/**
+ * ポップアップを開く左上。出したい所（at）から始めて、画面（screen）の下や右に入らない分だけ、上や左へずらす。
+ * 画面より大きいポップアップは、左上の端に付ける（入らない分は、ポップアップの中をスクロールする）。
+ */
+export function placePopup(at, size, screen) {
+  const fit = (from, length, room) => Math.max(POPUP_MARGIN, Math.min(from, room - POPUP_MARGIN - length));
+  return { left: fit(at.left, size.width, screen.width), top: fit(at.top, size.height, screen.height) };
+}
