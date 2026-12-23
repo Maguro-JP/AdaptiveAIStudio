@@ -18,6 +18,10 @@ export interface MatchOptions {
    * （ここで platform を見ると、走らせる場所で検査の結果が変わる）。
    */
   nocase?: boolean;
+  /**
+   * 照らす手間の残り。見た所の数だけ減らし、0 を割ったら途中でやめて「当たらない」と返す。呼ぶ側は、`left` が負なら、その答えを使わない。
+   */
+  work?: { left: number };
 }
 
 export function minimatch(path: string, pattern: string, opts: MatchOptions = {}): boolean {
@@ -55,7 +59,10 @@ function tokens(pattern: string, nocase: boolean): Token[] {
 export function matcher(pattern: string, opts: MatchOptions = {}): (path: string) => boolean {
   const nocase = opts.nocase === true;
   const parts = tokens(pattern, nocase);
+  const { work } = opts;
   return (path) => {
+    // 1 回の照合の始まり（下の 2 つの配列を作る分）
+    if (work && (work.left -= 32 + (parts.length >> 3)) < 0) return false;
     // 1 は当たっている所、2 は `**\/` が名前の途中に居る所（区切りが来るまで、次へ進めない）
     let now = new Uint8Array(parts.length + 1);
     let next = new Uint8Array(parts.length + 1);
@@ -75,6 +82,7 @@ export function matcher(pattern: string, opts: MatchOptions = {}): (path: string
       const ch = path[i] === '\\' ? '/' : nocase ? fold(path[i]!) : path[i]!;
       const from = low;
       const to = high;
+      if (work && (work.left -= to - from + 1) < 0) return false;
       [now, next] = [next, now];
       low = parts.length + 1;
       high = -1;

@@ -65,7 +65,7 @@ const ESCAPED: Record<string, string> = { '"': '"', "'": "'", '\\': '\\', '/': '
  * 知っている形だけを受け、ほかの形に当たったら投げる。根の値を閉じた後ろは、bun と同じで読まない。1 字ずつ、戻らずに読む
  * （規則の判定は同期の処理なので、長い行で読み終えないと、アプリごと固まる）。
  */
-export function parseLoose(text: string): Json {
+export function parseLoose(text: string, used: readonly string[] = USED): Json {
   const src = text.replace(/^\uFEFF/, '');
   let i = 0;
   const unknown = (why?: string): never => { throw new UnknownForm(src.slice(0, i).split(/\r\n|[\n\r\u2028\u2029]/).length, why); };
@@ -115,7 +115,7 @@ export function parseLoose(text: string): Json {
       for (i += 1; peek() !== '}'; ) {
         const name = src[i] === '"' || src[i] === "'" ? quoted() : word();
         if (peek() !== ':') unknown();
-        if (out.has(name) && (strict || (depth === 0 && USED.includes(name)))) unknown('同じ名前が 2 つあります');
+        if (out.has(name) && (strict || (depth === 0 && used.includes(name)))) unknown('同じ名前が 2 つあります');
         i += 1;
         out.set(name, value(depth + 1, depth === 0 && (name === 'scripts' || name === 'workspaces')));
         if (peek() === ',') i += 1;
@@ -163,6 +163,8 @@ function trimBlank(text: string): string {
 
 /** 空か、注釈だけか。 */
 const emptyYaml = (text: string): boolean => /^[ \t]*(?:#|$)/.test(text);
+/** 値を閉じた後ろに来てよい物（空白と注釈）。 */
+const AFTER = /^(?:$|[ \t]+(?:#|$))/;
 /** 名前の後ろの `:`（後ろが空白か行末）。引用符の無い語の中には来ない。 */
 const COLON = /:(?:[ \t]|$)/;
 /** 引用符の無い語として読まない始まり（`{`・`&`・`*`・`<<`・`?`・`!` など）。 */
@@ -188,37 +190,17 @@ function wordYaml(given: string): string | null | undefined {
   const text = trimBlank(given);
   if (text[0] === '"' || text[0] === "'") {
     const got = quotedYaml(text);
-    return got && /^(?:$|[ \t]+(?:#|$))/.test(text.slice(got[1])) ? got[0] : undefined;
+    return got && AFTER.test(text.slice(got[1])) ? got[0] : undefined;
   }
   const note = text.search(/[ \t]#/);
   const plain = note < 0 ? text : trimBlank(text.slice(0, note));
   return NOT_PLAIN.test(plain) || COLON.test(plain) ? undefined : plain;
 }
 
-/** 1 行の並び（`[a, "b", 'c']`）。読めない形なら undefined。 */
-function rowYaml(given: string): string[] | undefined {
-  const text = trimBlank(given);
-  const out: string[] = [];
-  let at = 1;
-  const skip = (): string | undefined => { while (text[at] === ' ' || text[at] === '\t') at += 1; return text[at]; };
-  while (skip() !== ']') {
-    if (text[at] === '"' || text[at] === "'") {
-      const got = quotedYaml(text, at);
-      if (!got) return undefined;
-      out.push(got[0]);
-      at = got[1];
-    } else {
-      const from = at;
-      while (at < text.length && text[at] !== ',' && text[at] !== ']') at += 1;
-      const plain = trimBlank(text.slice(from, at));
-      if (!/^[\w./][\w./*@+ \t-]*$/.test(plain)) return undefined;
-      out.push(plain);
-    }
-    if (skip() === ',') at += 1;
-    else if (text[at] !== ']') return undefined;
-  }
-  return /^(?:$|[ \t]+(?:#|$))/.test(text.slice(at + 1)) ? out : undefined;
-}
+/** `[…]` の中の、引用符の無い語。語の間の空白は、語の中の字。 */
+const ROW_WORD = /[\w./][\w./*@+-]*(?:[ \t]+[\w./*@+-]+)*/y;
+/** `{…}` の中の、引用符の無い 1 語（`^1.2`・`build:dev`・`workspace:*`）。`:` は、後ろに字の続く物だけ。 */
+const PAIR_WORD = /[\w./^~](?:[\w./*@+^~-]|:(?=[\w./*@+^~-]))*/y;
 
 /** YAML の 1 行を、名前と値に分ける（`名前: 値`・`名前:`）。その形でなければ undefined。 */
 function pairYaml(text: string): [name: string, value: string] | undefined {
@@ -364,6 +346,73 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
       }
     }
   };
+  /**
+   * `from` から始まる `[…]` か `{…}` を読む。行をまたいでよく、続きの行の字下げは問わない（pnpm と同じ）。中身は、引用符つきの語か、引用符の
+   * 無い語だけ（名前だけの物・値の無い名前・入れ子・行をまたぐ語は、読まない）。
+   */
+  const flow = (from: number): Json | string[] => {
+    const keyed = lines[i]![from] === '{';
+    const close = keyed ? '}' : ']';
+    let at = from + 1;
+    /** 空白・注釈・行の終わりを飛ばして、次の字を見る。 */
+    const skip = (): string | undefined => {
+      for (;;) {
+        const line = lines[i]!;
+        while (line[at] === ' ' || line[at] === '\t') at += 1;
+        // 注釈の `#` は、行の頭か、空白の後ろだけ
+        if (at < line.length && !(line[at] === '#' && (line[at - 1] === ' ' || line[at - 1] === '\t'))) return line[at];
+        i += 1;
+        if ((at = next()) < 0) unknown();
+      }
+    };
+    const word = (like: RegExp): string => {
+      const line = lines[i]!;
+      if (line[at] === '"' || line[at] === "'") {
+        const [value, end] = quotedYaml(line, at) ?? unknown();
+        at = end;
+        return value;
+      }
+      like.lastIndex = at;
+      const got = like.exec(line)?.[0] ?? unknown(); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      at += got.length;
+      return got;
+    };
+    const row: string[] = [];
+    const named = new Map<string, unknown>();
+    while (skip() !== close) {
+      if (keyed) {
+        const plain = !/["']/.test(lines[i]![at]!);
+        const name = word(PAIR_WORD);
+        const [gap] = /^[ \t]*/.exec(lines[i]!.slice(at))!; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+        at += gap.length;
+        // 引用符の無い名前は、`:` の後ろに空白が無いと、値まで 1 つの語になる
+        if (lines[i]![at] !== ':' || (plain && (NOT_NAME.test(name) || !/^(?:[ \t]|$)/.test(lines[i]!.slice(at + 1, at + 2))))) unknown();
+        if (named.has(name)) unknown('同じ名前が 2 つあります');
+        at += 1;
+        skip();
+        named.set(name, word(PAIR_WORD));
+      } else row.push(word(ROW_WORD));
+      if (skip() === ',') at += 1;
+      else if (lines[i]![at] !== close) unknown();
+    }
+    if (!AFTER.test(lines[i]!.slice(at + 1))) unknown();
+    return keyed ? Object.fromEntries(named) : row;
+  };
+  /**
+   * 引用符の無い値の、次の行からの続き。YAML と同じに、空白 1 つで繋ぐ。`first` は、名前の行の値（無ければ null）、`indent` は、名前の字下げ。
+   * 空行・注釈だけの行の後ろの続きは読まない（YAML は、空行を改行にする）。
+   */
+  const continued = (first: string | null, indent: number): string | null => {
+    const parts = first === null ? [] : [first];
+    for (; i < lines.length && !emptyYaml(lines[i]!); i += 1) {
+      const at = lines[i]!.search(/[^ ]/);
+      if (at <= indent) break;
+      const text = trimBlank(lines[i]!.slice(at));
+      if (lines[i]![at] === '\t' || text[0] === '-' || NOT_PLAIN.test(text) || COLON.test(text) || /[ \t]#/.test(text)) unknown();
+      parts.push(text);
+    }
+    return parts.length === 0 ? null : parts.join(' ');
+  };
   /** 字下げの無い `- 値` の行か。値の無い名前の下では、その節の並び。 */
   const dash = (at: number): boolean => at === 0 && /^-[ \t]/.test(lines[i]!);
   const pairs = (): Json => {
@@ -374,18 +423,28 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
       if (out.has(name)) unknown('同じ名前が 2 つあります');
       const [, style, digit] = /^[ \t]*([|>])[+-]?([1-9]?)[+-]?(?:[ \t]+#|[ \t]*$)/.exec(value) ?? []; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
       const word = style === undefined ? wordYaml(value) : '';
-      if (word === undefined) unknown();
+      if (word === undefined) return unknown();
       i += 1;
-      out.set(name, style === undefined ? word : block(at, style === '>', Number(digit)));
+      // 引用符つきの値と、注釈の後ろには、続きの行は来ない
+      const open = word === null || !/^[ \t]*["']|[ \t]#/.test(value);
+      out.set(name, style !== undefined ? block(at, style === '>', Number(digit)) : open ? continued(word, at) : word);
     }
     return Object.fromEntries(out);
   };
   const list = (): string[] => {
     const out: string[] = [];
     const indent = next();
-    for (let at = indent; at > 0 || (indent === 0 && dash(at)); at = next()) {
-      const line = lines[i]!;
-      out.push((at === indent && /^-[ \t]/.test(line.slice(at, at + 2)) ? wordYaml(line.slice(at + 1)) : undefined) ?? unknown());
+    const item = (at: number): boolean => /^-(?:[ \t]|$)/.test(lines[i]!.slice(at, at + 2));
+    for (let at = indent; at > 0 || (at === 0 && indent === 0 && item(at)); at = next()) {
+      if (at !== indent || !item(at)) unknown();
+      let word = wordYaml(lines[i]!.slice(at + 1));
+      if (word === null) {
+        // `-` だけの行の値は、次の中身の行に在る
+        i += 1;
+        const inner = next();
+        word = inner > at ? wordYaml(lines[i]!.slice(inner)) : undefined;
+      }
+      out.push(word ?? unknown());
       i += 1;
     }
     return out;
@@ -396,6 +455,12 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
   if (text.startsWith('\uFEFF\uFEFF')) unknown('BOM が 2 つあります');
   if (next() === 0 && /^---(?:[ \t]+#|[ \t]*$)/.test(lines[i]!)) i += 1;
   for (let at = next(); at >= 0; at = next()) {
+    // 文書の終わり。後ろに中身が在れば、pnpm は読めない
+    if (at === 0 && /^\.{3}(?:[ \t]+#|[ \t]*$)/.test(lines[i]!)) {
+      i += 1;
+      if (next() >= 0) unknown();
+      break;
+    }
     const [name, value] = (at === 0 ? pairYaml(lines[i]!) : undefined) ?? unknown();
     const kind = Object.hasOwn(sections, name) ? sections[name] : undefined;
     const empty = emptyYaml(value);
@@ -406,12 +471,23 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
       continue;
     }
     if (out.has(name)) unknown('同じ名前が 2 つあります');
-    if (!empty && kind !== 'word') out.set(name, (kind === 'list' && trimBlank(value).startsWith('[') ? rowYaml(value) : undefined) ?? unknown());
+    if (!empty && kind !== 'word') {
+      const open = kind === 'list' ? '[' : '{';
+      // 使う節の名前に括弧は無いので、行の最初の括弧が、値の始まり
+      out.set(name, trimBlank(value).startsWith(open) ? flow(lines[i]!.indexOf(open)) : unknown());
+    }
     if (kind === 'word') out.set(name, wordYaml(value) ?? (empty ? null : unknown()));
     i += 1;
     if (empty && kind !== 'word') out.set(name, kind === 'list' ? list() : pairs());
   }
   return Object.fromEntries(out);
+}
+
+/** pnpm-workspace.yaml。全部が JSON の形（YAML としても、同じ中身に読める）なら、JSON として読む。 */
+function parseWorkspace(text: string): Json {
+  let json = /^\uFEFF?\s*\{/.test(text);
+  if (json) try { parseJson(text); } catch { json = false; }
+  return json ? parseLoose(text, Object.keys(WORKSPACE_YAML)) : parseYaml(text, WORKSPACE_YAML);
 }
 
 /** 読めなかった訳。`stopped` は、ツールもそこで止まる物。ほかは、ツールは読むかもしれない物で、`unread` に、`file` の後ろに続けて人に見せる訳が入る。 */
@@ -472,14 +548,14 @@ export async function readScripts(dir: string): Promise<Scripts | 'unreadable' |
 /** 作業場のほかのパッケージの場所の並び（`packages/*`）。pnpm は、pnpm-workspace.yaml に書く。そのパッケージが作業場の根でなければ undefined。 */
 export async function workspacePatterns(pkg: Package | undefined, dir: string, tool: string): Promise<string[] | Exclude<Unread, 'stopped'> | undefined> {
   if (tool !== 'pnpm') return pkg?.workspaces;
-  const got = await readFrom(join(dir, 'pnpm-workspace.yaml'), (text) => strings(parseYaml(text, WORKSPACE_YAML)['packages']));
+  const got = await readFrom(join(dir, 'pnpm-workspace.yaml'), (text) => strings(parseWorkspace(text)['packages']));
   // 開けないなら、pnpm も作業場の根と見ない
   return got === 'stopped' ? undefined : got;
 }
 
 /** 作業場のほかのパッケージを探すフォルダの数の上限。 */
 const MAX_FOLDERS = 5000;
-/** 並びとフォルダを照らす手間（並びの長さの合計と、フォルダの道の長さの積の合計）の上限。越えたら、読み切れない。 */
+/** 並びとフォルダを照らす手間（`glob.ts` の `work` が数える、実際に見た所の数）の上限。見切るのに、長くて 3 秒ほどの数。越えたら、読み切れない。 */
 const MAX_MATCHING = 200_000_000;
 
 /** `glob.ts` の読まない形（`{a,b}`・`[ab]`・`@(a|b)`・`\\`）の区切りから下は、全部のフォルダに広げる。ツールの選ぶ物を、落とさないため。 */
@@ -492,13 +568,13 @@ function widest(pattern: string): string {
 const manifestIn = (folder: string): string => `${folder}/package.json`;
 
 /**
- * 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。並びが長すぎて照らし切れなければ undefined。
+ * 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。照らし切れなければ、何が多いのかを言う文。
  *
  * ツールが選ぶ物を、落とさない側に倒す。フォルダを指すリンクは辿る（ツールも辿る。帳簿の B-060）。除外（`!型`）は、ツールが確かに外す形だけを
  * 使う。yarn は除外を読まない。bun は、型でなく道で書いたフォルダを外さない。名前の途中の `**`（ツールは `*` と読む）、ほかの記号の入った型、
  * `.` で始まる名前のフォルダは、外さない（npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 で見た動き）。
  */
-export async function workspaceFolders(root: string, patterns: readonly string[], tool = ''): Promise<string[] | undefined> {
+export async function workspaceFolders(root: string, patterns: readonly string[], tool = ''): Promise<string[] | { unread: string }> {
   // 作業場の外を回って戻る道（`../w/p/*`）は、根からの道に直す
   const base = `/${root.split(sep).filter((part) => part !== '').join('/')}`;
   const inside = (path: string): string => {
@@ -513,11 +589,13 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
     .filter((p) => /^[\w@.\-/*]+$/.test(p) && p.split('/').every((part) => part !== '..' && (!part.includes('**') || part === '**')));
   const deepest = wanted.reduce((most, p) => Math.max(most, p.includes('**') ? Infinity : p.split('/').length), 0);
   const length = clean.reduce((sum, p) => sum + p.length, 0);
-  const takes = wanted.map((p) => matcher(manifestIn(p)));
-  const drops = refused.map((p) => matcher(manifestIn(p)));
+  const work = { left: MAX_MATCHING };
+  const hit = (p: string): ((path: string) => boolean) => matcher(manifestIn(p), { work });
+  const takes = wanted.map(hit);
+  const drops = refused.map(hit);
   // bun は、型でなく道で書いたフォルダを、除外に当たっても走らせる
-  const fixed = tool === 'bun' ? wanted.filter((p) => !p.includes('*')).map((p) => matcher(manifestIn(p))) : [];
-  let cost = 0;
+  const fixed = tool === 'bun' ? wanted.filter((p) => !p.includes('*')).map(hit) : [];
+  let walked = 0;
   const out: string[] = [];
   // リンクで着いた場所。輪になったリンクを、回り続けない
   const linked = new Set<string>();
@@ -538,10 +616,11 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
         if ((seen += 1) > MAX_FOLDERS) continue;
         const rel = relative(root, at).split(sep).join('/');
         next.push(at);
-        if ((cost += length * rel.length) > MAX_MATCHING) return undefined;
+        walked += rel.length;
         const file = manifestIn(rel);
         const hidden = rel.split('/').some((part) => part.startsWith('.'));
         if (takes.some((hits) => hits(file)) && (hidden || fixed.some((hits) => hits(file)) || !drops.some((hits) => hits(file)))) out.push(at);
+        if (work.left < 0) return { unread: length > walked ? '作業場のパッケージの並びが長すぎて、読み切れません' : '作業場のフォルダが多すぎて、パッケージの並びと照らし切れません' };
       }
     }
     level = next;

@@ -13,7 +13,7 @@ import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { workspaceBoundary, protectedPaths, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
 import { commandWrites, type ScriptRun } from '../src/harness/command-boundary.ts';
-import { parseYaml } from '../src/harness/package-manifest.ts';
+import { parseYaml, workspaceFolders } from '../src/harness/package-manifest.ts';
 import { Harness } from '../src/harness/harness.ts';
 import { AuditLog } from '../src/harness/audit.ts';
 import { createRunCommandTool } from '../src/agent/tools/shell.ts';
@@ -688,11 +688,16 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       ...['packages/{a,b}', '{packages,x}/*', 'packages/[ab]', 'packages/@(a|b)', 'x/../packages/*'].map((like) => [`packages:\n  - '${like}'\n`, WRITES] as const),
       ["packages:\n- 'x'\n- packages/* # 注釈\ny: 1\n", WRITES], [`packages:\n${'  - a\n'.repeat(200_000)}  - packages/*\n`, WRITES], [`packages: [${'a,'.repeat(200_000)}packages/*]\n`, WRITES],
       ['\uFEFF\uFEFFpackages:\n  - packages/*\n', 'BOM が 2 つあります'],
+      // 行をまたぐ並び・`-` だけの行の次に在る値・文書の終わり・全部が JSON の形も読む（帳簿の B-062）
+      ...['packages: [\n  "packages/*"\n  ]\n', "packages: [ # 注釈: [ '\n\n# 注釈\n    x,\n'packages/*' # 注釈\n  , ] # 注釈\ny: 1\n", 'packages:\n  - x\n  - # 注釈\n\n    packages/*\n', 'packages:\n-\n  "packages/*"\n', '---\npackages:\n  - packages/*\n... # 注釈\n\n# 注釈\n',
+        '{"packages": ["packages/*"]}', '\uFEFF{\n\t"x": {"packages": []},\n\t"packages": ["\\u0070ackages/*"]\n}\n'].map((text) => [text, WRITES] as const),
+      ['{"packages": ["packages/*"], "packages": []}', '同じ名前が 2 つあります'],
       ...([
         ['packages:\n- x\n  - packages/*\n', 3], ['x: "\ny: "packages:\n  - packages/*\n', 1], ["x:\n- '\ny: 'packages:\n  - packages/*\n", 2], ['x: [\ny: 1]packages:\n  - packages/*\n', 1], ['x:\n  a: {\ny}packages:\n  - packages/*\n', 2], ['x: [\n]packages:\n  - packages/*\n', 2], ['x: "\n]"packages:\n  - packages/*\n', 2],
         // 引用符の無い値の続きの行の `[` は、括弧ではない
         ['x:\n  a: b\n   - [\n  z: "\n   ]\ny"packages:\n  - packages/*\n', 3], ["x:\n  'it''s': \"\ny\"packages:\n  - packages/*\n", 2], ['x:\n  {}: "\ny"packages:\n  - packages/*\n', 2],
-        ['packages: [\n  "packages/*"\n  ]\n', 1], ['{"packages": ["packages/*"]}', 1], ['  packages:\n    - packages/*\n', 1], ['packages:\n  -\n    packages/*\n', 2], ['packages:\n  - "packages\\x2f*"\n', 2],
+        ['packages: [\n  x,\n  [packages/*]\n]\n', 3], ['packages: [x,\n  "packages\n  /*"]\n', 2], ['packages: [x\n  packages/*]\n', 2], ['packages: [x,\n\tpackages/*]\n', 2], ['packages: [x, #y\n  a: packages/*]\n', 2], ['packages: ["x"#, y\n  , packages/*]\n', 1], ['packages: [\n  packages/*\n]#x\n', 3], ['packages: [packages/*\n', 2],
+        ['{"packages": ["packages/*"],}', 1], ['x: 1\n...\npackages:\n  - packages/*\n', 3], ['packages:\n  -\n  - packages/*\n', 3], ['packages:\n  -\n    - packages/*\n', 3], ['packages:\n  - x\n  -\n    packages/*\n    y\n', 5], ['  packages:\n    - packages/*\n', 1], ['packages:\n  - "packages\\x2f*"\n', 2],
         ['packages: &p\n  - packages/*\n', 1], ['packages: !!seq\n  - packages/*\n', 1], ['packages:\n  - &p packages/*\n', 2], ['--- {packages: [packages/*]}\n', 1], ['x: 1\n---\npackages:\n  - packages/*\n', 2],
         ['%YAML 1.2\n---\npackages:\n  - packages/*\n', 1], ['packages:\n\t- packages/*\n', 2], ['packages:\n  - x\npackages:\n  - packages/*\n', 3], ['packages:\n  - x\n    - packages/*\n', 3], ['? packages\n: - packages/*\n', 1],
       ] as const).map(([text, line]) => [text, `pnpm-workspace.yaml の ${line} 行目を読めません`] as const),
@@ -706,10 +711,17 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       ['scripts: # 注釈\n  leak: echo x > .env\n', WRITES], ['scripts:\n  leak: | # 注釈\n    echo x > .env\n', WRITES], ['scripts:\n  leak: echo a\u00a0#b > .env\n', WRITES], ['a:\n  - 1\n"scripts":\n  \'leak\' : \'echo "it\'\'s" > .env\'\n', WRITES],
       ['\uFEFF\uFEFFscripts:\n  leak: echo x > .env\n', 'BOM が 2 つあります'], ['x: "\ny: "scripts:\n  leak: echo x > .env\n', 'package.yaml の 1 行目を読めません'],
       ['scripts:\n  .x: echo ok\n  leak: echo x > .env\n', WRITES],
+      // 次の行に在る値と、次の行に続く値は、空白 1 つで繋ぐ。`{…}` は、語だけの物を読む（帳簿の B-062）
+      ...['scripts:\n  leak:\n    echo x > .env\n', 'scripts:\n  leak: # 注釈\n     echo\n    x > .env \n\n  y: a\n', 'scripts:\n  leak: echo ok &&\n      echo x \t\n    ; echo x > .env\ndependencies: {}\n', 'scripts: {leak: "echo x > .env"}\n', 'scripts: {\n  y: tsc, # 注釈\n# 注釈\n"leak":\'echo x > .env\' ,\n} # 注釈\n', 'scripts: { y:dev: a, leak:\n  "echo x > .env" }\n...\n'].map((text) => [text, WRITES] as const),
+      ['scripts: {leak: "echo x > .env", leak: a}\n', '同じ名前が 2 つあります'], ['scripts: {}\ndependencies: {}\n', undefined],
       ['scripts:\n  leak: echo x > .env\n  leak: echo ok\n', '同じ名前が 2 つあります'],
       ...([
         ['scripts: {leak: echo x > .env}\n', 1], ['{"scripts": {"leak": "echo x > .env"}}', 1], ['scripts: &a\n  leak: echo x > .env\n', 1], ['a: &a\n  leak: echo x > .env\nscripts: *a\n', 3],
-        ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1], ['scripts:\n  leak:\n    echo x > .env\n', 3],
+        ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1], 
+        // `{…}` の、引用符の無い名前の後ろの `:` は、空白が無いと語の中の字になる。数の名前は、別の綴りになる
+        ['scripts: {leak:"echo x > .env"}\n', 1], ['scripts: {leak}\n', 1], ['scripts: {y: a, leak: }\n', 1], ['scripts: {\n  leak: {a: "echo x > .env"}}\n', 2], ['scripts: {0x10: "echo x > .env"}\n', 1], ['scripts: {y: a\n  leak: "echo x > .env"}\n', 2], ['scripts: {"leak"\n  : "echo x > .env"}\n', 1],
+        ...["'echo x > .env'", '"echo x > .env"', '- a', '-a', '? a', '& a', '*a', '!a', '| a', '> a', '%a', '@a', '`a`', '{a}', '[a]', 'a: b', 'a:', 'a # b', '\ta'].flatMap((next) => [[`scripts:\n  leak:\n    ${next}\n`, 3], [`scripts:\n  leak: echo x\n    ${next}\n`, 3]] as const),
+        ['scripts:\n  leak:\n\n    echo x > .env\n', 4], ['scripts:\n  leak: echo x # 注釈\n    > .env\n', 3], ['scripts:\n  leak: "echo x"\n    y\n', 3],
         ['scripts:\n  leak: "echo x\n    > .env"\n', 2], ['scripts:\n  leak: echo x;\n\n    echo x > .env\n', 4], ['scripts:\n  leak: "echo x > .en\\x76"\n', 2], ['scripts:\n  leak: echo x > .env\n  z:\n    leak: echo ok\n', 4],
         ['scripts:\n  leak: !!str echo x > .env\n', 2], ['scripts:\n  "l\\x65ak": echo x > .env\n', 2], ['scripts:\n  leak: >\n    # a\n\n    echo x > .env\n', 3], ['scripts:\n  z:\n    leak: echo ok\n', 3], ['scripts:\n  leak: |\n      echo a\n    echo x > .env\n', 4], ['a: 1\n\tscripts:\n  leak: echo x > .env\n', 2], ['scripts:\n  0x10: echo x > .env\n', 2],
       ] as const).map(([text, line]) => [text, `package.yaml の ${line} 行目を読めません`] as const),
@@ -749,6 +761,7 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       // 並びの字下げは、無くてもよい。ほかの節の値は、行をまたいでもよい
       "packages:\n- 'packages/*'\n# 注釈\n- 'p/*'\nonlyBuiltDependencies:\n- esbuild\n- sharp\n", "publicHoistPattern:\n- '*eslint*'\noverrides: {\n  'a': '1', # 注釈\n}\nonlyBuiltDependencies: [\n# 注釈\n  'esbuild',\n]\npackages:\n  - packages/*\n",
       "packageExtensions:\n  a@1:\n    peerDependencies: {\n      b: '*'\n    }\nnote: |\n  \"a\n  [b\nlong: 'a\n  b'\npackages:\n  - packages/*\n",
+      "packages: [\n  'packages/*', # 注釈\n  apps/*,\n]\ncatalog:\n  a: ^1\n", '{\n  "packages": ["packages/*"]\n}\n', 'packages: []\n', "packages:\n  -\n    'packages/*'\n...\n",
       "nodeLinker: isolated\ncatalogs:\n  a:\n    'b@1>c': 2\nnote: |\n  a: b\n   - c\npackages: ['packages/*', \"apps/*\"]\n", '\uFEFFpackages:\r\n  - packages/*\r\n', 'catalog:\n  a: ^1\n',
     ]) {
       await writeFile(join(root, 'pnpm-workspace.yaml'), text);
@@ -759,6 +772,8 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     await rm(join(root, 'package.json'));
     await writeFile(join(root, 'package.yaml'), "name: '@s/a'\nversion: 1.0.0\ndescription: >\n  long\n  text\nscripts:\n  build: tsc -p . && echo \"ok\" # 注釈\n  build:dev: 'echo ok'\n  z: >-\n    echo a\n    b\ndependencies:\n  '@a/b': workspace:*\n  7zip-bin: ^5\nengines: {node: '>=18'}\nfiles:\n- dist\nworkspaces:\n- p/*\n");
     assert.deepEqual(await stopped(['pnpm run build', 'pnpm install']), []);
+    await writeFile(join(root, 'package.yaml'), 'name: a\nscripts:\n  build:\n    echo ok\n  test: echo a &&\n    echo b\ndependencies: { react: ^18.3.1, \'@a/b\': workspace:* }\ndevDependencies: {}\npeerDependencies: {\n  "c": "*",\n}\nworkspaces: [\n  p/*\n]\n');
+    assert.deepEqual(await stopped(['pnpm run build', 'pnpm test', 'pnpm install']), []);
 
     // 読めないファイルが在っても、scripts を走らせない命令は通す
     const quiet = ['pnpm ls', 'pnpm --version', 'pnpm why a', 'bun --version', 'bun pm ls', 'git status', 'npm ls', 'bun pm pkg set scripts.x="echo ok"'];
@@ -933,11 +948,26 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     assert.equal(await judged('bun run --filter "*" leak'), false);
   });
 
-  test('並びが長すぎて、フォルダと照らし切れないときも、訳を言って止める', async () => {
+  test('**照らし切れないときは、並びとフォルダのどちらが多いのかを言って止める**', async () => {
     const root = await workspace();
-    await Promise.all(Array.from({ length: 60 }, (_, i) => mkdir(join(root, `${i}-${'d'.repeat(100)}`))));
-    await writeFile(join(root, 'pnpm-workspace.yaml'), `packages:\n  - '${'*a'.repeat(30_000)}'\n`);
-    assert.match(await reason(guard, root, 'pnpm -r run leak') ?? '', /作業場のパッケージの並びが長すぎて、読み切れません/);
+    await Promise.all(Array.from({ length: 200 }, (_, i) => mkdir(join(root, `${100 + i}-${'d'.repeat(196)}`))));
+    const why = async (deep: number): Promise<string> => {
+      await writeFile(join(root, 'pnpm-workspace.yaml'), `packages:\n  - '${'**'.repeat(deep)}'\n`);
+      return await reason(guard, root, 'pnpm -r run leak') ?? '';
+    };
+    assert.match(await why(30_000), /作業場のパッケージの並びが長すぎて、読み切れません/);
+    assert.match(await why(8_000), /作業場のフォルダが多すぎて、パッケージの並びと照らし切れません/);
+  });
+
+  test('**除外を多く書いた、フォルダの多い作業場でも、照らし切れる形は止めない（帳簿の B-062）**', async () => {
+    const root = await workspace();
+    await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+      for (let k = 0; k < 48; k += 1) await mkdir(join(root, 'packages', `some-group-${i}`, `some-package-${k}`), { recursive: true });
+    }));
+    const drops = Array.from({ length: 60 }, (_, i) => `!**/excluded-dir-${i}/**`);
+    const got = await workspaceFolders(root, ['packages/**', ...drops, '!**/some-package-9'], 'pnpm');
+    // packages と、some-group-N と、除外した 1 つのほかの some-package-N
+    assert.equal(Array.isArray(got) ? got.length : got.unread, 1 + 100 + 100 * 47);
   });
 
   test('大きすぎる pnpm-workspace.yaml も、訳を言って止める', async () => {
