@@ -27,8 +27,8 @@ export function toDisplayPath(root: string, abs: string): string {
   return rel === '' ? '.' : rel.split(sep).join('/');
 }
 
-import { realpath, lstat } from 'node:fs/promises';
-import { dirname as dirOf, basename as baseOf } from 'node:path';
+import { realpath, lstat, readlink } from 'node:fs/promises';
+import { dirname as dirOf, basename as baseOf, join, parse } from 'node:path';
 
 /**
  * リンクを辿った先まで見て、作業場の中かを決める。
@@ -103,4 +103,41 @@ export async function canonicalRel(root: string, candidate: string): Promise<str
 /** それ自身がリンクか。書く先がリンクなら、書いた先は別の場所。 */
 export async function isSymlink(abs: string): Promise<boolean> {
   try { return (await lstat(abs)).isSymbolicLink(); } catch { return false; }
+}
+
+/** リンクを辿る回数の上限（Linux が 1 つの道で辿る回数と同じ）。 */
+const MAX_LINKS = 40;
+
+/**
+ * 道を実際に開いたときに行き着く、本当の場所。まだ無い道でも、在る所までの実体に残りの名前を繋いで返す。
+ *
+ * `realSafeResolve` は、まだ無いファイルを指すリンク（`dang -> ../new`）を「無い名前」と読むので、書くと外にファイルができる形を
+ * 中と答える。ここはリンクの先を自分で辿る。`..` も、リンクを辿った後の場所から戻る（`dirl/..` は、リンクの先の親）。
+ * `follow` が false なら、最後の名前がリンクでも辿らない（消す・名前を変えるときに変わるのは、リンクそのもの）。
+ * 末尾が区切りの道は、最後の名前も辿る。リンクが上限より深い（回っている）なら undefined。
+ */
+export async function landing(base: string, path: string, follow: boolean): Promise<string | undefined> {
+  const hops = { left: MAX_LINKS };
+  const parts = (p: string): string[] => p.slice(parse(p).root.length).split(sep === '/' ? '/' : /[\\/]/);
+  const walk = async (from: string, names: string[], last: boolean): Promise<string | undefined> => {
+    let at = from;
+    for (const [i, name] of names.entries()) {
+      if (name === '' || name === '.') continue;
+      if (name === '..') { at = dirOf(at); continue; }
+      const next = join(at, name);
+      if (!last && i === names.length - 1) return next;
+      const real = await realpath(next).catch(() => undefined);
+      if (real !== undefined) { at = real; continue; }
+      const to = await readlink(next).catch(() => undefined);
+      if (to === undefined) { at = next; continue; }
+      if ((hops.left -= 1) < 0) return undefined;
+      const seen = await walk(isAbsolute(to) ? parse(to).root : at, parts(to), true);
+      if (seen === undefined) return undefined;
+      at = seen;
+    }
+    return at;
+  };
+  // Windows は、開く前に `..` を綴りの上で畳む
+  const whole = sep === '/' ? (isAbsolute(path) ? path : `${base}/${path}`) : resolve(base, path) + (/[\\/]$/.test(path) ? sep : '');
+  return walk(parse(whole).root, parts(whole), follow);
 }

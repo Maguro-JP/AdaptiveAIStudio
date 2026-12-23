@@ -52,7 +52,7 @@
 
 | 規則 | 止めるもの | なぜ |
 |---|---|---|
-| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令から読み取れる書き込み先。`echo x > ../out.txt`・`cp a ../b`） | 範囲外の事故 |
+| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令に書いてある書き込み先。`echo x > ../out.txt`・`cp a ../b`・`cd .. && touch x`・`git clone . ../x`） | 範囲外の事故 |
 | `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み | 善意で始まる事故 |
 | `test-protection` | テストの削除・skip 化 | 「通すために確認をやめる」 |
 | `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` | 不可逆な操作 |
@@ -60,6 +60,11 @@
 | `no-repeated-writes` | 同一内容の再書き込み | 行き詰まりの兆候 |
 | `blast-radius` | 一度の依頼で N 件を超える書き換え | 理解できていない兆候 |
 | `requires-deliberation` | 守りの仕掛けへの変更、広がりすぎた書き換え | 独りで決めさせない |
+
+`workspace-boundary` は、`run_command` の命令を、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で読む。読むのは、リダイレクトと、
+ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など）と、行き先を書いた git だけ。道は `cd` で移った先から
+読み、リンクを辿って実際に書かれる場所で見る。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、
+同じ命令の中で作ったリンクの先は読まない。実行の前の承認で見る。
 
 ### 実際の挙動
 
