@@ -57,7 +57,7 @@ export async function resolveCounting(config: AasConfig): Promise<Counting> {
   }
   if (!file) return { why: '見積もり（GGUF がありません）' };
 
-  const counter = await counterForGguf(join(dir, file), readGguf);
+  const counter = await counterForGguf(modelPath(dir, file), readGguf);
   if (!counter) return { file, why: `見積もり（${file} の語彙を読めませんでした）` };
   return { counter, file, why: `本物（${file} に書いてある通りに数えます）` };
 }
