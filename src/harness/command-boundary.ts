@@ -780,7 +780,8 @@ class Walk {
     const at = this.elsewhere(path) ? undefined : await this.landed(base, path, kind !== 'name');
     const link = at !== undefined && kind === 'name' && await isSymlink(at);
     writes.set(key, {
-      path: script && !isAbsolute(said) ? join(script.dir, said) : said, kind, script,
+      // scripts の本文の綴りは、package.json の場所から繋ぐ。区切りは `/` に揃える（Windows で、断る文に `..\.env` と出ていた）
+      path: script && !isAbsolute(said) ? join(script.dir, said).split(sep).join('/') : said, kind, script,
       ...(at === undefined ? {} : { place: toDisplayPath(this.realRoot, at), link, same: !link && script === undefined && base === this.root }),
     });
   }

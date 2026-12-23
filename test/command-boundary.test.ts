@@ -293,7 +293,10 @@ test('外した引用符の間の `>` で、守っているファイルに書く
   const root = await tempDir('aas-boundary-guarded-');
   const call = { id: 'c', name: 'run_command', args: { command: 'echo \\" > .env it\\\'s \\"' } };
   const ctx = { root, history: [], instruction: '', signal: new AbortController().signal };
-  assert.equal((await protectedPaths(['**/.env']).pre!(call, ctx)).kind, 'deny');
+  // `\"` を外した引用符と読むのは sh。殻の種類を渡さないと、Windows では cmd の読み方になり、走らせる機械で結果が変わる
+  assert.equal((await protectedPaths(['**/.env'], { shell: 'sh' }).pre!(call, ctx)).kind, 'deny');
+  // cmd.exe は `\` で引用符を外さない。`"` から次の `"` までが引用符の中で、間の `>` は字のまま（書き込みではない）
+  assert.equal((await protectedPaths(['**/.env'], { shell: 'cmd' }).pre!(call, ctx)).kind, 'allow');
 });
 
 // 既定の守りと並べても、作業場の中の普通のファイルへの書き込みは止めない（守るのは守っているファイルだけ、という決まりのまま）
