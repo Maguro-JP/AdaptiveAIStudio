@@ -77,3 +77,13 @@ describe('大小を区別しない機械の守り', () => {
     assert.equal(minimatch('.ENV', '.env'), false);
   });
 });
+
+test('**`**` は、名前に改行を含む道にも当たる**（守る型 `secrets/**` が、改行を挟んだ名前のファイルを守れていなかった）', () => {
+  for (const path of ['secrets/x\ny', 'secrets/a\r', 'secrets/\u2028', 'secrets/sub/x\ny', 'secrets/\u2029/k']) assert.equal(minimatch(path, 'secrets/**'), true, JSON.stringify(path));
+  assert.equal(minimatch('x\ny/.env', '**/.env'), true);
+  assert.equal(minimatch('a\nb.pem', '**.pem'), true);
+  // 当たらない物は、今までどおり当たらない
+  assert.equal(minimatch('other/x\ny', 'secrets/**'), false);
+  assert.equal(minimatch('secrets/a\n/b', 'secrets/*'), false);
+  assert.equal(minimatch('secrets', 'secrets/**'), false);
+});

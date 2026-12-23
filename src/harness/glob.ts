@@ -84,7 +84,8 @@ export function matcher(pattern: string, opts: MatchOptions = {}): (path: string
         const part = parts[at];
         if (part === undefined) continue;
         if (part.type === 'lit' ? part.ch === ch : part.type === 'one' && ch !== '/') reach(at + 1);
-        else if (part.type === 'star' ? ch !== '/' : part.type === 'any' ? !/[\n\r\u2028\u2029]/.test(ch) : part.type === 'deep' && ch === '/') reach(at);
+        // `**` は、改行の字にも当たる（正規表現の `.` は改行に当たらず、`secrets/**` が、名前に改行を含むファイルを守れていなかった）
+        else if (part.type === 'star' ? ch !== '/' : part.type === 'any' || (part.type === 'deep' && ch === '/')) reach(at);
         else if (part.type === 'deep' && next[at] === 0) {
           next[at] = 2;
           low = Math.min(low, at);
