@@ -14603,6 +14603,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 理由: 読めないファイルを「ツールもそこで止まる」と見て通していたので、bun と pnpm だけが読む書き方にすると、scripts を通して守っているファイルに書けた（帳簿の B-049）
 - 選ばなかった案: 読めない形は今までどおり通す（穴のまま）／YAML を全部読める読み手を持つ（実行時の依存を増やさない決まりで、自前で全部は持てない）／scripts を走らせるコマンドを全部止める（普通の作業が進まない）
 - 止めすぎとして残っている物（帳簿に足す）: 行を分けた `packages: [ … ]`、package.yaml の `dependencies: {}`、値が次の行に続く scripts、bun と node --run での name や依存の名前の重なり。どれも、ファイルの場所と行を言って止まる
+- 止めすぎの直し（同じ日に書き足す。帳簿の B-062）: 行をまたぐ `[ … ]`、語だけの `{ … }` と `{}`、次の行に在る値と次の行に続く値、`-` だけの行の次に在る値、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml、値の `[ … ]`・`{ … }` が次の行から始まる形（整形ツールの出す形）を、読むようにした。照らす手間は、実際に見た所の数で数える。読めないのままにした物: 入れ子、行をまたぐ引用符、空行をはさむ続き、続きの行が記号で始まる形、bun と node --run での名前の重なり。pnpm 10.28.0 の中の YAML の読み手と、乱数の 800 万個の文で比べて、使う節の違いは 0 件（担当の報告の写し。確かめ役も 600 万個で、pnpm が読む物を落とす違いは 0 件）
 - 確かめ: 担当と別の役が、実際の bun 1.4.4・pnpm 10.28.0・node 22.23.5 に、手書きと乱数の形を流して、判定と突き合わせた（報告の写し: 2 回目の確かめで、ツールが走らせるのに読み手が通す形は 0 件。pnpm の中の YAML の読み手と 1,200 万個ずつ比べて、違いは 1 件）。親が今の先頭で、帳簿の再現（node --run の 5 つ、bun の --filter の 3 つ、`**/` を 300 個重ねた型、17 万項目の並び）を流して、止まる・固まらないのを見た
 - 触る場所: `src/harness/package-manifest.ts`、`src/harness/package-calls.ts`、`src/harness/command-boundary.ts`（packageAt・packagesOf）、`src/harness/glob.ts`、`src/harness/harness.ts`、`test/command-boundary.test.ts`、`test/glob.test.ts`、`test/harness.test.ts`、`docs/HARNESS.md`
 - 確かめていないこと: Windows と macOS、ほかの版のツール、yarn berry（自律の回での決定。利用者は言っていない）
