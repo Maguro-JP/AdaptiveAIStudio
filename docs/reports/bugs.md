@@ -420,6 +420,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 担当: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
+- 根拠: 2026-12-23: open の PR #256（head aca890d。4 ファイル: src/ui/web/blocks.js、blocks-core.js、blocks-core.d.ts、test/blocks-core.test.ts）が、同じ所（fitView の倍率の下限 0.3 と、ホイールの下限）を直している。gh api の pulls/256 は state=open、mergeable=false、mergeable_state=dirty（main と衝突）。担当の報告では、衝突は blocks.js と test/blocks-core.test.ts の import の一覧の 2 か所。人の PR なので触っていない
 
 ## B-033 run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
 - 重さ: 重い
