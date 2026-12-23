@@ -110,7 +110,7 @@ interface World {
   /** いまのフォルダ。行き先を読めない所へ移った後は undefined で、相対の道は綴りのまま作業場から見る。 */
   cwd: string | undefined;
   /** 利用者のフォルダ。読めない値を `HOME` に入れた後は undefined。 */
-  home: string | undefined;
+  homeDir: string | undefined;
   stack: ReadonlyArray<string | undefined>;
   /** 最後の命令が成功したか。 */
   ok: boolean;
@@ -211,7 +211,7 @@ class Walk {
   }
 
   async find(script: Script): Promise<string | undefined> {
-    const start: World = { cwd: this.root, home: homedir(), stack: [], ok: true };
+    const start: World = { cwd: this.root, homeDir: homedir(), stack: [], ok: true };
     await this.script(script, [start], 0);
     // 命令としては呼ばれず、引数に名前が出た関数（`trap f EXIT`）は、走るものとして見る
     for (const [name, f] of [...this.functions]) if (!f.called && this.named.has(name)) await this.node(f.body, [start], 0);
@@ -263,7 +263,7 @@ class Walk {
       this.exits = exits;
       this.functions = functions;
       const main = after.filter((a) => a.fade === w.fade);
-      out.push(...(main.length > 0 ? after : [w]).map((a) => ({ ...a, cwd: w.cwd, home: w.home, stack: w.stack })));
+      out.push(...(main.length > 0 ? after : [w]).map((a) => ({ ...a, cwd: w.cwd, homeDir: w.homeDir, stack: w.stack })));
     }
     return merge(out);
   }
@@ -359,7 +359,7 @@ class Walk {
     if (this.shell === 'cmd' || CMD_ONLY.has(head)) args = args.filter((a) => !CMD_FLAG.test(a));
 
     const home = this.homeIn([...assigned, ...(head === 'export' ? args : [])], w);
-    if (head === '' || head === 'export') return [{ ...w, home, ok: true }];
+    if (head === '' || head === 'export') return [{ ...w, homeDir: home, ok: true }];
     if (['cd', 'chdir', 'pushd', 'popd'].includes(head)) return this.move(head, args, w, depth);
     if (head === 'exit' || head === 'return' || head === 'break' || head === 'continue') {
       const list = head === 'exit' ? this.exits : head === 'return' ? this.returns : this.breaks;
@@ -372,14 +372,14 @@ class Walk {
       for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
       for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
         if (target.only === 'protected') continue;
-        await this.check(target, { ...w, home: target.path.startsWith(COMMAND_HOME) ? home : w.home }, dirs);
+        await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
         if (this.found !== undefined) return [];
         if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
       }
       if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
     }
-    if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, home }, dirs, depth);
-    else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, home }, dirs, depth);
+    if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, homeDir: home }, dirs, depth);
+    else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, homeDir: home }, dirs, depth);
     if (this.found !== undefined) return [];
     if (!MAKES_NO_FOLDER.has(head) && !w.ghost) this.ran = true;
     if (head === 'true' || head === ':') return outcomes(w, true, depth);
@@ -397,7 +397,7 @@ class Walk {
     const here = w.cwd === undefined ? undefined : await landing(w.cwd, '.', true);
     const plain: string[] = [];
     for (const a of args) {
-      for (const name of await this.expand(here === undefined ? a : withCwd(a, here), w)) plain.push(spelled(withHome(name, w.home ?? '~')));
+      for (const name of await this.expand(here === undefined ? a : withCwd(a, here), w)) plain.push(spelled(withHome(name, w.homeDir ?? '~')));
     }
     const via = this.reading?.via ?? spelled(words.join(' '));
     for (const call of scriptCalls(tool, plain)) {
@@ -442,7 +442,7 @@ class Walk {
   private async runs(run: { via: string; name: string; dir: string | undefined; body: string }, w: World, depth: number, shell: ShellKind = this.shell): Promise<void> {
     const cwd = run.dir === undefined ? undefined : await landing(run.dir, '.', true);
     const dir = cwd === undefined ? '' : relative(this.realRoot, cwd);
-    const key = JSON.stringify([dir, run.name, run.body, w.home ?? 0, w.ghost ?? false, this.edits]);
+    const key = JSON.stringify([dir, run.name, run.body, w.homeDir ?? 0, w.ghost ?? false, this.edits]);
     if (this.seen.has(key)) return;
     this.seen.add(key);
     const { reading, functions, returns, breaks } = this;
@@ -548,9 +548,9 @@ class Walk {
   /** `HOME=値` の後の利用者のフォルダ。値を読めなければ undefined。 */
   private homeIn(assigned: readonly string[], w: World): string | undefined {
     const given = assigned.findLast((a) => a.startsWith('HOME='))?.slice(5);
-    if (given === undefined || this.shell === 'cmd') return w.home;
-    if (isDynamic(given) || (w.home === undefined && (hasHome(given) || given.startsWith('~')))) return undefined;
-    return spelled(withHome(given, w.home ?? '')).replace(/^~(?=\/|$)/, () => w.home ?? '');
+    if (given === undefined || this.shell === 'cmd') return w.homeDir;
+    if (isDynamic(given) || (w.homeDir === undefined && (hasHome(given) || given.startsWith('~')))) return undefined;
+    return spelled(withHome(given, w.homeDir ?? '')).replace(/^~(?=\/|$)/, () => w.homeDir ?? '');
   }
 
   private async move(head: string, args: string[], w: World, depth: number): Promise<World[]> {
@@ -559,7 +559,7 @@ class Walk {
     let { stack } = w;
     if (head === 'popd') { cwd = stack.at(-1); stack = stack.slice(0, -1); }
     // 引数の無い cd は、sh では利用者のフォルダへ移り、cmd では今の場所を出すだけ
-    else if (to.length === 0) cwd = head === 'pushd' ? undefined : this.shell === 'cmd' ? w.cwd : w.home;
+    else if (to.length === 0) cwd = head === 'pushd' ? undefined : this.shell === 'cmd' ? w.cwd : w.homeDir;
     else cwd = this.moved(w, this.shell === 'cmd' ? to.join(' ') : (await this.expand(to[0]!, w))[0]!);
     if (head === 'pushd') stack = [...stack, w.cwd];
     const there = { ...w, cwd, stack };
@@ -578,7 +578,7 @@ class Walk {
 
   /** 移った先。行き先を読めない（`cd -`・変数）なら undefined で、そのあとの相対の道は、作業場から見る。 */
   private moved(w: World, word: string): string | undefined {
-    if (word === '-' || isDynamic(word) || (w.home === undefined && hasHome(word))) return undefined;
+    if (word === '-' || isDynamic(word) || (w.homeDir === undefined && hasHome(word))) return undefined;
     const to = this.pathOf(word, w);
     return isAbsolute(to) ? resolve(to) : w.cwd === undefined ? undefined : resolve(w.cwd, to);
   }
@@ -610,8 +610,8 @@ class Walk {
 
   /** 引用符の無い `*`・`?`・`[…]` を、在る名前に広げる。何にも当たらなければ、殻と同じで綴りのまま。 */
   private async expand(word: string, w: World): Promise<string[]> {
-    if (!hasGlob(word) || isDynamic(word) || w.cwd === undefined || (w.home === undefined && hasHome(word))) return [word];
-    const names = withHome(word, w.home ?? '').split('/');
+    if (!hasGlob(word) || isDynamic(word) || w.cwd === undefined || (w.homeDir === undefined && hasHome(word))) return [word];
+    const names = withHome(word, w.homeDir ?? '').split('/');
     let heads = [''];
     for (const [i, name] of names.entries()) {
       const last = i === names.length - 1;
@@ -634,7 +634,7 @@ class Walk {
 
   /** 語を、この機械の道にする。cmd の読み方では `\` が区切りで、ドライブの付いた道は（Windows でない機械でも）絶対の道。 */
   private pathOf(word: string, w: World): string {
-    const p = spelled((w.home === undefined ? word : withHome(word, w.home)).replace(COMMAND_HOME, () => w.home ?? COMMAND_HOME));
+    const p = spelled((w.homeDir === undefined ? word : withHome(word, w.homeDir)).replace(COMMAND_HOME, () => w.homeDir ?? COMMAND_HOME));
     if (this.shell !== 'cmd') return p;
     const slashed = p.replace(/\\/g, '/');
     return sep === '/' && /^[A-Za-z]:/.test(slashed) ? `/${slashed}` : slashed;
@@ -696,6 +696,6 @@ function settle(worlds: World[], depth: number): World[] {
 
 function merge(worlds: World[]): World[] {
   const seen = new Map<string, World>();
-  for (const w of worlds) seen.set(JSON.stringify([w.cwd ?? 0, w.home ?? 0, w.stack.map((s) => s ?? 0), w.ok, w.fade ?? -1, w.ghost ?? false]), w);
+  for (const w of worlds) seen.set(JSON.stringify([w.cwd ?? 0, w.homeDir ?? 0, w.stack.map((s) => s ?? 0), w.ok, w.fade ?? -1, w.ghost ?? false]), w);
   return [...seen.values()].slice(0, MAX_WORLDS);
 }

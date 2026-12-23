@@ -424,7 +424,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-033 run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 09:14
 - 知った所: Issue #261 の 2026-12-22（コメント 109・110）
 - Issue:
@@ -432,13 +432,13 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: 再現はまだ。run_command に、作業場の外へのリダイレクト（例: echo x > ../out.txt）を渡して、止まるかを見る
 - 直したコミット: f999688
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 12:31
 - 担当: 担当 B-033（Workflow、opus）（2026-12-23 09:15）
 - 根拠: node scripts/run-tests.mjs command-boundary lenient は tests 43・pass 43・fail 0（2026-12-23、親が実行）。足した「止める」側の 8 個は、3a71a07 の規則では全部通っていた。確かめ役の報告の写し: 実際の /bin/sh との突き合わせで、重い問題 0 件・軽い 8 件（軽い物は別の節に書いた）
 
 ## B-034 package.json の scripts を経由すると、守っているファイルへの書き込みが素通りする
 - 重さ: 重い
-- 状態: 確認待ち
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 09:14
 - 知った所: Issue #260 の 2026-12-11
 - Issue:
@@ -446,7 +446,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 再現の手順: 再現はまだ。scripts に守っているファイルへの書き込みを入れ、npm run で動かして、止まるかを見る
 - 直したコミット: e38b13a
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 12:31
 - 担当: 担当 B-034（Workflow、opus）（2026-12-23 09:15）
 - 根拠: 同じ試験の実行（tests 43・pass 43・fail 0）。注釈の「/」を並べた package.json で判定が終わらない形は、直す前（c7a326b）では時間切れで落ち、直したあとは通る。確かめ役の報告の写し: 実際の npm・pnpm・yarn・bun・node を走らせた 366 件で、書いて止まらなかった物は 0 件
 
@@ -606,3 +606,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+
+## B-048 配る形の試験が、配る形に入っていない .github/workflows/ci.yml と installer/ を読んで 16 件落ち、npm run check:bundle が通らない（B-022 の直しの残り）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 12:31
+- 知った所: long-dev 2026-12-23（B-033・B-034 を出す前の npm run check:bundle）
+- Issue: #294
+- 症状: scripts/bundle.mjs の PAYLOAD に .github と installer が無い。B-022 で checks を足したが、同じ形の残りを、検出の試験（test/bundle-target.test.ts）が見落としている。この日の差分は、落ちた試験にも scripts/bundle.mjs にも触れていない（git diff origin/main --stat で空）
+- 再現の手順: npm run check:bundle を回すと、tests 5483・pass 5424・fail 15 で終わる（not ok は 16 行）。ENOENT: dist/check-bundle/app/.github/workflows/ci.yml（10 件: blocks-checks・code-checks・github-checks・ideas-checks・large-checks・phone-checks の試験）と、dist/check-bundle/app/installer/ の ico・nsi・icon/256.png（6 件: icon.test.ts）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-048（Agent、opus）（2026-12-23 12:32）

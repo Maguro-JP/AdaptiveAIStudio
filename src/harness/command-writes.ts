@@ -311,4 +311,3 @@ function applyWriteTargets(rest: readonly string[], root?: string): string[] {
   }
   return out;
 }
-
