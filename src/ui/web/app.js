@@ -2463,7 +2463,8 @@ async function loadCatalog() {
     const o = document.createElement('option');
     o.value = m.ref ?? m.id;
     // この PC での具合を先に言う（選んでから「入りません」にしない）
-    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.note}${m.coding ? `・${m.coding}` : ''}）`;
+    // 説明（note）は「。」で終わるので最後に置く。後ろに足すと、どの行も同じ切れ端（「・コードの作業: 測っていない）」）で終わる
+    o.textContent = `${m.recommended ? '★ ' : m.suits ? '✓ ' : ''}${m.id}（約${m.approxGB}GB・${m.fitLabel ? `この PC では ${m.fitLabel}・` : ''}${m.recommended ? 'この PC に合う中でいちばん大きい（勧め）・' : m.suits ? 'この PC に合う・' : ''}${m.coding ? `${m.coding}・` : ''}${m.note}）`;
     sel.append(o);
   }
   if (sel.children.length === 0) {

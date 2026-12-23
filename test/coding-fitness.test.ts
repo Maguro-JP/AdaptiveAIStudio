@@ -96,6 +96,6 @@ describe('画面', () => {
     assert.equal((server.match(/coding: codingFitness\(m\.ref\)\.line/g) ?? []).length, 2);
     assert.match(server, /coding: codingFitness\(m\.id\)\.line/);
     assert.match(js, /\+ \(m\.coding \? `　\$\{m\.coding\}` : ''\)/);
-    assert.match(js, /\$\{m\.note\}\$\{m\.coding \? `・\$\{m\.coding\}` : ''\}/);
+    assert.match(js, /\$\{m\.coding \? `\$\{m\.coding\}・` : ''\}\$\{m\.note\}/);
   });
 });
