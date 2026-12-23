@@ -339,7 +339,16 @@ describe('温めるモデルは、候補で決めたものに合わせる', () =
       if (how === 'warm') await s.preload();
       else assert.equal((await sendHi(base)).status, 202);
       let got: string | undefined;
-      await until(async () => { got = await warmedModel(port).catch(() => undefined); return got !== undefined; }, 'llama-server が読み終える');
+      // llama-server が立つまでは繋がらない。その間は「まだ」として待ち、待ち切れなかったときに、最後の様子も言う
+      let last = 'まだ返事が無い';
+      try {
+        await until(async () => {
+          try { got = await warmedModel(port); last = '返事に、読んだモデルの名前が無い'; } catch (e) { last = `繋がらない（${String(e)}）`; }
+          return got !== undefined;
+        }, 'llama-server が読み終える');
+      } catch (e) {
+        throw new Error(`${e instanceof Error ? e.message : String(e)}。最後の様子: ${last}`);
+      }
       return basename(got!);
     } finally {
       await s.stop();
