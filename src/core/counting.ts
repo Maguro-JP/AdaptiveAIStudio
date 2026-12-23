@@ -15,7 +15,7 @@ import { MachineCache } from '../runtime/machine.ts';
 import { reportedRam } from '../runtime/placement.ts';
 import { fastRefsHere } from '../runtime/placement-machine.ts';
 import { totalmem } from 'node:os';
-import { modelsDir, stateDir } from './home.ts';
+import { modelsDir, modelPath, stateDir } from './home.ts';
 import type { AasConfig } from '../config.ts';
 
 export interface Counting {
