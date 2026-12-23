@@ -18,7 +18,7 @@ export interface Part { op: '' | '&&' | '||'; negate: boolean; pipe: Node[] }
 interface Common {
   /** リダイレクトで書く道。 */
   writes: string[];
-  /** 語の中で走る命令（裸の `$( )`・バッククォート・`>( )`）。`"…"` の中のものは入れない（承認が訊く）。 */
+  /** 語の中で走る命令（`$( )`・バッククォート・`>( )`）。`"…"` の中の物も、その場で走るので入れる。 */
   subs: Script[];
   /** ヒアドキュメントの本文。命令ではないが、殻に渡せば（`sh <<EOF`）命令になる。 */
   docs: Doc[];
@@ -518,7 +518,7 @@ class ShReader extends Reader {
         this.i = to + 1;
       } else if (c === '"') {
         this.i += 1;
-        this.doubleQuoted(add);
+        this.doubleQuoted(add, w.subs);
       } else if (c === '$') {
         this.dollar(add, false, w.subs);
       } else if (c === '`') {
@@ -548,7 +548,7 @@ class ShReader extends Reader {
     return w;
   }
 
-  private doubleQuoted(add: (text: string, quoted: boolean) => void): void {
+  private doubleQuoted(add: (text: string, quoted: boolean) => void, subs: Script[]): void {
     add('', true);
     while (this.i < this.src.length) {
       const c = this.src[this.i]!;
@@ -558,13 +558,13 @@ class ShReader extends Reader {
         // `"…"` の中の `\` は、この字の前でだけ外す。ほかの字の前では、`\` もそのまま残る
         if (next !== '\n') add(/^[$`"\\]$/.test(next) ? next : c + next, true);
         this.i += 2;
-      } else if (c === '$') this.dollar(add, true, []);
-      else if (c === '`') { this.backquoted(); add(`${LIVE_DOLLAR}(…)`, true); }
+      } else if (c === '$') this.dollar(add, true, subs);
+      else if (c === '`') { this.ticks(subs); add(`${LIVE_DOLLAR}(…)`, true); }
       else { add(c, true); this.i += 1; }
     }
   }
 
-  /** `$` から始まる形。`quoted` は `"…"` の中（置き換えの中の命令は読まない。承認が訊く）。 */
+  /** `$` から始まる形。`quoted` は `"…"` の中。置き換え（`$( )`）の中の命令は、引用符の中でもその場で走るので、同じに読む。 */
   private dollar(add: (text: string, quoted: boolean) => void, quoted: boolean, subs: Script[]): void {
     this.join();
     const { src } = this;
@@ -639,7 +639,7 @@ class ShReader extends Reader {
       else if (c === "'" && quotes) {
         const close = this.src.indexOf("'", this.i + 1);
         this.i = close < 0 ? this.src.length : close + 1;
-      } else if (c === '"') { this.i += 1; this.doubleQuoted(nothing); }
+      } else if (c === '"') { this.i += 1; this.doubleQuoted(nothing, subs); }
       else if (c === '$' && this.depth < MAX_DEPTH) this.dollar(nothing, quoted, subs);
       else if (c === '`') this.ticks(subs);
       else this.i += 1;

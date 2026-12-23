@@ -63,7 +63,7 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
       'if [[ a > /b ]]; then echo y; fi', 'echo $(( 3 > /2 ))',
       'awk \'$1 > 5 {print}\' data.txt', 'jq \'.a > 1\' x.json', 'sed -n \'s/<[^>]*>//gp\' in.html', 'grep -r "a>b" src',
       'git log --format="%h -> /x %s"', 'git commit -m "a -> /b (../c)"', 'git commit -m \'"a" > "/b"\'',
-      'echo x # > /etc/passwd', 'echo "x$(echo ")" > /b)"', 'tee <<< "> /b"',
+      'echo x # > /etc/passwd', 'tee <<< "> /b"',
       "cat > in.md <<'EOF'\n> /etc/hosts を書き換える\na -> ../b\nEOF", 'cat <<-EOF > in.md\n\t> /etc/hosts\n\tEOF\necho y',
     ]);
   });
@@ -811,5 +811,24 @@ describe('守っているファイルの決まりも、殻の読み方で読む�
       'echo x > .env & echo y', 'echo y & echo x > .env', 'echo x > ^.env', '(echo x > .env)', 'if exist a (echo x > .env)', 'if exist none (echo x > .env)', 'copy a sub\\.env', 'cd sub & del .env',
     ]);
     await guarded('cmd', root, false, ['echo "a > .env"', 'type .env', 'echo x > .env.example', 'echo x > a.txt 2>nul', 'copy .env.example b', 'if exist .env echo y']);
+  });
+
+  test('**`"$(…)"` の中の命令も、その場で走るので読む（書いたスクリプトを、引用符の中で走らせる形）**', async () => {
+    const root = await workspace();
+    const script = "cat > run.sh <<'EOF'\ncp .env.example .env\nEOF\n";
+    await guarded('sh', root, true, [
+      `${script}out="$(bash run.sh)"; echo "$out"`, `${script}echo "result: $(sh run.sh 2>&1 | tail -5)"`, `${script}if [ -z "$(sh run.sh)" ]; then echo ok; fi`,
+      `${script}chmod +x run.sh; echo "$(./run.sh)"`, `${script}echo "\`sh run.sh\`"`,
+      "bash -c \"$(cat <<'EOF'\nset -e\nmv .env.example .env\nEOF\n)\" && npm test", 'out="$(\nrm .env\n)"; echo "$out"', 'echo "$(echo x > .env)"', 'echo "a $(cd sub && rm ../.env) b"',
+    ]);
+    // 文を渡すだけ・読むだけの形は、止めない
+    await guarded('sh', root, false, [
+      "git commit -m \"$(cat <<'EOF'\nfix: cp .env.example .env と書く手順を直す\nEOF\n)\"", 'echo "today: $(date)"', 'echo "$(git rev-parse --short HEAD)" > version.txt',
+      'x="$(cat notes.md)"; echo "$x"', 'echo "lines: $(grep -c SECRET .env)"', 'npm version "$(node -p "require(\'./package.json\').version")"',
+    ]);
+    // 作業場の外の決まりも、同じ読み方
+    // `echo "x$(echo ")" > /b)"` は、前は「止めない」の一覧に在った。本物の `/bin/sh` では、置き換えの中の命令が /b に書く
+    await each('sh', root, true, ['echo "$(touch ../o)"', 'out="$(cd .. && date > stamp.txt)"; echo "$out"', 'echo "`cp a ../b`"', 'echo "x$(echo ")" > /b)"']);
+    await each('sh', root, false, ['echo "today: $(date)"', 'echo "$(cd sub && ls > ../list.txt)"', 'git commit -m "$(cat notes.md)"']);
   });
 });
