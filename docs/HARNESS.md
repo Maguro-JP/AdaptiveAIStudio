@@ -52,7 +52,7 @@
 
 | 規則 | 止めるもの | なぜ |
 |---|---|---|
-| `workspace-boundary` | 作業ディレクトリの外の読み書き | 範囲外の事故 |
+| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令から読み取れる書き込み先。`echo x > ../out.txt`・`cp a ../b`） | 範囲外の事故 |
 | `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み | 善意で始まる事故 |
 | `test-protection` | テストの削除・skip 化 | 「通すために確認をやめる」 |
 | `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` | 不可逆な操作 |

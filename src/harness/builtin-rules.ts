@@ -9,7 +9,7 @@ import { lstat } from 'node:fs/promises';
 import { relative, isAbsolute, dirname, join, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { minimatch } from './glob.ts';
-import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
+import { safeResolve, realSafeResolve, canonicalRel } from '../agent/tools/paths.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
 import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from '../agent/test-patterns.ts';
@@ -24,13 +24,42 @@ import type { ToolCall } from '../providers/contract.ts';
 export const workspaceBoundary: Rule = {
   name: 'workspace-boundary',
   description: '作業ディレクトリの外を読み書きさせない',
-  pre(call, ctx) {
+  async pre(call, ctx) {
+    // 命令を通した書き込みも見る。引数の `path` しか見ていなかったので、`echo x > ../out.txt` が外へ書けた（帳簿の B-033）
+    if (call.name === 'run_command') {
+      const target = await outsideWriteTarget(argString(call, 'command') ?? '', ctx.root);
+      return target === undefined ? allow
+        : deny(`作業ディレクトリの外です: ${target}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
+    }
     const path = argString(call, 'path');
     if (!path) return allow;
     if (safeResolve(ctx.root, path)) return allow;
     return deny(`作業ディレクトリの外です: ${path}。この範囲でのみ作業してください。`);
   },
 };
+
+/** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
+const SINK = /^(\/dev\/(null|stdout|stderr|tty|fd\/\d+)|nul|\$null)$/i;
+
+/** 命令の書き込み先（`commandWriteTargets`）のうち、作業場の外を指す最初の道。無ければ undefined。変数を含む道は、綴りのまま見る。 */
+async function outsideWriteTarget(command: string, root: string): Promise<string | undefined> {
+  // `\` は Windows の区切り。`commandWriteTargets` は sh の読み方で英字の前の `\` を外すので（`..\out` が `..out` になる）、`/` に直した形でも見る
+  const forms = new Set([command, command.replace(/\\/g, '/')]);
+  // 消す・動かす命令の相手がリンクなら、変わるのは作業場の中のリンクそのもの
+  const movesLink = /\b(rm|mv|unlink|del|erase|move|ri|remove-item|ln)\b/i.test(command);
+  for (const target of [...forms].flatMap((form) => commandWriteTargets(form, root))) {
+    // `/q`・`/y` のような一字の語は、cmd の旗（`del /q x`）
+    if (target === UNKNOWN_WRITE || SINK.test(target) || /^\/[a-z]$/i.test(target)) continue;
+    // `~/` は、殻が利用者のフォルダに置き換える
+    if (/^~([\\/]|$)/.test(target)) return target;
+    const abs = safeResolve(root, target);
+    if (abs === undefined) return target;
+    // 綴りは中でも、リンクを辿ると外へ出る道（`link -> /etc` の `link/x`）
+    const seen = movesLink ? dirname(abs) : abs;
+    if (abs !== root && existsSync(root) && await realSafeResolve(root, seen) === undefined) return target;
+  }
+  return undefined;
+}
 
 /**
  * 守る道に当たるか。当たった型を返す（当たらなければ undefined）。綴りだけでなく、書いたときに当たる実体でも照らす
@@ -519,7 +548,8 @@ export function commandWriteTargets(command: string, root?: string): string[] {
   // 引用符の中の `>`・`|` は区切りでもリダイレクトでもない（`echo "a > .env"` を書き込みとして止めていた）。`>` の直後の引用符（`> ".env"`）は行き先なので残す
   const masked = unshell(command)
     .replace(/>\|/g, '>') // `>|`（上書きを強いるリダイレクト）。`|` で割って、行き先を見落としていた
-    .replace(/(>\s*)?(["'])([^"']*)\2/g, (m, gt: string | undefined, q: string, body: string) => (gt ? m : `${q}${body.replace(/[>|&;]/g, ' ')}${q}`));
+    // 引用符の中の別の引用符は、ただの文字（`"it's a -> /b"` の `>` をリダイレクトと読んでいた）
+    .replace(/(>\s*)?("[^"]*"|'[^']*')/g, (m, gt: string | undefined, quoted: string) => (gt ? m : quoted.replace(/[>|&;]/g, ' ')));
   for (const part of masked.split(/&&|\|\||;|\n|\|(?!&)/)) {
     // リダイレクトの行き先（`>x`・`> x`・`2>>x`・`&>x`）。`>&2` のような向け先は道ではない
     for (const m of part.matchAll(/\d*>>?\s*(?!&)("[^"]+"|'[^']+'|[^\s;|&<>]+)/g)) out.push(unq(m[1]!));
@@ -541,7 +571,11 @@ export function commandWriteTargets(command: string, root?: string): string[] {
       out.push(...plain.filter((p) => !targetDir.includes(p)));
       for (const t of targetDir.length > 0 ? targetDir : plain.slice(-1)) out.push(...into(t));
     } else if (['rm', 'unlink', 'del', 'erase', 'remove-item', 'ri'].includes(head)) out.push(...plain);
-    else if (head === 'sed' && args.some((w) => /^-i/.test(w) || w === '--in-place')) out.push(...plain.slice(1));
+    else if (head === 'sed' && args.some((w) => /^-i/.test(w) || w === '--in-place')) {
+      // 式は `-e`・`-f` で渡した分（次の語）か、無ければ最初の語。残りがファイル（`-e a -e b x` の二つ目の式をファイルと読んでいた）
+      const given = args.some((w) => /^(-e|-f|--expression|--file)(=|$)/.test(w));
+      out.push(...(given ? args.filter((w, i) => !w.startsWith('-') && !/^(-e|-f|--expression|--file)$/.test(args[i - 1] ?? '')) : plain.slice(1)));
+    }
     else if (head === 'truncate') out.push(...plain);
     else if (head === 'dd') {
       for (const w of args) if (w.startsWith('of=')) out.push(w.slice(3));
