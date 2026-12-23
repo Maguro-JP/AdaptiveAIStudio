@@ -117,7 +117,7 @@ const CHECKS = [
       await phone.waitForFunction(() => document.querySelector('.msg.ai') && !document.querySelector('.msg.ai.working') && /待機中/.test(document.getElementById('state')?.textContent ?? ''), null, { timeout: 600_000 });
       const answer = (await phone.locator('.msg.ai').allInnerTexts()).join('\n');
       await shot(phone, 'phone-chat.png');
-      const ok = answer.replace(/[,，\s]/g, '').includes(ANSWER) && (tap?.height ?? 0) >= 44;
+      const ok = answer.replace(/[,，\s]/g, '').includes(ANSWER) && (tap?.height ?? 0) >= 48;
       return { ok, why: `答え: ${answer.replace(/\s+/g, ' ').slice(0, 160)}（送るの高さ ${Math.round(tap?.height ?? 0)}px）` };
     },
   },
@@ -182,7 +182,7 @@ const CHECKS = [
       }
       await phone.waitForFunction(() => !document.querySelector('.ask.working, .ask.waiting'), null, { timeout: 600_000 });
       const kept = await phone.locator(`.ask[data-ask="${id}"]`).getAttribute('data-state');
-      const ok = state === 'stopped' && /止める/.test(why) && again !== id && sameText && kept === 'stopped' && (tap?.height ?? 0) >= 44;
+      const ok = state === 'stopped' && /止める/.test(why) && again !== id && sameText && kept === 'stopped' && (tap?.height ?? 0) >= 48;
       return { ok, why: `止めた頼みは ${state}（${why}）。やり直すと新しい頼み（${again !== id ? '別の名前' : '同じ名前'}、文は${sameText ? '同じ' : '違う'}）。元の頼みは ${kept} のまま（止めるの高さ ${Math.round(tap?.height ?? 0)}px）` };
     },
   },
