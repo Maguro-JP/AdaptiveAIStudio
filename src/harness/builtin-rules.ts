@@ -6,17 +6,20 @@
  */
 import { isWriteTool, isExternalTool, mayWriteFiles, plannedContent } from '../agent/tools/write-kind.ts';
 import { lstat } from 'node:fs/promises';
-import { relative, isAbsolute, dirname, join, sep } from 'node:path';
+import { relative, isAbsolute, dirname, join, resolve, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { minimatch } from './glob.ts';
 import { safeResolve, canonicalRel } from '../agent/tools/paths.ts';
-import { outsideWriteTarget } from './command-boundary.ts';
+import { outsideWrite, outsideWriteTarget, scriptRuns, type ScriptRun } from './command-boundary.ts';
 import { UNKNOWN_WRITE, writesOf } from './command-writes.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
 import { fingerprint, lastPrint, isFailedWrite, wroteNothing } from './seen.ts';
 import { isTestFile, countCases, countSkips, countFocus, countNewSkipped } from '../agent/test-patterns.ts';
 import { type Rule, type RuleContext, allow, deny, ok, argString, hasArg } from './rules.ts';
 import type { ToolCall } from '../providers/contract.ts';
+
+/** どの scripts の本文が当たったかを、断る文の頭に書く。 */
+const ranBy = (run: ScriptRun): string => `${run.via} が走らせる scripts（${run.name}）が、`;
 
 /**
  * 作業ディレクトリの外へ出さない。
@@ -29,9 +32,10 @@ export const workspaceBoundary: Rule = {
   async pre(call, ctx) {
     // 命令を通した書き込みも見る。引数の `path` しか見ていなかったので、`echo x > ../out.txt` が外へ書けた（帳簿の B-033）
     if (call.name === 'run_command') {
-      const target = await outsideWriteTarget(argString(call, 'command') ?? '', ctx.root);
+      const target = await outsideWrite(argString(call, 'command') ?? '', ctx.root);
+      if (target?.script) return deny(`${ranBy(target.script)}作業ディレクトリの外に書き込みます: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
       return target === undefined ? allow
-        : deny(`作業ディレクトリの外です: ${target}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
+        : deny(`作業ディレクトリの外です: ${target.path}。命令を通しても、外には書き込めません。この範囲でのみ作業してください。`);
     }
     const path = argString(call, 'path');
     if (!path) return allow;
@@ -85,15 +89,24 @@ export function protectedPaths(given: string[], opts: { nocase?: boolean; window
       // 書くツールの名前しか見ていなかったので、命令を通せば守っているファイルを書き換えられた（hooks に置いたものは次の git で走る）
       if (call.name === 'run_command') {
         const command = argString(call, 'command') ?? '';
-        for (const target of commandWriteTargets(command, ctx.root)) {
+        const said = commandWriteTargets(command, ctx.root).map((target) => ({ target, script: undefined }));
+        // `npm run x` のように package.json の scripts を走らせる命令は、本文の書き込み先も、package.json の場所から読んで照らす（帳簿の B-034）
+        const ran = (await scriptRuns(command, ctx.root)).flatMap((script) => commandWriteTargets(script.body, resolve(ctx.root, script.dir))
+          .map((target) => ({ target: target === UNKNOWN_WRITE || isAbsolute(target) ? target : join(script.dir, target), script })));
+        for (const { target, script } of [...said, ...ran]) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
           if (target === UNKNOWN_WRITE) {
             if (patterns.length === 0) continue;
-            return deny('git stash の書き換え（pop・apply・drop など）や中身を読めない git apply は、守っているファイルに触れないかを確かめられません。'
+            return deny(`${script ? `${ranBy(script)}書き換える先の読めない git の命令を使います。` : ''}`
+              + 'git stash の書き換え（pop・apply・drop など）や中身を読めない git apply は、守っているファイルに触れないかを確かめられません。'
               + '`git stash show --name-only` で中身を見て `git checkout stash@{0} -- <道>` で一つずつ戻すか、パッチをファイルにして `git apply <ファイル>` で当ててください。');
           }
           const hit = await matchProtected(ctx.root, target, patterns, opts);
-          if (hit) return deny(`${normalize(ctx.root, target)} は保護されています（${hit}）。命令を通しても書き換えられません。`);
+          if (hit) {
+            const rel = normalize(ctx.root, target);
+            return deny(script ? `${ranBy(script)}守っているファイルに書き込みます: ${rel}（${hit}）。命令を通しても書き換えられません。`
+              : `${rel} は保護されています（${hit}）。命令を通しても書き換えられません。`);
+          }
         }
         return allow;
       }

@@ -52,8 +52,8 @@
 
 | 規則 | 止めるもの | なぜ |
 |---|---|---|
-| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令に書いてある書き込み先。`echo x > ../out.txt`・`cp a ../b`・`cd .. && touch x`・`git clone . ../x`） | 範囲外の事故 |
-| `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み | 善意で始まる事故 |
+| `workspace-boundary` | 作業ディレクトリの外の読み書き（`run_command` は、命令に書いてある書き込み先。`echo x > ../out.txt`・`cp a ../b`・`cd .. && touch x`・`git clone . ../x`。`npm run x` なら、package.json の scripts の本文も） | 範囲外の事故 |
+| `protected-paths` | `.env` / lockfile / `.git` / 鍵への書き込み（`run_command` は、命令と、それが走らせる package.json の scripts の本文に書いてある書き込み先） | 善意で始まる事故 |
 | `test-protection` | テストの削除・skip 化 | 「通すために確認をやめる」 |
 | `dangerous-commands` | `git reset --hard`、再帰削除、`curl \| sh` | 不可逆な操作 |
 | `read-before-write` | 既存ファイルを読まずに全文上書き（範囲を付けた読みは、先頭から終わりまで全部が返ったときだけ、読んだと数える） | 知らない内容を消す |
@@ -66,6 +66,12 @@
 読み、リンクを辿って実際に書かれる場所で見る。`&&`・`||`・`if` は殻と同じに進み、失敗した `cd` は移ったことにしない。成否の分からない命令は成功と見て、
 `grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、
 同じ命令の中で作ったリンクの先は読まない。実行の前の承認で見る。
+
+`workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`pnpm x`・`yarn x`・
+`bun run x`・`node --run x` など）では、scripts の本文も、前と後ろの `prex`・`postx` と、本文の中でまた走らせる scripts まで読む。読むのは、
+命令が走る場所（`cd` で移った先と、`--prefix`・`-C`・`--dir`・`--cwd` の値）の package.json だけで、本文の道もそこから読む。親のフォルダの package.json、
+作業場のほかの package.json を選ぶ形（`-w`・`--filter`）、scripts を並べて走らせるツール（npm-run-all・concurrently）、本文が走らせるファイル（`node x.mjs`）の
+中は読まない。
 
 ### 実際の挙動
 

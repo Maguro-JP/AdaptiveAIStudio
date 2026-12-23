@@ -17,11 +17,10 @@
  *   - package.json の命令や試験のツールの設定（conftest.py など）を書き換えてから走らせる
  *   - 同じ名前の module（`pytest.py` など）を置いて、名前を借りて走らせる
  */
-import { readFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { commandWriteTargets } from '../harness/builtin-rules.ts';
 import { isTestFile } from './test-patterns.ts';
-import { isAbsent } from '../harness/put-back.ts';
+import { NODE_VALUED, RUN_WORDS, TEST_WORDS, matchingScripts, readScripts, withHooks } from '../harness/package-scripts.ts';
 
 /** own: 清掃員が自分で書いた命令（通す形だけを通す）。script: 作業場の package.json の命令（書き換える形だけを断る） */
 type Mode = 'own' | 'script';
@@ -338,12 +337,12 @@ function packageManager(pm: string, args: string[], run: Run, depth: number): st
     const end = rest.indexOf('--');
     if ((end < 0 ? rest : rest.slice(0, end)).some((a) => OTHER_PACKAGE.test(norm(a)))) return WHY.opaque;
   }
-  if (['test', 't', 'tst'].includes(sub)) {
+  if (TEST_WORDS.has(sub)) {
     if (pm === 'bun') return bunTest(rest, run);
     run.scripts.push({ name: 'test', cwd: run.cwd });
     return passthrough(rest);
   }
-  if (['run', 'run-script', 'rum', 'urn'].includes(sub)) {
+  if (RUN_WORDS.has(sub)) {
     const named = positionals(rest);
     if (named.length === 0) return undefined; // 命令の一覧を出すだけ
     const name = named[0]!;
@@ -376,13 +375,6 @@ function launcher(args: string[], run: Run, depth: number, valued: ReadonlySet<s
   if (rest.length === 0) return run.mode === 'own' ? WHY.other : undefined;
   return check(rest, run, depth + 1);
 }
-
-const NODE_VALUED = new Set([
-  '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern', '--test-concurrency',
-  '--test-timeout', '--test-shard', '--test-isolation', '--test-coverage-include', '--test-coverage-exclude', '--import',
-  '--require', '-r', '--loader', '--experimental-loader', '--conditions', '-C', '--env-file', '--input-type', '--watch-path',
-  '--run',
-]);
 
 /** node（tsx・ts-node も）: 走らせてよいのは試験のファイルだけ。文字列を走らせる形は、どの場でも断る */
 function node(args: string[], run: Run): string | undefined {
@@ -939,18 +931,6 @@ export function commandRewrites(command: string): string | undefined {
   return analyze(command, 'own', '.').why;
 }
 
-type Scripts = Record<string, unknown> | 'unreadable' | undefined;
-
-async function readScripts(root: string, cwd: string): Promise<Scripts> {
-  try {
-    const data = JSON.parse((await readFile(join(root, cwd, 'package.json'), 'utf8')).replace(/^\uFEFF/, '')) as { scripts?: unknown };
-    return data.scripts && typeof data.scripts === 'object' ? data.scripts as Record<string, unknown> : {};
-  } catch (e) {
-    // 無ければ npm が「命令がありません」と返すだけで、何も走らない
-    return isAbsent(e) ? undefined : 'unreadable';
-  }
-}
-
 /**
  * 清掃員が走らせてはいけない命令なら、その理由。`npm test`・`npm run lint` は package.json を読み、中身と pre・post も見る。
  */
@@ -963,11 +943,11 @@ export async function commandProblem(command: string, root: string): Promise<str
     const ref = queue.shift()!;
     if (ref.cwd === undefined) return WHY.opaque;
     if (ref.depth > 4) return WHY.opaque;
-    const scripts = await readScripts(root, ref.cwd);
+    const scripts = await readScripts(join(root, ref.cwd));
     if (scripts === 'unreadable') return `${WHY.opaque}: ${posix.join(ref.cwd, 'package.json')} を読めない`;
     if (!scripts) continue;
     for (const base of matchingScripts(ref.name, Object.keys(scripts))) {
-      for (const name of [`pre${base}`, base, `post${base}`]) {
+      for (const name of withHooks(base)) {
         const body = scripts[name];
         const key = `${ref.cwd}\0${name}`;
         if (typeof body !== 'string' || seen.has(key)) continue;
@@ -979,25 +959,4 @@ export async function commandProblem(command: string, root: string): Promise<str
     }
   }
   return undefined;
-}
-
-/**
- * 走る命令の名前。形（npm-run-all・concurrently の `lint:*`・`build:**`、pnpm の `/^lint:.*$/`）なら、当たる名前を全部。
- * `*` は `:` も越えて当てる（ツールより多めに読む側に倒す）。読めない正規表現なら全部の名前を読む
- */
-export function matchingScripts(pattern: string, names: string[]): string[] {
-  if (pattern.length > 2 && pattern.startsWith('/') && pattern.endsWith('/')) {
-    try {
-      const re = new RegExp(pattern.slice(1, -1));
-      return names.filter((n) => re.test(n));
-    } catch {
-      return names;
-    }
-  }
-  const special = pattern.search(/[*?[\]{}()!@+|]/);
-  if (special < 0) return [pattern];
-  // `*`・`?` のほかの形（`{a,b}`・`[ab]`・`!(fix)`）は、その前までが同じ名前を全部読む（多めに読む）
-  if (/[[\]{}()!@+|]/.test(pattern)) return names.filter((n) => n.startsWith(pattern.slice(0, special)));
-  const re = new RegExp(`^${[...pattern].map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.^$\\/]/g, '\\$&'))).join('')}$`);
-  return names.filter((n) => re.test(n));
 }

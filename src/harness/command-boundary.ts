@@ -1,7 +1,8 @@
 /**
  * 命令（run_command）が、作業場の外へ書くかを見る（規則 `workspace-boundary`。帳簿の B-033）。
  *
- * 命令は走らせず、殻が進む順に、いまのフォルダと成否を追う。成否が分かるのは、`true`・`false`・`cd`・ファイルが在るかの
+ * 命令は走らせず、殻が進む順に、いまのフォルダと成否を追う。`npm run x` のように package.json の scripts を走らせる
+ * 命令は、その本文も、package.json の場所で走る命令として読む（帳簿の B-034）。成否が分かるのは、`true`・`false`・`cd`・ファイルが在るかの
  * `test` だけで、ほかの命令は成功すると見る。`grep` や変数を見る `test` のように、どちらにもなる命令は、両方を追う。
  */
 import { readdir, stat } from 'node:fs/promises';
@@ -14,6 +15,7 @@ import {
   type AmpersandKind, type Node, type Part, type Script, type ShellKind,
 } from './shell-words.ts';
 import { isAbsent } from './put-back.ts';
+import { readScripts, scriptCall } from './package-scripts.ts';
 import { UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
@@ -82,6 +84,17 @@ const MAX_WORLDS = 32;
 const MAX_STEPS = 5000;
 const MAX_CALLS = 20;
 
+/** package.json の scripts の 1 つを、命令が走らせるところ。 */
+export interface ScriptRun {
+  /** 走らせた命令（`npm test`）。 */
+  via: string;
+  /** scripts の名前。本文の中で別の scripts を走らせていれば、順に繋ぐ（`test → leak`）。 */
+  name: string;
+  /** package.json の場所（作業場からの道。作業場の根なら空）と、本文。 */
+  dir: string;
+  body: string;
+}
+
 /** 殻の、ある時点の様子。成否が分かれると、様子も分かれる。 */
 interface World {
   /** いまのフォルダ。行き先を読めない所へ移った後は undefined で、相対の道は綴りのまま作業場から見る。 */
@@ -120,13 +133,38 @@ function ampersandOf(): AmpersandKind {
 export async function outsideWriteTarget(
   command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
 ): Promise<string | undefined> {
-  return new Walk(root, await landing(root, root, true) ?? root, shell).find(readShell(command, shell, ampersand));
+  return (await outsideWrite(command, root, shell, ampersand))?.path;
+}
+
+/** `outsideWriteTarget` の道と、scripts の本文が書くものなら、その scripts。 */
+export async function outsideWrite(
+  command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
+): Promise<{ path: string; script: ScriptRun | undefined } | undefined> {
+  const walk = new Walk(root, await landing(root, root, true) ?? root, shell, ampersand);
+  const path = await walk.find(readShell(command, shell, ampersand));
+  return path === undefined ? undefined : { path, script: walk.reading };
+}
+
+/** 命令が走らせる package.json の scripts の全部（守るファイルの決まりが、本文の書き込み先を照らす）。 */
+export async function scriptRuns(
+  command: string, root: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh', ampersand: AmpersandKind = ampersandOf(),
+): Promise<ScriptRun[]> {
+  const walk = new Walk(root, await landing(root, root, true) ?? root, shell, ampersand, true);
+  await walk.find(readShell(command, shell, ampersand));
+  return walk.scripts;
 }
 
 class Walk {
   private readonly root: string;
   private readonly realRoot: string;
   private readonly shell: ShellKind;
+  private readonly ampersand: AmpersandKind;
+  /** 書き込む先を見ずに、走る scripts を集めるだけか（外への書き込みを見つけた所で終えると、残りの scripts を読まない）。 */
+  private readonly listing: boolean;
+  /** 走る scripts と、いま読んでいる scripts と、もう読んだもの。 */
+  readonly scripts: ScriptRun[] = [];
+  reading: ScriptRun | undefined;
+  private readonly seen = new Set<string>();
   private found: string | undefined;
   private steps = 0;
   private calls = 0;
@@ -143,10 +181,12 @@ class Walk {
   private returns: World[] = [];
   private breaks: World[] = [];
 
-  constructor(root: string, realRoot: string, shell: ShellKind) {
+  constructor(root: string, realRoot: string, shell: ShellKind, ampersand: AmpersandKind, listing = false) {
     this.root = root;
     this.realRoot = realRoot;
     this.shell = shell;
+    this.ampersand = ampersand;
+    this.listing = listing;
   }
 
   async find(script: Script): Promise<string | undefined> {
@@ -313,11 +353,43 @@ class Walk {
         if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
       }
     }
+    await this.packageScripts(words, head, args, { ...w, home }, dirs, depth);
+    if (this.found !== undefined) return [];
     if (!MAKES_NO_FOLDER.has(head) && !w.ghost) this.ran = true;
     if (head === 'true' || head === ':') return outcomes(w, true, depth);
     if (head === 'false') return outcomes(w, false, depth);
     if (head === 'test' || head === '[' || head === '[[') return outcomes(w, await this.test(head === 'test' ? args : args.slice(0, -1), w), depth);
     return outcomes(w, ASKS.has(head) ? 'either' : 'likely', depth);
+  }
+
+  /** 命令が package.json の scripts を走らせるなら、その本文を、package.json の場所で走らせる。 */
+  private async packageScripts(words: readonly string[], head: string, args: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
+    const call = scriptCall(head.replace(/\.cmd$/, ''), args);
+    if (!call || this.calls >= MAX_CALLS) return;
+    const at = [...dirs, ...(call.dir === undefined ? [] : [call.dir])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
+    // 作業場の外の package.json は読まない（リンクで外を指すものも）
+    if (at === undefined || await this.escapes(at, 'package.json', 'content')) return;
+    const cwd = await landing(at, '.', true);
+    if (cwd === undefined) return;
+    const dir = relative(this.realRoot, cwd);
+    const scripts = await readScripts(cwd);
+    if (!scripts || scripts === 'unreadable') return;
+    const { reading, functions, returns, breaks } = this;
+    for (const name of call.names(scripts)) {
+      const body = Object.hasOwn(scripts, name) ? scripts[name] : undefined;
+      const key = JSON.stringify([dir, name, w.home ?? 0, w.ghost ?? false]);
+      if (typeof body !== 'string' || this.seen.has(key)) continue;
+      this.seen.add(key);
+      this.reading = { via: reading?.via ?? spelled(words.join(' ')), name: reading ? `${reading.name} → ${name}` : name, dir, body };
+      this.scripts.push(this.reading);
+      Object.assign(this, { functions: new Map(), returns: [], breaks: [] });
+      this.calls += 1;
+      await this.apart([{ ...w, cwd: resolve(this.root, dir), stack: [] }], (ws) => this.script(readShell(body, this.shell, this.ampersand), ws, depth + 1));
+      this.calls -= 1;
+      // 見つけたときは、どの scripts かを残す
+      if (this.found !== undefined) return;
+    }
+    Object.assign(this, { reading, functions, returns, breaks });
   }
 
   /** `HOME=値` の後の利用者のフォルダ。値を読めなければ undefined。 */
@@ -417,7 +489,7 @@ class Walk {
 
   /** 書き込む道が作業場の外なら、`found` に入れる。 */
   private async check(target: WriteTarget, w: World, dirs: readonly string[]): Promise<void> {
-    if (this.found !== undefined || target.path === UNKNOWN_WRITE || SINK.test(spelled(target.path))) return;
+    if (this.listing || this.found !== undefined || target.path === UNKNOWN_WRITE || SINK.test(spelled(target.path))) return;
     const base = [...dirs, ...(target.from ?? [])].reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd) ?? this.root;
     const path = this.pathOf(target.path, w);
     if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);

@@ -11,10 +11,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { workspaceBoundary, protectedPaths, outsideWriteTarget } from '../src/harness/builtin-rules.ts';
+import { scriptRuns } from '../src/harness/command-boundary.ts';
 import { Harness } from '../src/harness/harness.ts';
 import { AuditLog } from '../src/harness/audit.ts';
 import { createRunCommandTool } from '../src/agent/tools/shell.ts';
 import type { ShellKind } from '../src/harness/shell-words.ts';
+import type { Rule } from '../src/harness/rules.ts';
 
 const posix = (path: string): string => path.replaceAll('\\', '/');
 
@@ -269,4 +271,100 @@ test('守っていない普通のファイルへのリダイレクトは、二�
   const call = { id: 'c', name: 'run_command', args: { command: 'echo x > src.txt' } };
   const ctx = { root, history: [], instruction: '', signal: new AbortController().signal };
   for (const rule of [workspaceBoundary, protectedPaths(['**/.env'])]) assert.equal((await rule.pre!(call, ctx)).kind, 'allow');
+});
+
+/** 規則に命令を渡し、断った理由を返す（通せば undefined）。 */
+async function reason(rule: Rule, root: string, command: string): Promise<string | undefined> {
+  const d = await rule.pre!({ id: '1', name: 'run_command', args: { command } }, { root, history: [], instruction: '', signal: new AbortController().signal });
+  return d.kind === 'deny' ? d.reason : undefined;
+}
+
+/** `dir` に、scripts を書いた package.json を置く。 */
+async function scripts(dir: string, body: Record<string, string>): Promise<void> {
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'a', scripts: body }));
+}
+
+describe('package.json の scripts を通した書き込み（帳簿の B-034）', () => {
+  const guard = protectedPaths(['**/.env']);
+  /** 命令ごとに、2 つの規則のどちらかが止めるか（`stop`）・止めないかを確かめる。 */
+  async function judged(root: string, stop: boolean, commands: readonly string[], rules: readonly Rule[] = [guard]): Promise<void> {
+    const wrong: string[] = [];
+    for (const command of commands) {
+      const why = (await Promise.all(rules.map((r) => reason(r, root, command)))).find((r) => r !== undefined);
+      if ((why !== undefined) !== stop) wrong.push(`${command}${why === undefined ? '' : `  → ${why}`}`);
+    }
+    assert.deepEqual(wrong, [], stop ? '通ってしまった' : '止めてしまった');
+  }
+
+  test('**どのツールで走らせても、本文が守っているファイルに書くなら止め、どの scripts かを言う**', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo BAD=1 > .env', test: 'node t.js && npm run leak', leak: 'echo x > .env', stop: 'rm .env', loop: 'npm run loop', ok: 'echo ok' });
+    assert.equal(await reason(guard, root, 'npm run x'),
+      'npm run x が走らせる scripts（x）が、守っているファイルに書き込みます: .env（**/.env）。命令を通しても書き換えられません。');
+    assert.match((await reason(guard, root, 'npm test')) ?? '', /^npm test が走らせる scripts（test → leak）が、/);
+    await judged(root, true, [
+      'npm run-script x', 'npm rum x', 'npm --silent run x -- a', 'npm --loglevel silent run x', 'npm.cmd run x', 'FOO=1 npm run x', 'npm ci && npm run x', 'npm t', 'npm it', 'npm stop', 'npm restart',
+      'pnpm run x', 'pnpm x', 'pnpm -s x', 'pnpm --reporter silent run --silent x', 'pnpm t', 'pnpm run "/^x/"', 'yarn run x', 'yarn x', 'yarn test',
+      'bun run x', 'bun run --silent x', 'bun leak', 'node --run x', 'node --run=x', 'node --env-file a --run x',
+    ]);
+    await judged(root, false, [
+      'npm run ok', 'npm run loop', 'npm run none', 'npm run', 'npm x', 'npm view x', 'npm ls', 'npm run ok -- x', 'npm install', 'npm run x -w web', 'pnpm --filter web x', 'yarn why x', 'yarn none', 'bun test',
+      'node t.js --run x', 'echo npm run x', 'npm run "$X"',
+    ]);
+  });
+
+  test('前と後ろの scripts と、npm の決まった名前の scripts も読む', async () => {
+    const root = await workspace();
+    await scripts(root, { prex: 'cp a .env', x: 'echo ok', y: 'echo ok', posty: 'cp a .env', prez: 'cp a .env' });
+    await judged(root, true, ['npm run x', 'npm run y', 'yarn x', 'pnpm y']);
+    // 前と後ろを走らせない形と、本体の無い名前
+    await judged(root, false, ['npm run --ignore-scripts x', 'node --run x', 'npm run z']);
+    await scripts(root, { postinstall: 'echo x > ../out.txt' });
+    assert.equal(await reason(workspaceBoundary, root, 'npm install'),
+      'npm install が走らせる scripts（postinstall）が、作業ディレクトリの外に書き込みます: ../out.txt。命令を通しても、外には書き込めません。この範囲でのみ作業してください。');
+    const boundary = [workspaceBoundary];
+    await judged(root, true, ['npm i', 'npm ci', 'npm add', 'npm cit', 'yarn', 'yarn install', 'pnpm i', 'bun install'], boundary);
+    await judged(root, false, ['npm install left-pad', 'npm i --ignore-scripts', 'npm i -g', 'npm pack', 'yarn --version'], boundary);
+    await scripts(root, { prepack: 'touch ../x', preversion: 'touch ../y' });
+    await judged(root, true, ['npm pack', 'npm publish', 'npm version patch'], boundary);
+    await judged(root, false, ['npm install', 'npm version'], boundary);
+  });
+
+  test('**package.json は命令が走る場所の物を読み、本文の道もそこから読む**', async () => {
+    const root = await workspace();
+    const sub = join(root, 'sub');
+    const only = [protectedPaths(['sub/.env'])];
+    await scripts(sub, { x: 'echo x > .env', up: 'echo x > ../a.txt', out: 'echo x > ../../a.txt', git: 'git stash pop' });
+    const ways = ['npm --prefix sub run x', 'npm run x --prefix=sub', 'npm -C sub run x', 'pnpm -C sub x', 'pnpm --dir sub run x', 'yarn --cwd sub x', 'bun --cwd=sub run x', 'bun run --cwd sub x', 'cd sub && npm run x', 'env -C sub npm run x'];
+    await judged(root, true, ways, only);
+    assert.match((await reason(only[0]!, root, ways[0]!)) ?? '', /守っているファイルに書き込みます: sub\/\.env/);
+    assert.match((await reason(guard, root, 'cd sub && npm run git')) ?? '', /^npm run git が走らせる scripts（git）が、書き換える先の読めない/);
+    await judged(root, true, ['cd sub && npm run out'], [workspaceBoundary]);
+    await judged(root, false, ['npm --prefix sub run up', 'cd sub && npm run up', 'cd sub && npm run up && echo x > ../a.txt'], [workspaceBoundary]);
+    // package.json の無い場所・作業場の外の package.json・JSON でない物は、何も足さない
+    await scripts(dirname(root), { x: 'echo x > .env' });
+    await judged(root, false, ['npm run x', 'npm --prefix .. run x', 'cd .. && npm run x', 'pnpm x -C sub'], [guard, workspaceBoundary]);
+    await writeFile(join(root, 'package.json'), '{ "scripts": ');
+    await judged(root, false, ['npm run x', 'npm install'], [guard, workspaceBoundary]);
+  });
+
+  test('本文が守っていないファイルに書く・確かめるだけなら止めない', async () => {
+    const root = await workspace();
+    await scripts(root, { build: 'tsc -p .', test: 'node --test', x: 'echo x > out.txt' });
+    await judged(root, false, ['npm run build', 'npm test', 'npm run x', 'pnpm x', 'node --run x'], [guard, workspaceBoundary]);
+  });
+
+  test('外への書き込みの後ろの scripts も、守っているファイルと照らす', async () => {
+    const root = await workspace();
+    await scripts(root, { x: 'echo x > .env' });
+    await judged(root, true, ['echo x > ../a && npm run x']);
+    // scripts の後ろの書き込みは、scripts の本文のせいにしない
+    assert.match((await reason(workspaceBoundary, root, 'npm run x && echo x > ../a')) ?? '', /^作業ディレクトリの外です: \.\.\/a。/);
+  });
+
+  test('自分を呼ぶ scripts は、1 回だけ読む', async () => {
+    const root = await workspace();
+    await scripts(root, { a: 'npm run b && npm run b', b: 'npm run a && npm run a' });
+    assert.deepEqual((await scriptRuns('npm run a', root)).map((r) => [r.via, r.name]), [['npm run a', 'a'], ['npm run a', 'a → b']]);
+  });
 });
