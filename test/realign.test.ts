@@ -7,7 +7,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
@@ -48,6 +48,9 @@ describe('何をするかの判定', () => {
     ['--squash は、main を取り込み済みで題が在れば 1 本にする', { squash: true, mainIsAncestor: true, hasTitle: true }, { action: 'squash' }],
     ['--squash は、main を取り込んでいなければ止まる', { squash: true, hasTitle: true }, { action: 'stop', reason: 'not-merged' }],
     ['--squash は、題が無ければ止まる', { squash: true, mainIsAncestor: true }, { action: 'stop', reason: 'no-title' }],
+    ['--merge は、main を取り込む', { merge: true }, { action: 'join' }],
+    ['--merge は、main を取り込み済みなら何もしない', { merge: true, mainIsAncestor: true }, { action: 'joined' }],
+    ['--merge でも、main の上では止まる', { merge: true, branch: 'main' }, { action: 'stop', reason: 'on-main' }],
     ['新しい名前を git が受けなければ止まる', { fresh: { name: 'a b', valid: false, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ['新しい名前に main は使わせない（出す push が main への直接の push になる）', { fresh: { name: 'main', valid: true, exists: false } }, { action: 'stop', reason: 'new-invalid' }],
     ...['+work', 'tag', 'HEAD'].map((name): typeof table[number] => (
@@ -75,7 +78,8 @@ describe('何をするかの判定', () => {
 
 describe('引数・名前・コマンド', () => {
   test('食い違う引数は受けない（黙って片方を捨てない）', () => {
-    for (const argv of [['--aply'], ['--keep'], ['--keep', '--apply'], ['--keep', 'a', '--squash'], ['-m', '題'], ['--squash', '-m', '題', '-F', 'f']]) {
+    for (const argv of [['--aply'], ['--keep'], ['--keep', '--apply'], ['--keep', 'a', '--squash'], ['-m', '題'], ['--squash', '-m', '題', '-F', 'f'],
+      ['--merge', '--squash', '-m', '題'], ['--merge', '--keep', 'a'], ['--merge', '--new-branch', 'n'], ['--merged-head', 'a'], ['--merge', '--merged-head']]) {
       assert.throws(() => parseArgs(argv), { reason: 'usage' }, argv.join(' '));
     }
     assert.equal(parseArgs([]).apply, false);
@@ -692,5 +696,441 @@ describe('マージなどの途中では載せ直さない', () => {
     // 途中でなくなれば通る
     const done = r.run('--apply');
     assert.equal(done.status, 0, done.out);
+  });
+});
+
+/**
+ * リモートを書き換える push も、新しい名前のブランチの push も断られる所のための道。
+ * 出した push が通ることと、まだ main に入っていない変更を消さないことを見る。
+ */
+describe('履歴を書き換えずに main を取り込む（--merge）', () => {
+  /** push した 3 コミットを squash で main に入れ、そのあとに 1 コミット積んだ形 */
+  async function merged(): Promise<{ r: Clone; old: string; added: string }> {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    const old = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    return { r, old, added: r.commit('a.txt', '1\n2\nnew\n', '新しい題') };
+  }
+  const isAncestor = (r: Clone, sha: string): boolean => r.git('merge-base', sha, 'HEAD') === r.git('rev-parse', sha);
+  /** 止まって、参照もツリーも変わっていないこと */
+  const stops = (r: Clone, why: RegExp, ...more: string[]): void => {
+    const before = r.snapshot();
+    for (const argv of [['--merge'], ['--merge', '--apply']]) {
+      const got = r.run(...argv, ...more);
+      assert.equal(got.status, 2, got.out);
+      assert.match(got.out, why);
+      assert.match(got.out, /何も変えていません/);
+      assert.equal(r.snapshot(), before);
+    }
+  };
+
+  test('**ツリーも積んだコミットも変わらず、main との差分は積んだ分だけになり、出した普通の push が通る。もう一度打っても足さない**', async () => {
+    const { r, old, added } = await merged();
+    const before = r.snapshot();
+    const dry = r.run('--merge', '--merged-head', old);
+    assert.equal(dry.status, 0, dry.out);
+    assert.match(dry.out, /1 file changed[^]*--apply を付けてください/);
+    assert.equal(r.snapshot(), before, '--apply なしで変わった');
+
+    const done = r.run('--merge', '--apply', '--merged-head', old);
+    assert.equal(done.status, 0, done.out);
+    assert.ok(done.out.includes(`マージ済みの先頭: ${old.slice(0, 7)}`), done.out);
+    assert.match(done.out, /main との差分: 1 file changed/);
+    assert.equal(r.git('rev-parse', 'HEAD^1', 'HEAD^2'), `${added}\n${r.git('rev-parse', 'origin/main')}`);
+    assert.equal(r.git('rev-parse', 'HEAD^{tree}'), r.git('rev-parse', `${added}^{tree}`));
+    assert.equal(r.git('diff', 'origin/main...HEAD'), r.git('diff', old, added));
+    assert.equal(r.git('log', '-1', '--format=%s'), 'MERGE: squash マージのあとの origin/main を取り込む（履歴は書き換えない）');
+    assert.equal(r.git('status', '--porcelain'), '');
+    r.pushAsTold(done.out);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'HEAD'));
+
+    const head = r.git('rev-parse', 'HEAD');
+    const again = r.run('--merge', '--apply');
+    assert.equal(again.status, 0, again.out);
+    assert.match(again.out, /取り込み済み/);
+    assert.equal(r.git('rev-parse', 'HEAD'), head);
+  });
+
+  test('**main に入ったほかの変更も取り込む。済んだファイルを両側で直していても、離れた行なら衝突しない。次の PR のあとも同じ形で続けられる**', async () => {
+    const r = await clone();
+    const first = r.commit('a.txt', '1\n2\n3\n4\n5\n6\n');
+    r.squashToMain();
+    const added = r.commit('a.txt', '1\n2\n3\n4\n5\nmine\n');
+    r.git('checkout', '-q', 'main');
+    r.commit('a.txt', 'theirs\n2\n3\n4\n5\n6\n');
+    r.commit('other.txt', 'other\n');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    // 分かれた所を基にすると、両側が足したファイルとして衝突する形
+    assert.equal(spawnSync('git', ['merge-tree', '--write-tree', 'HEAD', 'origin/main'], { cwd: r.cwd }).status, 1);
+    const done = r.run('--merge', '--apply', '-m', '渡した題', '--merged-head', first);
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('show', 'HEAD:a.txt'), 'theirs\n2\n3\n4\n5\nmine');
+    assert.equal(r.git('show', 'HEAD:other.txt'), 'other');
+    assert.equal(r.git('status', '--porcelain'), '');
+    assert.equal(r.git('log', '-1', '--format=%s'), '渡した題');
+    assert.ok(isAncestor(r, added) && isAncestor(r, 'origin/main'));
+
+    const second = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    r.commit('b.txt', 'b2\n');
+    const next = r.run('--merge', '--apply', '--merged-head', second);
+    assert.equal(next.status, 0, next.out);
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'b.txt');
+  });
+
+  test('**積んだ物と main のほかの変更がぶつかれば、ファイルを言って、何も変えない**', async () => {
+    const { r, old } = await merged();
+    r.git('checkout', '-q', 'main');
+    r.commit('a.txt', '1\n2\ntheirs\n');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    stops(r, /衝突しました。\n {2}a\.txt/, '--merged-head', old);
+  });
+
+  test('**先頭を渡さなければ、pr-flow が言うと案内して止まる。渡せば取り込める。まだ main に入っていない物を渡しても、消さずに止まる**', async () => {
+    const r = await clone();
+    const old = r.git('rev-parse', 'HEAD');
+    r.advanceMain(); // squash の前に main が進んでいるので、main に同じツリーのコミットは出来ない
+    r.squashToMain();
+    const added = r.commit('new.txt', 'new\n');
+    stops(r, /--merged-head <sha>[^]*npm run pr-flow -- --no-rewrite/);
+    stops(r, /どれにも入っていません[^]*git merge --no-ff --no-commit origin\/main/, '--merged-head', added);
+    stops(r, /どれにも入っていません/, '--merged-head', 'main~2'); // 分かれた所。もう取り込み済み
+    stops(r, /履歴に在りません/, '--merged-head', 'origin/main');
+    stops(r, /読めません/, '--merged-head', 'nothing');
+    const done = r.run('--merge', '--apply', '--merged-head', old);
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('ls-tree', '--name-only', 'HEAD'), 'a.txt\nb.txt\nbase.txt\nnew.txt\nother.txt');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'new.txt');
+  });
+
+  test('**リモートに手元に無いコミットが在れば止まる。載せ直す前の自分のコミットでも、普通の push は断られるので止まる。言われたとおりに繋げば通る**', async () => {
+    const { r } = await merged();
+    assert.equal(r.run('--apply').status, 0);
+    const second = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    r.commit('b.txt', 'b2\n');
+    stops(r, /書き換えない push は断られます[^]*git merge -s ours origin\/work/);
+    r.git('merge', '-q', '-s', 'ours', '--no-edit', 'origin/work');
+    const done = r.run('--merge', '--apply', '--merged-head', second);
+    assert.equal(done.status, 0, done.out);
+    r.pushAsTold(done.out);
+    assert.equal(r.git('rev-parse', 'origin/work'), r.git('rev-parse', 'HEAD'));
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'b.txt');
+  });
+
+  test('書きかけの変更、マージの途中、取り込みで上書きになる追跡されていないファイルが在れば、何も変えない', async () => {
+    const { r, old } = await merged();
+    appendFileSync(join(r.cwd, 'a.txt'), 'dirty\n');
+    stops(r, /コミットしていない変更/);
+    r.git('checkout', '--', 'a.txt');
+    r.git('merge', '-q', '--no-commit', '--no-ff', '-s', 'ours', 'origin/main');
+    stops(r, /途中/);
+    r.git('merge', '--abort');
+    r.advanceMain();
+    writeFileSync(join(r.cwd, 'other.txt'), 'mine\n');
+    const before = r.snapshot();
+    const got = r.run('--merge', '--apply', '--merged-head', old);
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /何も変えていません[^]*other\.txt/);
+    assert.equal(r.snapshot(), before);
+  });
+
+  /** what の中身を main に入れて、その先頭を返す。前の PR を取り込んでいないので、同じ行は作業ブランチの側を採る */
+  const land = (r: Clone, what = 'work'): string => {
+    r.git('checkout', '-q', 'main');
+    r.git('merge', '-q', '--squash', '-X', 'theirs', what);
+    r.git('commit', '-q', '-m', 'squash');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    return r.git('rev-parse', what);
+  };
+  const onMain = (r: Clone, act: () => void): void => {
+    r.git('checkout', '-q', 'main');
+    act();
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+  };
+  /** main のツリーを、別の物にしてから元に戻す */
+  const bounce = (r: Clone): void => onMain(r, () => {
+    r.commit('base.txt', 'x\n');
+    r.commit('base.txt', 'base\n');
+  });
+  const short = (sha: string): string => sha.slice(0, 7);
+  const joins = (r: Clone, ...more: string[]): void => {
+    const done = r.run('--merge', '--apply', ...more);
+    assert.equal(done.status, 0, done.out);
+    assert.equal(r.git('status', '--porcelain'), '');
+  };
+  const needsHead = /PR の先頭が要ります/;
+
+  test('**2 巡目のあとに main が前の PR を打ち消した形で、先頭が無ければ止まる。普通の git merge なら打ち消しが入る**', async () => {
+    const r = await clone();
+    for (const text of ['one\n', 'two\n']) {
+      r.commit('a.txt', text);
+      joins(r, '--merged-head', land(r));
+    }
+    r.commit('new.txt', 'new\n');
+    onMain(r, () => r.git('revert', '--no-edit', 'HEAD'));
+    stops(r, needsHead);
+    r.git('merge', '-q', '--no-edit', 'origin/main');
+    assert.equal(r.git('show', 'HEAD:a.txt'), 'one');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'new.txt');
+  });
+
+  test('**main が打ち消しで前の PR の結果のツリーに戻っていても、先頭が無ければ止まる。後の PR の先頭を渡せば、main の打ち消しが入る**', async () => {
+    const r = await clone();
+    r.commit('a.txt', 'one\n');
+    land(r);
+    r.advanceMain();
+    r.commit('a.txt', 'two\n');
+    const second = land(r);
+    onMain(r, () => r.git('revert', '--no-edit', 'HEAD', 'HEAD~1'));
+    stops(r, needsHead);
+    joins(r, '--merged-head', second);
+    assert.equal(r.git('show', 'HEAD:a.txt'), 'one');
+  });
+
+  test('**マージした PR の先頭が、手元のマージコミットの第二の親の側に在っても、渡せば、手元の打ち消しが残る**', async () => {
+    const r = await clone();
+    land(r);
+    r.git('branch', 'side');
+    r.commit('new.txt', 'new\n');
+    r.git('checkout', '-q', 'side');
+    r.commit('a.txt', 'side\n');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-edit', 'side');
+    const side = land(r, 'side');
+    r.commit('a.txt', '1\n2\n', '打ち消し');
+    stops(r, needsHead);
+    joins(r, '--merged-head', side);
+    assert.equal(r.git('show', 'HEAD:a.txt'), '1\n2');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'a.txt\nnew.txt');
+  });
+
+  test('**main が打ち消した PR の先頭を渡しても通り、main の打ち消しが入る。その前の PR の先頭を渡したら、後の PR を言って止まる**', async () => {
+    const r = await clone();
+    r.commit('a.txt', 'one\n');
+    const first = land(r);
+    r.commit('a.txt', 'two\n', '2 つ目の PR');
+    const second = land(r);
+    r.commit('new.txt', 'new\n');
+    onMain(r, () => r.git('revert', '--no-edit', 'HEAD'));
+    stops(r, new RegExp(`よりあとの ${short(second)} 2 つ目の PR`), '--merged-head', first);
+    joins(r, '--merged-head', second);
+    assert.equal(r.git('show', 'HEAD:a.txt'), 'one');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'new.txt');
+  });
+
+  test('**2 つの PR のあとに手元で後の PR を打ち消した形は、後の PR の先頭を渡せば、止まらずに打ち消しが残る。前の PR の先頭と、打ち消したコミットでは止まる**', async () => {
+    const r = await clone();
+    bounce(r); // PR より前の main に、打ち消したあとと同じ中身のコミットが在っても
+    r.commit('base.txt', 'one\n');
+    const first = land(r);
+    r.advanceMain();
+    const second = r.commit('base.txt', 'two\n', '2 つ目の PR');
+    land(r);
+    const undone = r.commit('base.txt', 'one\n', '打ち消し');
+    r.commit('new.txt', 'new\n');
+    stops(r, new RegExp(`よりあとの ${short(second)} 2 つ目の PR`), '--merged-head', first);
+    stops(r, /までの変更は入っていません/, '--merged-head', undone);
+    joins(r, '--merged-head', second);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'one');
+    assert.equal(r.git('show', 'HEAD:other.txt'), 'other');
+  });
+
+  test('**同じ PR の途中のコミットを渡しても、そのあとの分の打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    const early = r.git('rev-parse', 'HEAD');
+    const head = r.commit('base.txt', 'one\n', 'PR の先頭');
+    land(r);
+    r.commit('base.txt', 'base\n', '打ち消し');
+    stops(r, new RegExp(`よりあとの ${short(head)} PR の先頭`), '--merged-head', early);
+    joins(r, '--merged-head', head);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+  });
+
+  test('**マージした PR の先頭が第二の親の側に在るときに、その途中のコミットを渡したら、打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    const early = r.git('rev-parse', 'HEAD');
+    r.git('checkout', '-q', '-b', 'side');
+    const side = r.commit('base.txt', 'side\n', 'side の先頭');
+    r.git('checkout', '-q', 'work');
+    r.commit('new.txt', 'new\n');
+    r.git('merge', '-q', '--no-edit', 'side');
+    land(r, 'side');
+    r.commit('base.txt', 'base\n', '打ち消し');
+    stops(r, new RegExp(`よりあとの ${short(side)} side の先頭`), '--merged-head', early);
+    joins(r, '--merged-head', side);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+  });
+
+  test('**PR を開いたあとに打ち消して main を取り込んでいても、PR の先頭を渡せば打ち消しが残り、取り込んだあとのコミットでは止まる**', async () => {
+    const r = await clone();
+    r.commit('base.txt', 'one\n');
+    r.git('branch', 'pr');
+    r.commit('base.txt', 'base\n', '打ち消し');
+    r.advanceMain();
+    r.git('merge', '-q', '--no-edit', 'origin/main');
+    const head = land(r, 'pr');
+    stops(r, /までの変更は入っていません/, '--merged-head', 'HEAD');
+    joins(r, '--merged-head', head);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+    assert.equal(r.git('show', 'HEAD:other.txt'), 'other');
+  });
+
+  test('**main があとで PR の途中と同じ中身に戻していても、途中のコミットを渡したら、main の打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    const early = r.commit('base.txt', 'one\n');
+    const head = r.commit('base.txt', 'two\n', 'PR の先頭');
+    land(r);
+    onMain(r, () => r.commit('base.txt', 'one\n'));
+    stops(r, new RegExp(`よりあとの ${short(head)} PR の先頭`), '--merged-head', early);
+    joins(r, '--merged-head', head);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'one');
+  });
+
+  test('**もう取り込んだ PR の先頭をもう一度渡しても、main の打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    onMain(r, () => r.commit('other.txt', 'one\n'));
+    const head = land(r);
+    joins(r, '--merged-head', head);
+    onMain(r, () => r.commit('other.txt', 'two\n'));
+    stops(r, /もう取り込み済みです/, '--merged-head', head);
+  });
+
+  test('**PR を開いたあとに main を取り込んでいて、その main の変更が PR のマージより前に打ち消されていれば、戻さずに止まる**', async () => {
+    const r = await clone();
+    r.git('branch', 'pr');
+    r.advanceMain();
+    r.git('merge', '-q', '--no-edit', 'origin/main');
+    onMain(r, () => {
+      r.git('rm', '-q', 'other.txt');
+      r.git('commit', '-q', '-m', '打ち消し');
+    });
+    const head = land(r, 'pr');
+    stops(r, /よりあとに origin\/main を取り込んでいて/, '--merged-head', head);
+  });
+
+  test('**main が打ち消したあとで、別の PR が同じ変更を main に戻していれば、その PR の先頭を渡しても、戻った変更を消さずに止まる**', async () => {
+    const r = await clone();
+    const first = r.commit('base.txt', 'one\n');
+    r.git('checkout', '-q', '-b', 'side');
+    r.commit('side.txt', 'side\n');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-ff', '--no-edit', 'side');
+    onMain(r, () => {
+      r.git('merge', '-q', '--squash', first);
+      r.git('commit', '-q', '-m', 'squash');
+      r.git('revert', '--no-edit', 'HEAD');
+    });
+    joins(r, '--merged-head', first);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+    const side = land(r, 'side');
+    assert.equal(r.git('show', 'origin/main:base.txt'), 'one');
+    r.commit('new.txt', 'new\n');
+    stops(r, /よりあとに origin\/main を取り込んでいて[^]*git merge --no-ff --no-commit origin\/main/, '--merged-head', side);
+    r.git('merge', '-q', '--no-edit', 'origin/main'); // 案内の道なら、戻った変更が入る
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'one');
+  });
+
+  test('**PR の途中で取り込んだ main の変更を、main がマージの前に打ち消していても、PR の先頭を渡せば止まらない**', async () => {
+    const r = await clone();
+    onMain(r, () => r.commit('base.txt', 'one\n'));
+    r.git('merge', '-q', '--no-edit', 'origin/main');
+    onMain(r, () => r.git('revert', '--no-edit', 'HEAD'));
+    const head = land(r);
+    r.commit('new.txt', 'new\n');
+    joins(r, '--merged-head', head);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'new.txt');
+  });
+
+  test('**手元の打ち消しが main に入らない PR になった形と、main が同じ変更を別に入れた形は止まり、言われたとおりに進めば、打ち消しが消えるのが見えて、入れ直せる**', async () => {
+    const lines = (one: string, five: string): string => `${one}\n2\n3\n4\n${five}\n`;
+    for (const make of [
+      (r: Clone) => {
+        land(r);
+        r.commit('base.txt', lines('0', '5'), '打ち消し');
+        r.commit('new.txt', 'new\n');
+        return { head: land(r), why: /までの変更は入っていません/ };
+      },
+      (r: Clone) => {
+        const head = land(r);
+        r.commit('base.txt', lines('0', '5'), '打ち消し');
+        r.commit('base.txt', lines('0', 'x'));
+        onMain(r, () => r.commit('base.txt', lines('1', 'x')));
+        return { head, why: /どちらを基にするかで結果が変わります/ };
+      },
+    ]) {
+      const r = await clone();
+      onMain(r, () => r.commit('base.txt', lines('0', '5')));
+      r.git('merge', '-q', '--no-edit', 'origin/main');
+      r.commit('base.txt', lines('1', '5'));
+      const { head, why } = make(r);
+      stops(r, why, '--merged-head', head);
+      const told = /git (merge --no-ff --no-commit \S+)[^]*git (diff HEAD)[^]*git (commit --no-edit)/.exec(r.run('--merge', '--merged-head', head).out);
+      assert.ok(told);
+      const [merge = '', diff = '', finish = ''] = told.slice(1);
+      r.git(...merge.split(' '));
+      assert.match(r.git(...diff.split(' ')), /^-0\n\+1$/m);
+      const five = r.git('show', 'HEAD:base.txt').split('\n')[4] ?? '';
+      writeFileSync(join(r.cwd, 'base.txt'), lines('0', five));
+      r.git('add', 'base.txt');
+      r.git(...finish.split(' '));
+      assert.ok(isAncestor(r, 'origin/main'));
+      assert.equal(r.git('show', 'HEAD:base.txt'), lines('0', five).trim());
+    }
+  });
+
+  test('**打ち消しも PR で main に入れたあとのやり直しは、打ち消しの PR の先頭を渡せば残る**', async () => {
+    const r = await clone();
+    r.squashToMain();
+    r.git('rm', '-q', 'a.txt', 'b.txt');
+    r.git('commit', '-q', '-m', '打ち消しの PR');
+    const second = r.git('rev-parse', 'HEAD');
+    onMain(r, () => r.git('revert', '--no-edit', 'HEAD'));
+    r.git('revert', '--no-edit', 'HEAD');
+    joins(r, '--merged-head', second);
+    assert.equal(r.git('ls-tree', '--name-only', 'HEAD'), 'a.txt\nb.txt\nbase.txt');
+  });
+
+  test('**main とツリーが同じなら、先頭が無くても、ツリーを変えずに履歴だけを繋ぐ**', async () => {
+    const r = await clone();
+    const head = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    joins(r);
+    assert.equal(r.git('rev-parse', 'HEAD^1', 'HEAD^2'), `${head}\n${r.git('rev-parse', 'origin/main')}`);
+    assert.equal(r.git('rev-parse', 'HEAD^{tree}'), r.git('rev-parse', 'origin/main^{tree}'));
+  });
+
+  test('そのあとに積んだ物と同じ変更を main も入れていて、さらに直した所がぶつかるなら、積んだ側のコミットを言って止まる', async () => {
+    const { r, old, added } = await merged();
+    onMain(r, () => r.commit('a.txt', '1\n2\nnew\n'));
+    joins(r, '--merged-head', old); // 結果が変わらなければ、止まらない
+    r.git('reset', '-q', '--keep', added);
+    r.commit('a.txt', '1\n2\nnewer\n');
+    stops(r, new RegExp(`よりあとの ${short(added)} 新しい題`), '--merged-head', old);
+  });
+
+  test('**main が足したファイルと、手元の無視しているファイルが同じ名前なら、手元の中身を上書きせずに止まる**', async () => {
+    const r = await clone();
+    const head = r.commit('.gitignore', 'local.txt\n');
+    r.squashToMain();
+    r.git('checkout', '-q', 'main');
+    writeFileSync(join(r.cwd, 'local.txt'), 'theirs\n');
+    r.git('add', '-f', 'local.txt');
+    r.git('commit', '-q', '-m', 'local');
+    r.git('push', '-q', 'origin', 'main');
+    r.git('checkout', '-q', 'work');
+    writeFileSync(join(r.cwd, 'local.txt'), 'mine\n');
+    const before = r.snapshot();
+    const got = r.run('--merge', '--apply', '--merged-head', head);
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /何も変えていません[^]*local\.txt/);
+    assert.equal(r.snapshot(), before);
+    assert.equal(readFileSync(join(r.cwd, 'local.txt'), 'utf8'), 'mine\n');
   });
 });

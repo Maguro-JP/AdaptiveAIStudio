@@ -643,11 +643,13 @@ describe('手元と GitHub を読むところから', () => {
       other.git('push', '-q', 'origin', 'main');
       other.git('switch', '-q', '-c', 'work', 'origin/work');
       mine.git('fetch', '-q', 'origin');
-      const pull = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: squash, base: { ref: 'main' }, head: { sha: head } };
+      const pull: Over = { number: 7, state: 'closed', merged_at: '2001-01-01T00:00:00Z', merge_commit_sha: squash, base: { ref: 'main' }, head: { sha: head } };
       const hub = (path: string): string => (listsPull(path) ? JSON.stringify([pull]) : gh(path));
       const obeyRealign = (next: { command: string }, ...args: string[]) =>
         realign(parseArgs([...next.command.split(' ').slice(2), ...args]), { cwd: mine.cwd, now: new Date() });
-      return { mine, other, hub, obeyRealign };
+      /** マージの結果のコミットが読めない GitHub。main を取り込んでも、済んだコミットが残っていると読む形になる */
+      const blind = (path: string): string => (listsPull(path) ? JSON.stringify([{ ...pull, merge_commit_sha: null }]) : gh(path));
+      return { mine, other, head, hub, blind, obeyRealign };
     }
 
     test('**マージのあとに、ほかの人が同じブランチに push していれば、必ず止まる realign より先に取り込む**', async () => {
@@ -668,8 +670,8 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(nextOf(mine.cwd, hub).step, 'open_pr');
     });
 
-    test('**マージのあとに、両方が積んで分かれていれば、読んで決めるのが先。取り込めば、main を取り込んで 1 本にまとめる所へ進む**', async () => {
-      const { mine, other, hub, obeyRealign } = await mergedAway();
+    test('**マージのあとに、両方が積んで分かれていれば、読んで決めるのが先。取り込めば、main を取り込む所へ進む。マージの結果が読めなければ、1 本にまとめる**', async () => {
+      const { mine, other, hub, blind, obeyRealign } = await mergedAway();
       add(other.cwd, other.git, 'theirs.ts');
       other.git('push', '-q', 'origin', 'work');
       add(mine.cwd, mine.git, 'more.ts');
@@ -683,7 +685,8 @@ describe('手元と GitHub を読むところから', () => {
       const main = nextOf(mine.cwd, hub);
       assert.equal(main.step, 'merge_main');
       obey(mine.git, main);
-      const after = nextOf(mine.cwd, hub);
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+      const after = nextOf(mine.cwd, blind);
       assert.equal(after.step, 'realign');
       // 言われたとおり、--keep の代わりに --squash を付けて 1 本にまとめる
       assert.match(after.command, / --keep \S+$/);
@@ -719,7 +722,7 @@ describe('手元と GitHub を読むところから', () => {
     });
 
     test('**変更が無く見えるマージの途中では、必ず止まる realign を言わずに、終えるように言う。終えれば先へ進む**', async () => {
-      const { mine, hub, obeyRealign } = await mergedAway();
+      const { mine, hub, blind, obeyRealign } = await mergedAway();
       mine.git('merge', '-q', '--no-commit', '--no-ff', 'origin/main');
       assert.equal(mine.git('status', '--porcelain'), '', '変更が無く見える形になっていない');
       const next = nextOf(mine.cwd, hub);
@@ -729,7 +732,8 @@ describe('手元と GitHub を読むところから', () => {
       obey(mine.git, next);
       mine.git('commit', '-q', '--no-edit');
       add(mine.cwd, mine.git, 'more.ts');
-      const after = nextOf(mine.cwd, hub);
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+      const after = nextOf(mine.cwd, blind);
       assert.equal(after.step, 'realign');
       assert.doesNotMatch(after.command, /--keep/, 'realign が自動で決められる並びを、自分で渡した');
       obeyRealign(after);
@@ -753,14 +757,15 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(nextOf(mine.cwd, hub).step, 'aligned');
     });
 
-    test('**main を取り込んだマージが間に在っても、言ったコマンドをそのまま打てば載せ直せて、push へ進む**', async () => {
-      const { mine, hub, obeyRealign } = await mergedAway('main.ts');
+    test('**main を取り込んだマージが間に在れば、済んだコミットに数えず push へ進む。マージの結果が読めなければ、言ったコマンドをそのまま打って載せ直せる**', async () => {
+      const { mine, hub, blind, obeyRealign } = await mergedAway('main.ts');
       const picks = [add(mine.cwd, mine.git, 'one.ts'), add(mine.cwd, mine.git, 'two.ts')];
       const main = nextOf(mine.cwd, hub);
       assert.equal(main.step, 'merge_main');
       obey(mine.git, main);
       picks.push(add(mine.cwd, mine.git, 'three.ts'));
-      const next = nextOf(mine.cwd, hub);
+      assert.equal(nextOf(mine.cwd, hub).step, 'push');
+      const next = nextOf(mine.cwd, blind);
       assert.equal(next.step, 'realign');
       const keep = next.command.match(/ --keep (\S+)$/)?.[1];
       assert.ok(keep, next.command);
@@ -781,6 +786,97 @@ describe('手元と GitHub を読むところから', () => {
       assert.equal(next.step, 'realign');
       obeyRealign(next);
       assert.equal(nextOf(mine.cwd, hub).step, 'push');
+    });
+
+    describe('書き換える push ができない所（--no-rewrite）', () => {
+      const stuck = (cwd: string, gh: (path: string) => string) => JSON.parse(run(cwd, gh, '--no-rewrite', '--json').text).next;
+
+      test('**次の PR でも同じ名前のまま、普通の push だけで進める。main にほかの変更が在り、済んだ中身のツリーが main に無くてもよい**', async () => {
+        const { mine, other, head, hub, obeyRealign } = await mergedAway('main.ts');
+        // squash の前に main が進んでいた形にして、main と同じツリーのコミットからは決められないようにする
+        other.git('switch', '-q', 'main');
+        other.git('reset', '-q', '--hard', 'main~2');
+        add(other.cwd, other.git, 'before.ts');
+        other.git('merge', '-q', '--squash', 'origin/work');
+        other.git('commit', '-q', '-m', 'squash');
+        other.git('push', '-q', '--force', 'origin', 'main');
+        mine.git('fetch', '-q', 'origin');
+        add(mine.cwd, mine.git, 'next.ts');
+        const seen = (path: string): string => hub(path).replace(/"merge_commit_sha":"\w+"/, `"merge_commit_sha":"${mine.git('rev-parse', 'origin/main')}"`);
+
+        // 付けなければ今までどおりで、この道は 1 行で添える
+        const usual = nextOf(mine.cwd, seen);
+        assert.equal(usual.step, 'merge_main');
+        assert.equal(usual.notes.filter((n: string) => n.includes(`npm run realign -- --merge --apply --merged-head ${head.slice(0, 12)}`)).length, 1);
+
+        const next = stuck(mine.cwd, seen);
+        assert.equal(next.step, 'join_main');
+        obeyRealign(next);
+        for (const look of [nextOf, stuck]) assert.equal(look(mine.cwd, seen).step, 'push');
+        obey(mine.git, stuck(mine.cwd, seen));
+        for (const look of [nextOf, stuck]) assert.equal(look(mine.cwd, seen).step, 'open_pr');
+        assert.equal(mine.git('diff', '--name-only', 'origin/main...HEAD'), 'next.ts');
+      });
+
+      test('**積んだ物が無ければ、取り込んで push すれば、することは無くなる（合わせ直せと言い続けない）**', async () => {
+        const { mine, hub, obeyRealign } = await mergedAway();
+        // 一覧に PR が載っていなくても、main とツリーが同じなら決められる
+        const empty = (path: string): string => (listsPull(path) ? '[]' : hub(path));
+        const next = stuck(mine.cwd, empty);
+        assert.equal(next.step, 'join_main');
+        assert.equal(next.command, 'node scripts/realign.mjs --merge --apply');
+        assert.equal(stuck(mine.cwd, hub).command, next.command);
+        obeyRealign(next);
+        const push = stuck(mine.cwd, hub);
+        assert.equal(push.step, 'push');
+        obey(mine.git, push);
+        assert.equal(stuck(mine.cwd, hub).step, 'aligned');
+      });
+
+      test('**先頭が 1 つに決まらないときと、GitHub を読めないときは、realign に渡す先頭を人に選ばせず、普通のマージを言う**', async () => {
+        const { mine, head, hub, obeyRealign } = await mergedAway('main.ts');
+        const other = mine.git('commit-tree', '-p', 'origin/main~2', '-m', 'side', `${head}^{tree}`);
+        mine.git('merge', '-q', '-s', 'ours', '--no-edit', other);
+        const two = (path: string): string => {
+          const [pull] = listsPull(path) ? JSON.parse(hub(path)) : [];
+          return pull ? JSON.stringify([pull, { ...pull, number: 8, head: { sha: other } }]) : hub(path);
+        };
+        const next = stuck(mine.cwd, two);
+        assert.equal(next.step, 'join_main');
+        // いちばん後の PR の先頭を渡させると、もう片方の PR で打ち消した変更が、止まらずに消える形が在る（帳簿の B-065）
+        assert.equal(next.command, 'git merge --no-ff --no-commit origin/main');
+        assert.match(next.notes.join('\n'), /1 つに決まらないので、realign には渡さず[^]*git diff HEAD/);
+        assert.doesNotMatch(`${next.command}\n${next.notes.join('\n')}`, /--merged-head/);
+        // realign は、読めない先頭を渡されても、何も変えずに止まる（前のまま）
+        assert.throws(() => obeyRealign({ command: "node scripts/realign.mjs --merge --merged-head '<先頭>'" }), { reason: 'merged-head-unreadable' });
+
+        const down = stuck(mine.cwd, () => { throw new Error('x'); });
+        assert.equal(down.step, 'github_unreadable');
+        assert.match(down.notes.join('\n'), /realign には渡さず[^]*git merge --no-ff --no-commit origin\/main/);
+        assert.doesNotMatch(down.notes.join('\n'), /--merged-head/);
+      });
+
+      test('**先に載せ直してしまって、リモートに元のコミットが残る形は、履歴だけを繋げば普通の push で出せる**', async () => {
+        const { mine, hub } = await mergedAway();
+        add(mine.cwd, mine.git, 'next.ts');
+        realign(parseArgs(['--apply']), { cwd: mine.cwd, now: new Date() });
+        const tree = mine.git('rev-parse', 'HEAD^{tree}');
+        assert.equal(nextOf(mine.cwd, hub).step, 'new_branch');
+        const next = stuck(mine.cwd, hub);
+        assert.equal(next.step, 'join_remote');
+        obey(mine.git, next);
+        assert.equal(mine.git('rev-parse', 'HEAD^{tree}'), tree);
+        const push = stuck(mine.cwd, hub);
+        assert.equal(push.step, 'push');
+        obey(mine.git, push);
+        assert.equal(stuck(mine.cwd, hub).step, 'open_pr');
+      });
+
+      test('リモートにブランチがもう無ければ、載せ直しても普通の push で出せるので、載せ直す', async () => {
+        const { mine, hub } = await mergedAway();
+        mine.git('push', '-q', 'origin', ':work');
+        assert.equal(stuck(mine.cwd, hub).command, 'node scripts/realign.mjs --apply');
+      });
     });
 
     /** main と start の在る bare のリポジトリ。clone は手元を作り、gh は今のリモートのブランチを答える。 */

@@ -650,7 +650,7 @@ class Walk {
     if (!call.choose) return near ? [{ ...near, member: false }] : [];
 
     let root = near;
-    let folders: string[] | undefined = [];
+    let folders: string[] | { unread: string } = [];
     let listed = false;
     // 渡された命令を走らせる場所を選べなければ、在るパッケージの全部で走ると見る
     let every = false;
@@ -663,15 +663,15 @@ class Walk {
       const wanted = 'unread' in patterns ? ['**'] : patterns;
       const pkg = await this.packageAt(dir, call, via);
       folders = await workspaceFolders(dir, wanted, call.tool);
-      if (!folders) break;
+      if (!Array.isArray(folders)) break;
       listed = !near || near.dir === dir || folders.includes(near.dir);
       if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: wanted };
       else folders = [];
       break;
     }
     // bun は、命令が走るフォルダから下だけを見る
-    if (folders && !listed && call.loose) folders = await workspaceFolders(call.tool === 'bun' ? start : near?.dir ?? start, ['**']);
-    if (!folders) { this.giveUp('作業場のパッケージの並びが長すぎて、読み切れません', { via, name: '', dir: '', body: '', ...this.reading }); return []; }
+    if (Array.isArray(folders) && !listed && call.loose) folders = await workspaceFolders(call.tool === 'bun' ? start : near?.dir ?? start, ['**']);
+    if (!Array.isArray(folders)) { this.giveUp(folders.unread, { via, name: '', dir: '', body: '', ...this.reading }); return []; }
     root ??= { dir: start, name: undefined, scripts: {}, deps: [], workspaces: undefined };
     const members: Package[] = [];
     for (const dir of folders) {

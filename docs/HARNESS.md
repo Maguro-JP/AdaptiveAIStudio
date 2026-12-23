@@ -89,14 +89,16 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
   走らせる。どちらかを決めずに、訳を言って止める（`cd p/a && pnpm run x` のように 1 つを読む形は、package.json を読む）
 - 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
 - 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
-- bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。ほかの形（YAML の `{…}`・`&a`・`*a`・行をまたぐ値・
-  `\x41` の逃がし、同じ名前の重なりなど）は、ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
+- bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。行をまたぐ `packages: [ … ]`、
+  語だけの `scripts: { … }` と `dependencies: {}`、次の行に在る値と続く値（空白 1 つで繋ぐ）、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml は読む。
+  ほかの形（YAML の `&a`・`*a`・入れ子の `{…}`・行をまたぐ引用符・空行をはさむ値・`-` や `&&` で始まる続きの行・`\x41` の逃がし、同じ名前の重なりなど）は、
+  ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
   止めるのは、scripts を走らせる命令だけで、`pnpm ls`・`bun --version`・`pnpm -r exec tsc` と、そのファイルに綴りの無い名前（`bun tsc`）は通す
   （正規表現で選ぶ `pnpm /x/` と、UTF-8 でない中身は、綴りを探せないので止める）
 - `node --run` は、厳しい JSON でない package.json も読んで走らせるので、JSON として読めない物と、同じ名前の重なる物は、訳を言って止める
 - npm・yarn・pnpm の package.json が JSON として読めないときは、ツールもそこで止まるので、通す
-- 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える、作業場の並びが長すぎて
-  照らし切れない）は、訳を言って止める。規則が判定の途中で内部の誤りを起こしたときも、ツールを走らせずに、訳を言って断る
+- 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える、作業場の並びが長すぎるか、
+  フォルダが多すぎて照らし切れない）は、訳を言って止める。規則が判定の途中で内部の誤りを起こしたときも、ツールを走らせずに、訳を言って断る
 
 読まない物は、ほかの書き換え方（`sed -i`・`echo … > package.json`）の後の package.json、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
 `.yarnrc`・`bunfig.toml`）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中。

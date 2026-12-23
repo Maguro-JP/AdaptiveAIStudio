@@ -61,11 +61,11 @@ describe('段取りの記録', () => {
       lines.push(JSON.stringify({ t: 'close', goalId: id }));
     }
     await appendFile(path, `${lines.join('\n')}\n`);
-    const ino = (await stat(path)).ino;
+    const ino = (await stat(path, { bigint: true })).ino;
     const added = await g.open('新しい依頼', ['読む']);
     const text = await readFile(path, 'utf8');
     assert.ok(text.trim().split('\n').length <= 2, `畳んでいない: ${text.trim().split('\n').length} 行`);
-    assert.notEqual((await stat(path)).ino, ino, 'その場で上書きした（一時ファイルから置き換えていない）');
+    assert.notEqual((await stat(path, { bigint: true })).ino, ino, 'その場で上書きした（一時ファイルから置き換えていない）');
     assert.ok((await readdir(join(path, '..'))).every((n) => !n.endsWith('.tmp')), '一時ファイルが残った');
     const after = await g.list();
     assert.deepEqual(after.map((x) => x.id), [keep.id, added.id]);
@@ -121,9 +121,9 @@ describe('段取りの記録', () => {
   test('畳む行数までは畳まない（対）', async () => {
     const { g, path } = await goals('no-compact');
     await writeFile(path, `${JSON.stringify({ t: 'goal', goal: { id: 'gx', request: 'r', createdAt: '2026-01-01T00:00:00.000Z', steps: [] } })}\n${JSON.stringify({ t: 'close', goalId: 'gx' })}\n`);
-    const ino = (await stat(path)).ino;
+    const ino = (await stat(path, { bigint: true })).ino;
     await g.open('依頼', ['読む']);
-    assert.equal((await stat(path)).ino, ino);
+    assert.equal((await stat(path, { bigint: true })).ino, ino);
     assert.equal((await readFile(path, 'utf8')).trim().split('\n').length, 3);
   });
 

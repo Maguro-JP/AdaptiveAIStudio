@@ -60,16 +60,16 @@ describe('マシンの検出結果', () => {
     const dir = await tempDir('aas-machine-real-');
     const path = join(dir, 'machine.json');
     const first = await new MachineCache(path).get();
-    const ino = (await stat(path)).ino;
+    const ino = (await stat(path, { bigint: true })).ino;
     const again = await new MachineCache(path).get();
     assert.deepEqual(again, first);
-    assert.equal((await stat(path)).ino, ino, '正しい検出結果を退けて書き直した');
+    assert.equal((await stat(path, { bigint: true })).ino, ino, '正しい検出結果を退けて書き直した');
     // 製品の GPU の無い形（gpuName が無く、ディスクの帯域が在る）もそのまま使う。
     const noGpu = { vramBytes: 0, ramBytes: totalmem(), ramBandwidthBytesPerSec: 40 * 2 ** 30, vramBandwidthBytesPerSec: 0, diskBandwidthBytesPerSec: 2 ** 30, bandwidthEstimated: true, detectedAt: Date.now() };
     await writeFile(path, JSON.stringify(noGpu));
-    const ino2 = (await stat(path)).ino;
+    const ino2 = (await stat(path, { bigint: true })).ino;
     assert.deepEqual(await new MachineCache(path).get(), noGpu);
-    assert.equal((await stat(path)).ino, ino2);
+    assert.equal((await stat(path, { bigint: true })).ino, ino2);
   });
 
   test('正しい検出結果は、検出し直さずにそのまま使う（対）', async () => {

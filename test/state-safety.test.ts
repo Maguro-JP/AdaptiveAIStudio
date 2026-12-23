@@ -339,9 +339,9 @@ describe('やり残しの記録', () => {
 
   test('畳みは一時ファイルから置き換える（その場で上書きしない）', async () => {
     const { w, path } = await crowded();
-    const before = (await stat(path)).ino;
+    const before = (await stat(path, { bigint: true })).ino;
     await w.add({ ...item, request: 'new' });
-    assert.notEqual((await stat(path)).ino, before, 'その場で上書きした');
+    assert.notEqual((await stat(path, { bigint: true })).ino, before, 'その場で上書きした');
     assert.ok((await readdir(join(path, '..'))).every((n) => !n.endsWith('.tmp')));
   });
 

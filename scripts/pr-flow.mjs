@@ -1,7 +1,10 @@
 /**
  * 手元と GitHub の状態を 1 回で読み、「いまこうなっている。次はこれ」を 1 つ言う。
  *
- *   node scripts/pr-flow.mjs [--repo O/R] [--json]
+ *   node scripts/pr-flow.mjs [--repo O/R] [--json] [--no-rewrite]
+ *
+ * `--no-rewrite` は、リモートを書き換える push も、新しい名前のブランチの push も断られる所（push の先のブランチが
+ * 1 つに決まっている AI のセッションなど）で付ける。載せ直す代わりに、履歴を書き換えずに main を取り込む一手を言う。
  *
  * PR を出してマージするまでに、同じ所で何度もつまずいた。
  *   ・draft で PR を開いたら、チェックが全部 skipped で、通ったように見えた
@@ -53,16 +56,19 @@ const NOT_RUN = new Set(['skipped', 'neutral']);
  *   main    origin/main が手元に無ければ undefined
  *   remote  origin/<ブランチ> が手元に無ければ undefined
  * @typedef {{ ok: true, open: OpenPr | undefined, last: LastPr | undefined, unseen?: number | undefined, landed?: number | undefined,
- *   stale?: number | undefined, keep?: string[] | undefined, gone?: boolean | undefined, remoteSha?: string | undefined }
+ *   stale?: number | undefined, staleHead?: string | undefined, keep?: string[] | undefined, gone?: boolean | undefined, remoteSha?: string | undefined }
  *   | { ok: false, reason: 'no_repo' | 'gh_missing' | 'gh_failed' | 'bad_json', detail: string }} Github
  *   unseen  main へのマージの結果が、手元の origin/main にまだ無い PR の番号
  *   landed  origin/<ブランチ> が指すコミットのまま、main へマージ済みの PR の番号
- *   stale   main へマージ済みなのに、その先頭のコミットが、手元の先頭の履歴にだけ在る PR の番号（squash でマージすると、こうなる）。ブランチの名前には頼らない
+ *   stale   main へマージ済みなのに、その先頭のコミットが、手元の先頭の履歴にだけ在る PR の番号（squash でマージすると、こうなる）。ブランチの名前には頼らない。
+ *           マージの結果のコミットも手元の先頭の履歴に在れば、取り込み済みなので数えない（main からの差分に、済んだ中身は出ない）
+ *   staleHead  残っている PR の先頭のうち、いちばん後の物。1 つに決まらなければ undefined
  *   keep    stale が在り、載せ直す並びを realign が自動では決められないときに、代わりに渡す並び（短い sha の、古い順）
  *   gone    ブランチが GitHub に無い（まだ push していないか、マージのときに消えたか、だれかが消した）
  *   remoteSha  GitHub に今在るブランチの先頭。分からなければ undefined
- * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined }} State
+ * @typedef {{ repo: string | undefined, local: Local, github: Github, fresh?: string | undefined, noRewrite?: boolean }} State
  *   fresh  新しい名前のブランチの案。リモートに在るブランチを書き換える push（force push）の代わりに使う
+ *   noRewrite  リモートを書き換える push も、新しい名前のブランチの push もできない（--no-rewrite）
  * @typedef {{ step: string, say: string, notes: string[], command?: string }} Next
  *   step   機械が読む決めた値
  *   say    次にすること
@@ -135,18 +141,67 @@ const SAME_NAME = '同じ名前のまま出すなら（リモートのブラン�
  * リモートにブランチが在れば、新しい名前のブランチに載せる（同じ名前のままだと、push に force が要る）。
  *
  * @param {string} say @param {string[]} why
- * @param {{ remote: Remote | undefined, name: string, keep?: string[] | undefined }} at keep が在れば、載せ直す並びとして渡す
+ * @param {{ remote: Remote | undefined, name: string, keep?: string[] | undefined, other: string }} at
+ *   keep が在れば、載せ直す並びとして渡す。other は、どちらの push もできない所での道
  * @returns {Next}
  */
-function realignStep(say, why, { remote, name, keep = [] }) {
+function realignStep(say, why, { remote, name, keep = [], other }) {
   const picks = keep.length > 0 ? ` --keep ${keep.join(',')}` : '';
+  // リモートにブランチが無ければ、同じ名前のまま載せ直しても、普通の push で出せる
   if (!remote) return { step: 'realign', say, notes: why, command: `node scripts/realign.mjs --apply${picks}` };
   return {
     step: 'realign',
     say,
     notes: [...why, 'リモートに在るブランチは書き換えない。新しい名前のブランチに載せて、普通の push で出す',
-      `${SAME_NAME}: node scripts/realign.mjs --apply${picks}`],
+      `${SAME_NAME}: node scripts/realign.mjs --apply${picks}`, other],
     command: `node scripts/realign.mjs --apply --new-branch ${quote(name)}${picks}`,
+  };
+}
+
+const NO_REWRITE = '書き換える push も、新しい名前のブランチの push もできない所では';
+
+/**
+ * 履歴を書き換えずに main を取り込むときに、`realign --merge` へ渡すマージ済みの先頭と、その説明。
+ * realign は先頭を自分では探さないので、GitHub の記録から分かる物を渡す。1 つに決まらなければ undefined（realign には渡さない）。
+ *
+ * @param {{ same: boolean, head?: string | undefined }} at same は、HEAD と main のツリーが同じか（先頭が要らない）
+ * @returns {{ args: string } | undefined}
+ */
+function mergedHead({ same, head }) {
+  if (same) return { args: '' };
+  return head ? { args: ` --merged-head ${head}` } : undefined;
+}
+
+/**
+ * マージした PR の先頭が 1 つに決まらないとき（マージした PR が 2 本以上残っている、GitHub を読めない）の道。
+ * 先頭を人に選ばせて realign に渡すと、いちばん後の PR の先頭では、ほかの PR で打ち消した変更が、止まらずに消える形が在る（帳簿の B-065）。
+ */
+const PLAIN_MERGE = 'git merge --no-ff --no-commit origin/main';
+const PLAIN_NOTE = 'マージした PR の先頭が 1 つに決まらないので、realign には渡さず、普通のマージで取り込む。'
+  + 'コミットする前に git diff HEAD を読み、手元で打ち消した変更が戻っていれば、入れ直してから git commit --no-edit';
+
+/** 載せ直しを勧める所に添える、履歴を書き換えない道。 @param {Parameters<typeof mergedHead>[0]} at */
+function otherWay(at) {
+  const known = mergedHead(at);
+  if (!known) return `${NO_REWRITE}、${PLAIN_NOTE}: ${PLAIN_MERGE}`;
+  return `${NO_REWRITE}、履歴を書き換えずに main を取り込む: npm run realign -- --merge --apply${known.args}`;
+}
+
+/**
+ * 履歴を書き換えずに、main を取り込む一手（--no-rewrite のとき）。
+ * `merge_main` は載せ直す前の準備の、普通の git merge。こちらは、済んだ変更で衝突しない形のマージを、ツールが作る。
+ *
+ * @param {string} why @param {Parameters<typeof mergedHead>[0]} at
+ * @returns {Next}
+ */
+function joinMainStep(why, at) {
+  const known = mergedHead(at);
+  if (!known) return { step: 'join_main', say: '履歴を書き換えずに、main を取り込む', notes: [why, PLAIN_NOTE], command: PLAIN_MERGE };
+  return {
+    step: 'join_main',
+    say: '履歴を書き換えずに、main を取り込む',
+    notes: [why, '取り込むマージコミットを 1 つ置く。そのあとは普通の push で出せて、main との差分は、まだ入っていない変更だけになる'],
+    command: `node scripts/realign.mjs --merge --apply${known.args}`,
   };
 }
 
@@ -287,7 +342,7 @@ function fromChecks(repo, local, pr) {
  * @param {State} state
  * @returns {Next}
  */
-export function nextStep({ repo, local, github, fresh }) {
+export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
   if (local.dirty.length > 0) {
     return { step: 'commit_first', say: '変更をコミットする', notes: [`コミットしていない変更が ${local.dirty.length} ファイル在る`], command: 'git status --short' };
   }
@@ -315,7 +370,8 @@ export function nextStep({ repo, local, github, fresh }) {
     return {
       step: 'github_unreadable',
       say: 'GitHub を読めるようにして、もう一度見る',
-      notes: ['PR とチェックの状態は分からない。通ったかどうかも言えない'],
+      notes: ['PR とチェックの状態は分からない。通ったかどうかも言えない',
+        ...(noRewrite && remote && main && !main.ancestor ? [otherWay({ same: main.tree.length === 0 }), '新しくマージした PR が無ければ、普通の git merge origin/main で足りる'] : [])],
     };
   }
   const pr = github.open;
@@ -384,11 +440,15 @@ export function nextStep({ repo, local, github, fresh }) {
   }
   if (github.stale !== undefined) {
     const left = `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`;
+    const at = { same: main.tree.length === 0, head: github.staleHead };
+    // リモートにブランチが無ければ、載せ直しても普通の push で出せる
+    if (noRewrite && remote) return joinMainStep(left, at);
     if (!main.ancestor && !main.replayable) {
       return {
         step: 'merge_main',
         say: '先に main を取り込んで、もう一度見る',
-        notes: [left, 'main に、このブランチに入っていないコミットが在り、このままでは realign が止まる。取り込んだあとに、作業ブランチを main に合わせ直す'],
+        notes: [left, 'main に、このブランチに入っていないコミットが在り、このままでは realign が止まる。取り込んだあとに main との差分が在れば、そのまま出せる。無ければ、作業ブランチを main に合わせ直す',
+          ...(remote ? [otherWay(at)] : [])],
         command: 'git merge origin/main',
       };
     }
@@ -398,7 +458,7 @@ export function nextStep({ repo, local, github, fresh }) {
         ? ['間にマージなどが在り、載せ直す並びを自動では決められないので、main にも済んだ PR にも無いコミットを --keep で渡す',
           'その並びを載せ直してツリーが変わるなら、realign は何も変えずに止まる。そのときは、--keep の代わりに --squash -m <題> を付けて 1 本にまとめる']
         : ['載せ直す並びを自動で決められないときは、realign が理由を言って止まる。そのときは --keep か --squash を足す']),
-    ], { remote, name, keep: github.keep });
+    ], { remote, name, keep: github.keep, other: otherWay(at) });
   }
   if (main.same) return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['HEAD は origin/main と同じ'] };
   if (main.commits === 0) {
@@ -409,12 +469,23 @@ export function nextStep({ repo, local, github, fresh }) {
       command: 'git merge --ff-only origin/main',
     };
   }
-  if (main.tree.length === 0) {
-    return realignStep('作業ブランチを main に合わせ直す',
-      [`main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`], { remote, name });
+  if (main.tree.length === 0 && !(noRewrite && remote && main.ancestor)) {
+    const left = `main とのツリーの差分は無いが、済んだコミットが ${main.commits} 本残っている`;
+    if (noRewrite && remote) return joinMainStep(left, { same: true });
+    const other = main.ancestor ? `${NO_REWRITE}、main は取り込み済みなので、このまま次の作業を積んでよい` : otherWay({ same: true });
+    return realignStep('作業ブランチを main に合わせ直す', [left], { remote, name, other });
   }
   if (!remote) return { step: 'push', say: 'push する', notes: ['リモートにこのブランチが無い'], command: pushCommand(branch) };
   if (remote.ahead > 0 && remote.behind > 0) {
+    // main を取り込んでいない手元では、リモートの側の変更を捨てた形に読まれることが在るので、言わない
+    if (noRewrite && main.ancestor) {
+      return {
+        step: 'join_remote',
+        say: '手元のファイルは変えずに、リモートの履歴だけを繋ぐ（そのあとは普通の push で出せる）',
+        notes: [apart, 'リモートにだけ在るコミットの中身は、手元か main に全部在る'],
+        command: `git merge -s ours --no-edit ${quote(`origin/${branch}`)}`,
+      };
+    }
     return {
       step: 'new_branch',
       say: '新しい名前のブランチに移る（そのあとは普通の push で出せる。pull すると、済んだコミットが戻る）',
@@ -429,6 +500,9 @@ export function nextStep({ repo, local, github, fresh }) {
     return { step: 'push', say: 'push する', notes: [`手元が origin/${branch} より ${remote.ahead} コミット先`], command: pushCommand(branch) };
   }
   if (remote.behind > 0) return pull();
+  if (main.tree.length === 0) {
+    return { step: 'aligned', say: 'することは無い。次の作業を始めてよい', notes: ['main を取り込み済みで、main との差分は無い'] };
+  }
   if (local.skip && !docsOnly(main.tree)) {
     return {
       step: 'ci_skipped',
@@ -641,7 +715,7 @@ export function readGithub({ repo, local, cwd, gh = runGh }) {
  *
  * @param {(path: string) => string} gh @param {string} base @param {Local} local @param {string} cwd
  * @param {readonly any[]} [known]
- * @returns {{ stale?: number, keep?: string[], unseen?: number }}
+ * @returns {{ stale?: number, staleHead?: string, keep?: string[], unseen?: number }}
  */
 function readStale(gh, base, local, cwd, known = []) {
   const raw = gh(`${base}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30`);
@@ -652,16 +726,19 @@ function readStale(gh, base, local, cwd, known = []) {
   const pulls = [...(Array.isArray(recent) ? recent : []), ...known]
     .filter((p) => typeof p?.number === 'number' && !numbers.has(p.number) && numbers.add(p.number));
   const left = pulls.filter((p) => p?.merged_at && p.base?.ref === 'main' && typeof p.head?.sha === 'string'
-    && isAncestor(cwd, p.head.sha, 'HEAD') && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main'));
+    && isAncestor(cwd, p.head.sha, 'HEAD') && !isAncestor(cwd, p.head.sha, 'refs/remotes/origin/main')
+    && !(typeof p.merge_commit_sha === 'string' && isAncestor(cwd, p.merge_commit_sha, 'HEAD')));
   if (left.length === 0) return {};
   const stale = left[0].number;
   const unseen = left.find((p) => unseenMerge(cwd, p))?.number;
   if (unseen !== undefined) return { stale, unseen };
-  if (!local.main?.ancestor || local.main.replayable) return { stale };
+  const heads = git(cwd, ['merge-base', '--independent', ...left.map((p) => p.head.sha)])?.split('\n').filter(Boolean) ?? [];
+  const staleHead = heads.length === 1 ? heads[0]?.slice(0, 12) : undefined;
+  if (!local.main?.ancestor || local.main.replayable) return { stale, ...(staleHead ? { staleHead } : {}) };
   // 残っている PR が 2 つ以上なら、どの PR のコミットも並びに入れない
   const keep = git(cwd, ['rev-list', '--reverse', '--topo-order', '--no-merges', '--abbrev-commit',
     'HEAD', '--not', 'refs/remotes/origin/main', ...left.map((p) => p.head.sha), '--']);
-  return { stale, keep: keep?.split('\n').filter(Boolean) ?? [] };
+  return { stale, ...(staleHead ? { staleHead } : {}), keep: keep?.split('\n').filter(Boolean) ?? [] };
 }
 
 /**
@@ -705,17 +782,17 @@ function unseenMerge(cwd, pull) {
 /**
  * 手元と GitHub を読んで、次の一手まで決める。
  *
- * @param {{ cwd: string, given?: string | undefined, env?: string | undefined, gh?: (path: string) => string, now?: Date }} from
+ * @param {{ cwd: string, given?: string | undefined, env?: string | undefined, gh?: (path: string) => string, now?: Date, noRewrite?: boolean }} from
  * @returns {State & { next: Next }}
  */
-export function look({ cwd, given, env, gh, now = new Date() }) {
+export function look({ cwd, given, env, gh, now = new Date(), noRewrite = false }) {
   const local = readLocal(cwd);
   const repo = pickRepo({ given, env, url: git(cwd, ['remote', 'get-url', 'origin'])?.trim() });
   /** @type {Github} */
   const github = repo
     ? readGithub({ repo, local, cwd, ...(gh ? { gh } : {}) })
     : { ok: false, reason: 'no_repo', detail: 'owner/repo が分からない（--repo O/R で渡せる）' };
-  const state = { repo, local, github, fresh: local.branch ? nextBranchName(local.branch, now) : undefined };
+  const state = { repo, local, github, fresh: local.branch ? nextBranchName(local.branch, now) : undefined, noRewrite };
   return { ...state, next: nextStep(state) };
 }
 
@@ -740,19 +817,21 @@ export function render({ local, github, next }) {
  */
 export function main(argv, { cwd = process.cwd(), env = process.env, gh, print = console.log } = {}) {
   let json = false;
+  let noRewrite = false;
   /** @type {string | undefined} */
   let given;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--json') json = true;
+    else if (argv[i] === '--no-rewrite') noRewrite = true;
     else if (argv[i] === '--repo' && argv[i + 1] !== undefined) given = argv[++i];
     else {
-      print(`引数が読めない: ${argv[i]}\n使い方: node scripts/pr-flow.mjs [--repo O/R] [--json]`);
+      print(`引数が読めない: ${argv[i]}\n使い方: node scripts/pr-flow.mjs [--repo O/R] [--json] [--no-rewrite]`);
       return USAGE_EXIT;
     }
   }
   let seen;
   try {
-    seen = look({ cwd, given, env: env.GITHUB_REPOSITORY, ...(gh ? { gh } : {}) });
+    seen = look({ cwd, given, env: env.GITHUB_REPOSITORY, noRewrite, ...(gh ? { gh } : {}) });
   } catch (e) {
     const detail = String(/** @type {Error} */ (e).message).split('\n')[0];
     print(json ? JSON.stringify({ error: 'git_unreadable', detail }) : `手元の git を読めなかった: ${detail}`);
