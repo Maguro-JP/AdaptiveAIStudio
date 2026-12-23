@@ -4,7 +4,7 @@
  * ツールが読める物を読めずに黙って通すと、その scripts が守っているファイルに書けた（帳簿の B-034）。
  */
 import { realpathSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { join, posix, relative, resolve, sep } from 'node:path';
 import { matcher, minimatch } from './glob.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
@@ -20,6 +20,8 @@ export interface Package {
   workspaces: string[] | undefined;
   /** package.json は在るが、読めない（渡された命令を走らせるだけなら、場所だけを使う）。 */
   blind?: true;
+  /** 同じフォルダに、pnpm の読むファイルがもう 1 つ在る（`package.json と package.yaml`）。pnpm は、`-r`・`--filter`・install では、1 つを読む時と違う方を読む。 */
+  twin?: string;
 }
 
 type Json = Record<string, unknown>;
@@ -430,12 +432,26 @@ async function readFrom<T>(file: string, parse: (text: string) => T): Promise<T 
   }
 }
 
+/** pnpm が、1 つのパッケージを読むときに探す順。 */
+const PNPM_FILES = ['package.json', 'package.json5', 'package.yaml'];
+
 /** `dir` の package.json を、そのツールの読み方で読む。`from` は、package.json に写す物（`cp e.json package.json`）。 */
 export async function readPackage(dir: string, tool: string, from?: string): Promise<Package | Unread | undefined> {
   const read = (file: string, parse: (text: string) => Json): Promise<Package | Unread | undefined> => readFrom(file, (text) => packageOf(dir, parse(text)));
   const json = await read(from ?? join(dir, 'package.json'), tool === 'bun' ? parseLoose : tool === 'node' ? parseNode : parseJson);
-  if (json !== undefined || tool !== 'pnpm') return json;
-  return await read(join(dir, 'package.json5'), parseLoose) ?? read(join(dir, 'package.yaml'), parseYaml);
+  if (tool !== 'pnpm') return json;
+  const json5 = json === undefined ? await read(join(dir, 'package.json5'), parseLoose) : undefined;
+  const got = json ?? json5 ?? await read(join(dir, 'package.yaml'), parseYaml);
+  if (got === undefined || got === 'stopped' || 'unread' in got) return got;
+  // 読んだ物より後ろの名前のファイルも在れば、作業場をまとめて走らせる形では、pnpm はそちらを読む（帳簿の B-059）
+  const first = json !== undefined ? 0 : json5 !== undefined ? 1 : 2;
+  for (const other of PNPM_FILES.slice(first + 1)) {
+    // 「無い」と分かったときだけ、無いと読む。在るかを見られないときは、在るものとして止める側に倒す
+    let there: boolean;
+    try { there = (await stat(join(dir, other))).isFile(); } catch (e) { there = !isAbsent(e); }
+    if (there) return { ...got, twin: `${PNPM_FILES[first]} と ${other}` };
+  }
+  return got;
 }
 
 /**
@@ -472,17 +488,39 @@ function widest(pattern: string): string {
   return at < 0 ? pattern : `${pattern.slice(0, pattern.lastIndexOf('/', at) + 1)}**`;
 }
 
-/** 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。並びが長すぎて照らし切れなければ undefined。 */
-export async function workspaceFolders(root: string, patterns: readonly string[]): Promise<string[] | undefined> {
-  const clean = patterns.map((p) => p.replace(/^(!?)(.+)$/s, (_, not: string, path: string) => not + posix.normalize(path)).replace(/\/+$/, ''));
-  const wanted = clean.filter((p) => !p.startsWith('!')).map(widest);
-  const refused = clean.filter((p) => p.startsWith('!')).map((p) => p.slice(1));
+/** ツールは「並び + /package.json」のファイルを探す。同じ形で照らす（`docs/**` は、docs そのものにも当たる。帳簿の B-058）。 */
+const manifestIn = (folder: string): string => `${folder}/package.json`;
+
+/**
+ * 並びに当たるフォルダ（`node_modules` と `.git` の中は見ない）。並びが長すぎて照らし切れなければ undefined。
+ *
+ * ツールが選ぶ物を、落とさない側に倒す。フォルダを指すリンクは辿る（ツールも辿る。帳簿の B-060）。除外（`!型`）は、ツールが確かに外す形だけを
+ * 使う。yarn は除外を読まない。bun は、型でなく道で書いたフォルダを外さない。名前の途中の `**`（ツールは `*` と読む）、ほかの記号の入った型、
+ * `.` で始まる名前のフォルダは、外さない（npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 で見た動き）。
+ */
+export async function workspaceFolders(root: string, patterns: readonly string[], tool = ''): Promise<string[] | undefined> {
+  // 作業場の外を回って戻る道（`../w/p/*`）は、根からの道に直す
+  const base = `/${root.split(sep).filter((part) => part !== '').join('/')}`;
+  const inside = (path: string): string => {
+    const abs = posix.resolve(base, path);
+    return path.startsWith('..') && abs.startsWith(`${base}/`) ? abs.slice(base.length + 1) : posix.normalize(path);
+  };
+  const clean = patterns.map((p) => p.replace(/^(!?)(.+)$/s, (_, not: string, path: string) => not + inside(path)).replace(/\/+$/, ''));
+  // `!(x)/*` は、除外ではなく「x でない名前」の型
+  const negated = (p: string): boolean => p.startsWith('!') && !p.startsWith('!(');
+  const wanted = clean.filter((p) => !negated(p)).map(widest);
+  const refused = tool === 'yarn' ? [] : clean.filter(negated).map((p) => p.slice(1))
+    .filter((p) => /^[\w@.\-/*]+$/.test(p) && p.split('/').every((part) => part !== '..' && (!part.includes('**') || part === '**')));
   const deepest = wanted.reduce((most, p) => Math.max(most, p.includes('**') ? Infinity : p.split('/').length), 0);
   const length = clean.reduce((sum, p) => sum + p.length, 0);
-  const takes = wanted.map((p) => matcher(p));
-  const drops = refused.map((p) => matcher(p));
+  const takes = wanted.map((p) => matcher(manifestIn(p)));
+  const drops = refused.map((p) => matcher(manifestIn(p)));
+  // bun は、型でなく道で書いたフォルダを、除外に当たっても走らせる
+  const fixed = tool === 'bun' ? wanted.filter((p) => !p.includes('*')).map((p) => matcher(manifestIn(p))) : [];
   let cost = 0;
   const out: string[] = [];
+  // リンクで着いた場所。輪になったリンクを、回り続けない
+  const linked = new Set<string>();
   let level = [root];
   for (let depth = 1, seen = 0; depth <= deepest && level.length > 0; depth += 1) {
     const next: string[] = [];
@@ -490,12 +528,20 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
       let entries;
       try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; } // 読めないフォルダは、ツールも読めない
       for (const e of entries) {
-        if (!e.isDirectory() || e.name === 'node_modules' || e.name === '.git' || (seen += 1) > MAX_FOLDERS) continue;
+        if (e.name === 'node_modules' || e.name === '.git') continue;
         const at = join(dir, e.name);
+        if (e.isSymbolicLink()) {
+          const real = await realpath(at).then(async (to) => ((await stat(to)).isDirectory() ? to : undefined), () => undefined);
+          if (real === undefined || linked.has(real)) continue;
+          linked.add(real);
+        } else if (!e.isDirectory()) continue;
+        if ((seen += 1) > MAX_FOLDERS) continue;
         const rel = relative(root, at).split(sep).join('/');
         next.push(at);
         if ((cost += length * rel.length) > MAX_MATCHING) return undefined;
-        if (takes.some((hits) => hits(rel)) && !drops.some((hits) => hits(rel))) out.push(at);
+        const file = manifestIn(rel);
+        const hidden = rel.split('/').some((part) => part.startsWith('.'));
+        if (takes.some((hits) => hits(file)) && (hidden || fixed.some((hits) => hits(file)) || !drops.some((hits) => hits(file)))) out.push(at);
       }
     }
     level = next;
@@ -521,7 +567,8 @@ export function selectFiltered(all: readonly Package[], filters: readonly string
     if (place !== undefined) {
       const given = resolve(cwd, place);
       const at = given.includes('*') ? given : canonical(given);
-      return all.filter((p) => (at.includes('*') ? minimatch(p.dir, at) : tool === 'bun' ? p.dir === at : within(p.dir, at)));
+      // 型で選ぶ形も、「型 + /package.json」で照らす（`./docs/**` は、docs そのものも選ぶ）
+      return all.filter((p) => (at.includes('*') ? minimatch(manifestIn(p.dir), manifestIn(at.split(sep).join('/'))) : tool === 'bun' ? p.dir === at : within(p.dir, at)));
     }
     const named = (pattern: string): Package[] => all.filter((p) => p.name !== undefined && nameLike(pattern).test(p.name));
     const hits = named(filter);

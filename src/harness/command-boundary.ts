@@ -662,7 +662,7 @@ class Walk {
       if ('unread' in patterns && !every) { this.unreadable(patterns, dir, via); break; }
       const wanted = 'unread' in patterns ? ['**'] : patterns;
       const pkg = await this.packageAt(dir, call, via);
-      folders = await workspaceFolders(dir, wanted);
+      folders = await workspaceFolders(dir, wanted, call.tool);
       if (!folders) break;
       listed = !near || near.dir === dir || folders.includes(near.dir);
       if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: wanted };
@@ -680,6 +680,13 @@ class Walk {
     }
     if (this.gaveUp) return [];
     const inside = near === undefined || near.dir === root.dir ? root : members.find((m) => m.dir === near.dir) ?? near;
+    // pnpm は、作業場をまとめて走らせる形では、同じフォルダの 2 つのファイルのうち、1 つを読む時と違う方を読む。どちらかを決めずに止める
+    const twin = call.tool === 'pnpm' ? [root, inside, ...members].find((pkg) => pkg.twin !== undefined) : undefined;
+    if (twin) {
+      const where = relative(this.realRoot, twin.dir).split(sep).join('/');
+      this.giveUp(`${where === '' ? '作業場の根' : where} に ${twin.twin} の両方が在り、pnpm がどちらの scripts を走らせるかを、決められません`, { via, name: '', dir: '', body: '', ...this.reading });
+      return [];
+    }
     every ||= call.inner !== undefined && [root, inside, ...members].some((pkg) => pkg.blind);
     const chosen = every ? [...new Set([root, inside, ...members])] : call.choose({ root, near: inside, members, cwds, listed });
     return chosen.map((pkg) => ({ ...pkg, member: pkg !== root && listed }));

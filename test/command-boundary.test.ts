@@ -820,6 +820,97 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
     assert.equal((await stopped(['bun run leak', 'bun leak'])).length, 2);
   });
 
+  test('**並びが `docs/**` の形は、docs そのものも作業場のパッケージ（ツールは「並び + /package.json」を探す。帳簿の B-058）**', async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    await mkdir(join(root, 'docs', 'a'), { recursive: true });
+    await writeFile(join(root, 'docs', 'package.json'), JSON.stringify({ name: 'd', scripts: { leak: 'echo x > .env', postinstall: 'echo x > .env' } }));
+    await writeFile(join(root, 'docs', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo ok' } }));
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'docs/**'\n");
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r', workspaces: ['docs/**'] }));
+    const runs = ['pnpm -r run leak', 'pnpm install', 'pnpm --filter d leak', 'npm run leak -ws', 'npm install', 'yarn workspaces run leak', 'bun run --filter "*" leak', 'bun install'];
+    assert.equal((await stopped(runs)).length, runs.length);
+    // `--filter` に道の型を書く形も同じ
+    await writeFile(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - docs\n');
+    assert.equal((await stopped(['pnpm --filter "./docs/**" run leak', 'pnpm --filter "{docs/**}" run leak'])).length, 2);
+    // docs の下だけを選ぶ形と、docs ごと除外する形は止めない
+    assert.deepEqual(await stopped(['pnpm --filter "./docs/*" run leak', 'pnpm --filter a run leak']), []);
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n  - '**'\n  - '!docs/**'\n");
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r', workspaces: ['**', '!docs/**'] }));
+    assert.deepEqual(await stopped(['pnpm -r run leak', 'npm run leak -ws']), []);
+  });
+
+  test('**同じフォルダに pnpm の読むファイルが 2 つ在れば、作業場をまとめて走らせる形は止める（帳簿の B-059）**', async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    await mkdir(join(root, 'p', 'a'), { recursive: true });
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'p/*'\n");
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r', workspaces: ['p/*'] }));
+    await writeFile(join(root, 'p', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo ok', postinstall: 'echo ok' } }));
+    // pnpm は、-r・--filter・install では、package.json でなく package.yaml の scripts を走らせる
+    await writeFile(join(root, 'p', 'a', 'package.yaml'), 'name: a\nscripts:\n  leak: echo x > .env\n  postinstall: echo x > .env\n');
+    const why = await stopped(['pnpm -r run leak', 'pnpm --filter a run leak', 'pnpm install']);
+    assert.equal(why.length, 3);
+    assert.match(why[0]!, /p\/a に package\.json と package\.yaml の両方が在り、pnpm がどちらの scripts を走らせるかを、決められません/);
+    // 1 つのパッケージを読む形（pnpm は package.json を読む）と、package.yaml を読まないツールは止めない
+    assert.deepEqual(await stopped(['cd p/a && pnpm run leak', 'npm run leak -ws', 'yarn workspaces run leak', 'bun run --filter "*" leak']), []);
+    await rm(join(root, 'p', 'a', 'package.json'));
+    await writeFile(join(root, 'p', 'a', 'package.json5'), '{name:"a",scripts:{leak:"echo ok"}}');
+    assert.match((await stopped(['pnpm -r run leak']))[0] ?? '', /package\.json5 と package\.yaml の両方/);
+    await rm(join(root, 'p', 'a', 'package.yaml'));
+    assert.deepEqual(await stopped(['pnpm -r run leak']), []);
+  });
+
+  test('**作業場の並びに当たるフォルダがリンクでも、辿って scripts を読む（帳簿の B-060）**', { skip: process.platform === 'win32' ? 'リンクを作る権限が要る' : false }, async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    await mkdir(join(root, 'real', 'a'), { recursive: true });
+    await mkdir(join(root, 'p'), { recursive: true });
+    await writeFile(join(root, 'real', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo x > .env', postinstall: 'echo x > .env' } }));
+    await symlink('../real/a', join(root, 'p', 'a'));
+    // 輪になったリンクで、回り続けない
+    await symlink('..', join(root, 'p', 'loop'));
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'p/*'\n");
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r', workspaces: ['p/*'] }));
+    const runs = ['pnpm -r run leak', 'pnpm install', 'npm run leak -w a', 'bun install', 'bun run --filter "*" leak'];
+    assert.equal((await stopped(runs)).length, runs.length);
+    await writeFile(join(root, 'pnpm-workspace.yaml'), "packages:\n  - '**'\n");
+    assert.equal((await stopped(['pnpm -r run leak'])).length, 1);
+    // リンクの先が、守っているファイルに書かないなら止めない
+    await writeFile(join(root, 'real', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo ok' } }));
+    assert.deepEqual(await stopped(['pnpm -r run leak', 'npm run leak -w a']), []);
+  });
+
+  test('**並びの除外（`!型`）は、ツールが確かに外す形だけを使う**', async () => {
+    const root = await workspace();
+    const stopped = async (commands: readonly string[]): Promise<string[]> => (await Promise.all(commands.map((c) => reason(guard, root, c)))).filter((why) => why !== undefined);
+    await mkdir(join(root, 'p', 'a'), { recursive: true });
+    await writeFile(join(root, 'p', 'a', 'package.json'), JSON.stringify({ name: 'a', scripts: { leak: 'echo x > .env' } }));
+    const pnpm = async (...patterns: string[]): Promise<string[]> => {
+      await writeFile(join(root, 'pnpm-workspace.yaml'), `packages:\n${patterns.map((p) => `  - '${p}'\n`).join('')}`);
+      return stopped(['pnpm -r run leak']);
+    };
+    const listed = async (command: string, ...patterns: string[]): Promise<string[]> => {
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'r', version: '1.0.0', private: true, workspaces: patterns }));
+      return stopped([command]);
+    };
+    // pnpm が外さない形: 「x でない名前」の型、名前の途中の `**`（`*` と読む）、根の外を回って戻る道
+    for (const patterns of [['!(x)/*'], ['p/*', '!p**'], ['p/*', '!**a'], [`../${basename(root)}/p/*`]]) assert.equal((await pnpm(...patterns)).length, 1, patterns.join(' '));
+    // pnpm と npm が外す形は、読まない
+    for (const patterns of [['p/*', '!p/a'], ['p/*', '!p/a*'], ['p/*', '!**/a'], ['p/*', '!p/**'], ['p/a', '!p/a']]) {
+      assert.deepEqual(await pnpm(...patterns), [], patterns.join(' '));
+      assert.deepEqual(await listed('npm run leak -ws', ...patterns), [], patterns.join(' '));
+    }
+    // yarn は除外を読まない。bun は、型でなく道で書いたフォルダを外さない
+    assert.equal((await listed('yarn workspaces run leak', 'p/*', '!p/a')).length, 1);
+    assert.equal((await listed('bun run --filter "*" leak', 'p/a', '!p/a')).length, 1);
+    assert.deepEqual(await listed('bun run --filter "*" leak', 'p/*', '!p/a'), []);
+    // `.` で始まる名前のフォルダは、除外に当たっても読む
+    await mkdir(join(root, 'p', '.h'), { recursive: true });
+    await writeFile(join(root, 'p', '.h', 'package.json'), JSON.stringify({ name: 'h', scripts: { leak: 'echo x > .env' } }));
+    assert.equal((await pnpm('p/.h', '!p/*')).length, 1);
+  });
+
   test('**workspaces の書いていない所でも、bun の `--filter` は、下のフォルダの scripts を走らせる**', async () => {
     const root = await workspace();
     await mkdir(join(root, 'p', 'a', 'q'), { recursive: true });
