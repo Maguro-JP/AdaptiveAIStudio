@@ -3,9 +3,9 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-23 09:44（日本時間）
-ts: 1797986673
-left: 2
+at: 2026-12-23 10:21（日本時間）
+ts: 1797988874
+left: 1
 taken_by: 
 taken_at: 
 ---
@@ -21,18 +21,18 @@ taken_at:
 - 済んだこと: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 次の一手: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 場所: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
-- 控えを書いた時刻: 2026-12-23 09:44（日本時間）
+- 控えを書いた時刻: 2026-12-23 10:13（日本時間）
 
 ## リポジトリ
 - ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: 3a71a07
-- push していないコミット: 8
+- 先頭のコミット: 943447c
+- push していないコミット: 0
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
 - 未実装の指示: 0 件
 - 直していないバグ: 8 件（重い 3、軽い 5）
-- この 7 日にフックに差し戻された数: 45（done_check.py 21、pr_gate.py 8、background_first.py 5、terms_check.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2、defer_gate.py 1）
+- この 7 日にフックに差し戻された数: 54（done_check.py 25、pr_gate.py 9、background_first.py 7、terms_check.py 3、agent_budget.py 2、ci_gate.py 2、ci_merge_gate.py 2、push_msg_gate.py 2）
 
 ## main に入っていない作業のブランチ
 - 34 本、合計 14350 コミット（main と比べた。新しい順）
