@@ -292,6 +292,13 @@ export class IdeaService {
         // 出した札の一覧に無ければ戻す（残したあとで古くなって落ちた札を、やめた直後に戻せるように）
         if (!state.recent.some((c) => c.id === id)) state.recent = [...state.recent, card].slice(-MAX_RECENT);
       }
+      // 筋の札は、出した札とは別の写し。星を揃えないと、筋の表示が古いままになり、一覧から落ちたあとに筋の写しの星を読んで、
+      // 重みをもう一度割っていた（B-067）。残した札の一覧を正として、同じ id の写しを全部揃える
+      for (const copy of [...state.recent, ...state.threads.flatMap((t) => t.steps)]) {
+        if (copy.id !== id) continue;
+        if (star) copy.starred = true;
+        else delete copy.starred;
+      }
       await this.#save();
     }
     const weights = card.terms.filter(([pool]) => !IGNORED_POOLS.has(pool))

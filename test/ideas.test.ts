@@ -382,6 +382,31 @@ describe('残す（星）と語の重み', () => {
     }
   });
 
+  test('筋に育てた札を残す・やめると、筋の写しの星も揃い、一覧から落ちたあとにもう一度やめても重みは 1 回分しか動かない（B-067）', async () => {
+    const { dir, ideas } = await fresh();
+    const { thread, cards } = await ideas.plant('棚卸し', { seed: 7 });
+    const id = cards[0]!.id;
+    const stars = async (from: IdeaService): Promise<boolean[]> => (await from.threads())[0]!.steps.map((c) => c.starred);
+    // 残してから育てて、やめる
+    await ideas.rate(id, 1);
+    await ideas.grow(thread.id, id, { seed: 8 });
+    assert.deepEqual(await stars(ideas), [true]);
+    await ideas.rate(id, 0);
+    assert.deepEqual(await stars(ideas), [false], 'やめたのに、筋の札に星が残った');
+    // 筋に在る札を、あとから残す・やめる（同じ蔵のまま・開き直して別々の写しになったあと）。2 度続けても 1 回分
+    for (const now of [ideas, new IdeaService(dir)]) {
+      for (const [value, weight] of [[1, STAR_FACTOR], [1, STAR_FACTOR], [0, 1], [0, 1]] as const) {
+        const { weights } = await now.rate(id, value);
+        assert.ok(weights.length > 0 && weights.every((w) => w.weight === weight), JSON.stringify(weights));
+        assert.deepEqual(await stars(now), [value === 1], `rate(${value}) のあとの筋の星`);
+      }
+    }
+    // 出した札の一覧から落ちて、筋の写しだけになっても、やめた札のまま
+    for (let shown = 0; shown < MAX_RECENT; shown += MAX_COUNT) await ideas.receive({ count: MAX_COUNT, seed: shown });
+    assert.equal((await ideas.cards([id]))[0]!.starred, false);
+    assert.ok((await ideas.rate(id, 0)).weights.every((w) => w.weight === 1), 'もう一度やめると、重みが二重に割られた');
+  });
+
   test('重みは上限（5）で止まる', async () => {
     const { dir, ideas } = await fresh();
     for (let seed = 1; seed <= 60; seed += 1) {
