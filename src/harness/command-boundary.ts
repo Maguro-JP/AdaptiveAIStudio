@@ -13,6 +13,7 @@ import {
   COMMAND_HOME, globMatcher, hasGlob, hasHome, isDynamic, readShell, spelled, withHome,
   type AmpersandKind, type Node, type Part, type Script, type ShellKind,
 } from './shell-words.ts';
+import { isAbsent } from './put-back.ts';
 import { UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
@@ -376,7 +377,8 @@ class Walk {
   private async exists(path: string | undefined, w: World, folder?: boolean): Promise<Outcome> {
     const at = path === undefined || hasGlob(path) ? undefined : this.moved(w, path);
     if (at === undefined) return 'either';
-    const s = await stat(at).catch(() => undefined);
+    const s = await stat(at).catch((e: unknown) => (isAbsent(e) ? undefined : 'unreadable' as const));
+    if (s === 'unreadable') return 'either';
     if (s) return folder === undefined || (folder ? s.isDirectory() : s.isFile());
     return this.makes(at) || (folder !== true && this.wrote) ? 'likely' : false;
   }
