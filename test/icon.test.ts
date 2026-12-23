@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error 型の無い .mjs
@@ -13,11 +13,18 @@ import { cleanup, tempDir } from './tmp.ts';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const at = (rel: string) => join(root, rel);
 
-test('置いてある ico は installer/icon の PNG を詰めたものと同じ', () => {
+/**
+ * installer は bundle に入らない（作業場にしか無い）。在るかで決めず、bundle であること（一つ上に `.portable`）か、
+ * git の clone でないことで決める（在るかで決めると、消したとき黙って飛ぶ）。
+ */
+const inBundle = existsSync(join(root, '..', '.portable')) || !existsSync(join(root, '.git'));
+const sourceOnly = inBundle ? { skip: 'installer は作業場にしか無いので、bundle では確かめられません' } : {};
+
+test('置いてある ico は installer/icon の PNG を詰めたものと同じ', sourceOnly, () => {
   assert.deepEqual(readFileSync(at('installer/AdaptiveAIStudio.ico')), build(root));
 });
 
-test('ico の大きさはどれも PNG で、書かれた大きさと中身の大きさが合う', () => {
+test('ico の大きさはどれも PNG で、書かれた大きさと中身の大きさが合う', sourceOnly, () => {
   const b = readFileSync(at('installer/AdaptiveAIStudio.ico'));
   assert.equal(b.readUInt16LE(4), SIZES.length);
   SIZES.forEach((size: number, k: number) => {
@@ -28,7 +35,7 @@ test('ico の大きさはどれも PNG で、書かれた大きさと中身の�
   });
 });
 
-test('画面と setup.exe が同じ絵柄を指している', () => {
+test('画面と setup.exe が同じ絵柄を指している', sourceOnly, () => {
   assert.match(readFileSync(at('src/ui/web/index.html'), 'utf8'), /<link rel="icon"[^>]*href="icon\.png"/);
   assert.deepEqual(readFileSync(at('src/ui/web/icon.png')), readFileSync(at('installer/icon/256.png')));
   const nsi = readFileSync(at('installer/AdaptiveAIStudio.nsi'), 'utf8');
@@ -136,11 +143,11 @@ function hasMakensis(): boolean {
   try { execFileSync('makensis', ['-VERSION'], { stdio: 'ignore' }); return true; } catch { return false; }
 }
 
-test('MUI_ICON と MUI_UNICON は ${APP}.ico を指し、最初の MUI のページより前にある', () => {
+test('MUI_ICON と MUI_UNICON は ${APP}.ico を指し、最初の MUI のページより前にある', sourceOnly, () => {
   assertIconBeforePages(readNsi());
 });
 
-test('ショートカットとコントロールパネルの表示は、入れた ${APP}.ico を指す', () => {
+test('ショートカットとコントロールパネルの表示は、入れた ${APP}.ico を指す', sourceOnly, () => {
   const nsi = readNsi();
   assert.match(nsi, /^\s*File "\$\{APP\}\.ico"\s*$/m);
   assert.match(nsi, /CreateShortcut "\$SMPROGRAMS\\\$\{APP\}\\\$\{APP\}\.lnk" .* "\$INSTDIR\\\$\{APP\}\.ico"/);
@@ -149,7 +156,7 @@ test('ショートカットとコントロールパネルの表示は、入れ�
   assert.match(nsi, /CreateShortcut "\$SMPROGRAMS\\\$\{APP\}\\[^"]+\.lnk" "\$INSTDIR\\Uninstall\.exe"\s*$/m);
 });
 
-test('組んだ setup.exe と Uninstall.exe のアイコンは installer/AdaptiveAIStudio.ico と同じ（makensis がある所で組む）', async (t) => {
+test('組んだ setup.exe と Uninstall.exe のアイコンは installer/AdaptiveAIStudio.ico と同じ（makensis がある所で組む）', sourceOnly, async (t) => {
   // makensis の無い所では、順番の確かめで通る。ある所では release.yml と同じ形で組み、中のアイコンを比べる
   assertIconBeforePages(readNsi());
   if (!hasMakensis()) {
