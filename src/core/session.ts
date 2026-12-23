@@ -193,7 +193,7 @@ export type SessionEvent =
   | { type: 'toolEnd'; name: string; ok: boolean; summary: string }
   | { type: 'fallback'; from: string; to: string; reason: string }
   | { type: 'recalled'; text: string }
-  | { type: 'finished'; reason: string; detail?: string }
+  | { type: 'finished'; reason: string; detail?: string; /** 利用者が断った命令をもう一度求めて、打ち切った回（`src/agent/loop.ts`）。 */ denied?: boolean }
   /** 作業前の状態。今回の失敗と、前からの失敗を切り分けるために要る。 */
   | {
       type: 'baseline'; command: string; passed: boolean;
@@ -223,6 +223,11 @@ export type SessionEvent =
    */
   | {
       type: 'settled'; reason: string; verified: boolean; seconds: number; detail?: string;
+      /**
+       * 利用者が断った命令をもう一度求めて、打ち切った回。終わり方は `noProgress` だが、やり残しには入れない（見回りが自分から続けると、
+       * 続きの回は断った覚えを持たないので、同じ命令の許可をまた聞く）。
+       */
+      denied?: boolean;
       checked: 'passed' | 'failed' | 'preexisting' | 'unsure' | 'notRun';
       /**
        * 訊かれただけの回か。
@@ -1900,6 +1905,7 @@ export class Session {
     };
 
     let finishedReason: string | undefined;
+    let finishedDenied = false;
     let answerChars = 0;
     /** 答えたモデル。途中で切り替わったら、その先を覚える。 */
     // `network` は中へ渡すだけなので、答えるのは中の先頭のモデル（速さの記録も中のモデルに付ける）
@@ -2126,7 +2132,8 @@ export class Session {
               break;
             case 'finished':
               finishedReason = ev.reason;
-              yield { type: 'finished', reason: ev.reason, detail: ev.detail };
+              finishedDenied = ev.denied === true;
+              yield { type: 'finished', reason: ev.reason, detail: ev.detail, ...(finishedDenied ? { denied: true } : {}) };
               break;
           }
         }
@@ -2443,6 +2450,7 @@ export class Session {
         reason: ac.signal.aborted ? 'aborted' : (finishedReason ?? 'failed'),
         verified: checked === 'passed',
         checked,
+        ...(finishedDenied && !ac.signal.aborted ? { denied: true } : {}),
         ...(chat ? { chat: true } : {}),
         seconds: (Date.now() - started) / 1000,
         ...speedOf(modelUsed, answerChars, (Date.now() - measuredFrom) / 1000),

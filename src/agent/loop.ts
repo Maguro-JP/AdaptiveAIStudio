@@ -33,7 +33,14 @@ export type AgentEvent =
   | { type: 'notice'; text: string }
   /** 同じモデルにやり直した。黙ってやり直すと、落ちるまでの秒数の内訳が追えない。 */
   | { type: 'retry'; attempt: number; modelId: string; elapsedMs: number }
-  | { type: 'finished'; reason: 'completed' | 'maxTurns' | 'noProgress' | 'aborted' | 'failed'; detail?: string };
+  | {
+      type: 'finished'; reason: 'completed' | 'maxTurns' | 'noProgress' | 'aborted' | 'failed'; detail?: string;
+      /**
+       * 利用者が断った命令をもう一度求めたので、打ち切った回。呼ぶ側は、この回の続きを自分から始めない（続きの回は断った覚えを持たないので、
+       * 同じ命令の許可を、利用者にまた聞くことになる）。
+       */
+      denied?: true;
+    };
 
 export interface AgentOptions {
   candidates: string[];
@@ -514,7 +521,7 @@ export class Agent {
           yield { type: 'toolEnd', call, result: `ERROR: 利用者が断った命令です: ${command}`, isError: true };
           // 断られて打ち切っただけで、モデルは終わったと言っていない。completed で返すと、呼ぶ側（やり残し・段取り・スマホの頼み・画面）が
           // 済んだと扱い、打ち切った理由も画面に出なかった
-          yield { type: 'finished', reason: 'noProgress', detail: `利用者が断った命令（${command}）をもう一度求めたので、ここで終えます。` };
+          yield { type: 'finished', reason: 'noProgress', detail: `利用者が断った命令（${command}）をもう一度求めたので、ここで終えます。`, denied: true };
           return;
         } else {
           // ツールが投げても、結果の無い呼び出しを残さない（残すと、以後の依頼を相手が 400 で断る）

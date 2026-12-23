@@ -1008,7 +1008,7 @@ export class UiServer {
     // 先に席を取る（読み込みの間に同じ会話への二つ目が来ても、横で二つ走らせない）。
     this.#side.set(conversationId, run);
     this.broadcast({ type: 'busy', busy: true, conversationId });
-    let settled: { reason: string; verified: boolean; checked: string } | undefined;
+    let settled: { reason: string; verified: boolean; checked: string; denied?: boolean } | undefined;
     let didSomething = false;
     try {
       const past = await this.#conversations.load(conversationId, { tailBytes: UiServer.RESTORE_TAIL }).catch((e: unknown) => {
@@ -1028,7 +1028,7 @@ export class UiServer {
         this.broadcast({ type: 'session', event: { type: 'settled', reason: 'aborted', verified: false, checked: 'notRun', seconds: 0, detail: '始める前に止めました' }, conversationId });
       } else for await (const event of session.send(full.text, { said: text, conversation: conv, images: full.images })) {
         if (event.type === 'settled') {
-          settled = { reason: event.reason, verified: event.verified, checked: event.checked };
+          settled = { reason: event.reason, verified: event.verified, checked: event.checked, ...(event.denied ? { denied: true } : {}) };
           if (event.model) this.#lastAnswered = event.model;
         }
         if (event.type === 'toolEnd' && event.ok) didSomething = true;
@@ -4921,7 +4921,7 @@ export class UiServer {
     if (resuming && conversationId && resumedRequest) this.#requests?.resumed(resumedRequest, conversationId);
     this.broadcast({ type: 'busy', busy: true, conversationId });
     // どう終わったか。**終わり方を見て、やり残しを控える。**
-    let settled: { reason: string; verified: boolean; checked: string } | undefined;
+    let settled: { reason: string; verified: boolean; checked: string; denied?: boolean } | undefined;
     // 道具が実際に動いたか。**一段の合否は、言葉ではなくここで見る。**
     // 「では、このあと直します」と言っただけの回を「済んだ」と数えていた。
     let didSomething = false;
@@ -4932,7 +4932,7 @@ export class UiServer {
     try {
       for await (const event of session.send(text, opts)) {
         if (event.type === 'settled') {
-          settled = { reason: event.reason, verified: event.verified, checked: event.checked };
+          settled = { reason: event.reason, verified: event.verified, checked: event.checked, ...(event.denied ? { denied: true } : {}) };
           if (event.model) this.#lastAnswered = event.model;
         }
         if (event.type === 'toolEnd' && event.ok) didSomething = true;
@@ -5347,7 +5347,7 @@ export class UiServer {
    * 覚えるのはこちらの仕事。
    */
   async #recordUnfinished(
-    text: string, settled: { reason: string; verified: boolean; checked: string } | undefined,
+    text: string, settled: { reason: string; verified: boolean; checked: string; denied?: boolean } | undefined,
     resuming?: string, didSomething = true,
     /**
      * `beside` は横で走らせた会話の分。段取り（本体の一段）には触らず、この会話のやり残しとして記録する。
@@ -5390,6 +5390,21 @@ export class UiServer {
           this.#resuming = undefined;
           await this.#settleGoals();
           this.broadcast({ type: 'log', level: 'info', text: '止めた頼みなので、やり残しの続きはやめました（PC の画面の「戻す」で戻せます）' });
+          this.broadcast({ type: 'unfinished' });
+        }
+        return;
+      }
+      /*
+       * 利用者が断った命令をもう一度求めて打ち切った回（`denied`）も、やり残しにしない。やり残しに書くと、見回りが自分から続け、続きの回は
+       * 断った覚えを持たないので、同じ命令の許可を、利用者にまた聞く（諦めるまでに 3 回）。続きとして走らせていた回なら、そのやり残しもやめる。
+       * 打ち切った訳は、会話に出ている（終わり方は noProgress で、その detail）。続けたいときは、利用者が頼み直す
+       */
+      if (settled?.denied) {
+        if (resuming) {
+          await this.#unfinished.cancel(resuming, { byUser: true });
+          this.#resuming = undefined;
+          await this.#settleGoals();
+          this.broadcast({ type: 'log', level: 'info', text: '断った命令をもう一度求めたので、やり残しの続きはやめました（PC の画面の「戻す」で戻せます）' });
           this.broadcast({ type: 'unfinished' });
         }
         return;
