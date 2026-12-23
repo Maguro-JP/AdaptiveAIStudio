@@ -167,6 +167,7 @@
 - squash マージのあとの作業ブランチは、main を取り込まずに、origin/main の上に載せ直す
 - 命令（run_command）の書き込み先は、動いている OS の殻の読み方で読む
 - package.json の scripts の本文も、命令として読んで照らす
+- 守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14538,7 +14539,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 
 - 決めたこと: 作業場の外へ書かせない規則（workspace-boundary）は、run_command の命令も見る。命令は、正規表現で引用符を消して読まず、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で 1 字ずつ読む（`src/harness/shell-words.ts`）。読むのは、リダイレクトと、ファイルを書く基本の命令（tee・cp・mv・rm・ln・touch・mkdir・sed -i・dd など）と、行き先を書いた git まで。道は cd で移った先から読み、中身を書く道はリンクを辿った先で、名前を変える・消す道はリンクそのもので決める。成否の分からない命令は成功と見て、調べる命令（grep など）は成功と失敗の両方を追う
 - 理由: 規則が引数の path しか見ていなかったので、`echo x > ../out.txt` が作業場の外へ書けた（帳簿の B-033）。正規表現の読み方のままの最初の直しは、`\"` の入った普通の命令を止め、引用符を挟んだ行き先を通した。止めてはいけない形を止めると、利用者の作業が進まない
-- 読まない物（分からない形は拾わない。2026-10-11 の決まりのまま）: ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、同じ命令の中で作ったリンクの先。実行の前の承認で見る。確かめ役が見つけて残っている形は、帳簿の B-041〜B-045
+- 読まない物（分からない形は拾わない。2026-10-11 の決まりのまま）: ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、`"$(…)"` の中、同じ命令の中で作ったリンクの先。実行の前の承認で見る。確かめ役が見つけて残っている形は、帳簿の B-041〜B-045（このうち `"$(…)"` の中は、同じ日の「守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む」で、読む形に置き換え済み）
 - 選ばなかった案: sh の命令を cmd の読み方でも読む（止めてはいけない形を止める）／読めない命令は全部止める（普通の作業が進まない）
 - 確かめ: 担当と別のエージェントが、実際の `/bin/sh`（dash と bash）に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い問題 0 件・軽い 8 件）。よく打つ命令 9 個を止めず、行き先だけが外の 8 個を止めることを、試験に足した（止める側は、規則が命令を見ない頃には全部通っていた）
 - 触る場所: `src/harness/shell-words.ts`、`src/harness/command-boundary.ts`、`src/harness/command-writes.ts`、`src/agent/tools/paths.ts`（landing）、`src/harness/builtin-rules.ts`（workspaceBoundary）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
@@ -14554,3 +14555,14 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: scripts を走らせる命令を全部止める（`npm test` も走らせられない）／scripts は読まずに承認に任せる（承認の文に本文が出ないので、利用者が気づけない）
 - 触る場所: `src/harness/package-calls.ts`、`src/harness/package-options.ts`、`src/harness/package-manifest.ts`、`src/harness/package-scripts.ts`、`src/harness/command-boundary.ts`（scriptRuns）、`src/harness/builtin-rules.ts`（protectedPaths）、`test/command-boundary.test.ts`、`docs/HARNESS.md`
 - 確かめていないこと: Windows の実機。守っているファイルの決まりそのものの読み方には、語の途中の引用符と括弧の中を見落とす抜けが残っている（帳簿の B-040。直しの途中）
+
+## 2026-12-23 守っているファイルの決まりも、run_command に渡したコマンドを、殻の読み方で読む
+
+- 決めたこと: 守っているファイルの決まり（protected-paths）は、コマンドと、それが走らせる package.json の scripts の本文を、作業場の外の決まりと同じ読み方（`src/harness/shell-words.ts`・`src/harness/command-boundary.ts`）で読み、書いてある綴りと、実際に書かれる場所（`cd` で移った先、リンクを辿った先）の両方を、守る型と照らす。在るフォルダへ写す形（`cp backup/.env .`）は、元の名前を付けた行き先でも照らす
+- ヒアドキュメントの本文: 同じコマンドの中に、文を走らせうるコマンド（sh・npm・node など）が在るときだけ、コマンドとして読む。文書を書くだけの `cat > notes.md <<EOF` は止めない
+- `"$(…)"` の中のコマンド: その場で走るので、引用符の外と同じに読む（作業場の外の決まりも同じ。同じ日の「読まない」を置き換える）
+- 理由: 正規表現で分けて読んでいたので、語の途中の引用符（`echo x > ."e"nv`）、括弧の中（`(echo a > .env)`）、`git archive -o .env HEAD` を見落とし、守っているファイルに書けた（帳簿の B-040）
+- 選ばなかった案: ヒアドキュメントの本文を、いつもコマンドとして読む（前の動き。文書や試験を書くだけのコマンドを止める）／いつも読まない（`sh <<EOF` や、書いたスクリプトを走らせる形を通す）
+- 確かめ: 担当と別の役が、実際の dash と bash に流した結果と、判定を突き合わせた（報告の写し: 2 回目の確かめで、重い 1 件と軽い 7 件。重い 1 件は `"$(…)"` の中で、直して試験に足した。軽い物は、帳簿の B-050 と B-051）
+- 触る場所: `src/harness/builtin-rules.ts`（protectedPaths）、`src/harness/command-boundary.ts`（commandWrites）、`src/harness/shell-words.ts`、`src/harness/command-writes.ts`、`test/command-boundary.test.ts`、`docs/HARNESS.md`
+- 確かめていないこと: Windows の実機の cmd.exe、macOS、`/bin/sh` が bash の機械

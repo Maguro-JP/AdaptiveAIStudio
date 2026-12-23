@@ -512,16 +512,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-040 守っているファイルの決まり（protected-paths）が、語の途中の引用符と括弧の中の書き込みを見落とし、命令を通すと .env に書ける
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:06
 - 知った所: long-dev 2026-12-23（B-033 の担当の報告と、親の再現）
 - Issue: #286
 - 症状: 命令を正規表現で分けて読んでいるため（commandWriteTargets）。作業場の外の決まり（workspace-boundary）は、殻の読み方で 1 字ずつ読む形に直してある（B-033）。git archive -o .env のように、外の決まりだけが読む行き先も、守っているファイルの決まりは読まない
 - 再現の手順: 作業場で、規則 protectedPaths(['**/.env']) に run_command の命令を渡す。echo x > ."e"nv ／ echo x > "."env ／ echo x > "sub"/../.env ／ (echo a > .env) ／ true && (echo a > .env) ／ cp a ."e"nv は allow になり、同じ命令を /bin/sh で走らせると .env が書かれる。echo x > .env と echo x > '.env' は deny。package.json の scripts の本文に同じ形を書いた npm run x も allow
-- 直したコミット:
+- 直したコミット: f1daf89
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-23 13:36
 - 担当: B-040（Workflow、opus）（2026-12-23 12:08）
+- 根拠: node scripts/run-tests.mjs command boundary harness guard protected mcp janitor cleanup shell phone tools setup perf lenient wording publishing docs は tests 664・pass 664・fail 0（2026-12-23、親が実行）。足した試験は、直す前のコードで落ちる。確かめ役の報告の写し: 帳簿の症状の 8 個は、直したあとは全部止まり、.env は変わらない。残った軽い物は、別の節に書いた
 
 ## B-041 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
 - 重さ: 軽い
@@ -632,3 +633,27 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日:
 - 担当: B-049（Workflow、opus）（2026-12-23 13:21）
+
+## B-050 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:36
+- 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
+- Issue: #297
+- 症状: 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
+- 再現の手順: どれも守っているファイルが変わるのに通る（確かめ役が実際の dash と bash で再現）: /bin/sh が dash のときの [[ a > .env ]] && echo y ／ npm test; cd nope; cp backup/.env .（無いフォルダへの cd が失敗して、元の場所で写す）／ cat > t.md <<E（本文 rm .env）のあとに cat t.md > r; chmod +x r; ./r ／ awk '{ print "a;b" > ".env" }' a ／ cp -rT backup . ・ cp backup/.env "$PWD" ・ git checkout -- ':(top).env' ／ mv keys k2 ・ rm -r keys（守っているファイルの入ったフォルダごと）／ git config a.b c（.git/config）／ 同じコマンドの cat > package.json <<E で書いた scripts ／ bash の rm .{env,zz} と $'\x2eenv' ／ cmd の ren .env z ・ cmd /c "echo x > .env"
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-051 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-23 13:36
+- 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
+- Issue: #298
+- 症状: 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
+- 再現の手順: cp n0 n1 … n2999 out（out は在るフォルダ。名前は無いもの）を規則に渡すと、守っているファイルの決まりが 5 ミリ秒から 1,527 ミリ秒、作業場の外の決まりが 4 ミリ秒から 655 ミリ秒になる（確かめ役の計測）
+- 直したコミット:
+- 修正版:
+- 直した日:
