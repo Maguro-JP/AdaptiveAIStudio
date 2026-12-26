@@ -549,7 +549,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-042 作業場の外の決まりが、同じ命令の中でリンクを消す・置き換えたあとの書き込みを、リンクの先への書き込みと読んで止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 対象外
 - 見つけた日: 2026-12-23 12:06
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #288
@@ -558,6 +558,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 根拠: 2026-12-26、親が決めた: 止めたままにする（直さない物にした）。通すには、同じ命令の前の方でリンクを消す・置き換える命令が成功したと決めることになり、消せなかったとき（権限・`;` で繋いだ形）は、後ろの書き込みが外に出る。外を指すリンクを消してから同じ名前に書く形は、稀。同じ命令の中で作ったリンクは、リンクの先でも照らす形にした（B-091）が、前から在る様子で読んだ道も照らし続けるので、この件の形は、今も止まる（docs/DECISIONS.md の 2026-12-26「同じ命令の中で作ったリンクは…」）
 
 ## B-043 作業場の外の決まりが、git config a.b c --global を止める（止めすぎ）
 - 重さ: 軽い
@@ -1199,3 +1200,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-26 12:16
 - 担当: 親（B-090。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:24）
 - 根拠: 親が実行: test/git-env-and-runs.test.ts の「git が殻で走らせる命令」4 本が通過し、直しを外すと 3 本落ちる。本物の git 2.43.0 で、rebase --exec・bisect run・-c alias.x=!…・clone/fetch/ls-remote の --upload-pack・difftool -x・GIT_EDITOR・GIT_SEQUENCE_EDITOR・GIT_EXTERNAL_DIFF・GIT_SSH_COMMAND・GIT_CONFIG_COUNT が命令を走らせるのを見た。grep -O・GIT_PAGER・EDITOR・VISUAL・filter-branch の filter は、端末の無いここでは走らなかった（読む側に倒してある）
+
+## B-091 作業場の外の決まりと守っているファイルの決まりが、同じ命令の中で作ったリンクを通した書き込みを読まず、外や .env・.git/hooks に書ける（ln -s ../out l && echo x > l/f）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 12:19
+- 知った所: long-dev 2026-12-26（B-042 を調べる途中で、親が規則に直接訊いた）
+- Issue: #342
+- 症状: 作業場の外の決まりと守っているファイルの決まりが、同じ命令の中で作ったリンクを通した書き込みを読まず、外や .env・.git/hooks に書ける（ln -s ../out l && echo x > l/f）
+- 再現の手順: 次のどれも、既定の決まりの全部が通す。ln -s ../out l && echo x > l/f（外の ../out/f に書く）、ln -s /etc l; touch l/x、ln -s .git/hooks h && cp evil h/pre-commit（hook を書く）、ln -s .env e && echo A=2 > e（.env を上書きする）。本物の sh で、3 つの形が書くのを見た（親が一時の場所で再現）。docs/HARNESS.md には「同じ命令の中で作ったリンクの先は読まない」と書いてある
+- 直したコミット: 65cafdf
+- 修正版:
+- 直した日: 2026-12-26 12:27
+- 担当: 親（B-091。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:19）
+- 根拠: 親が実行: test/command-links.test.ts の 4 本が通過し、直しを外すと 3 本落ちる（ln -s・ハードリンク・重ねたリンク・移った先・名前を変えたリンク・前から在るリンクを動かす形）。本物の sh で、ln -s ../out l && echo x > l/f、ln -s .git/hooks h && cp evil h/pre-commit、ln -s .env e && echo A=2 > e が、外・hook・.env に書くのを見た。関係する試験 586 本が通過
