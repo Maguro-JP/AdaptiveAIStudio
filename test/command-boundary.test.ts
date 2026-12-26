@@ -605,6 +605,18 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     await scripts(root, echoes('xa xb y'));
     await ran(root, { 'pnpm run "/^x/"': 'xa / xb', 'pnpm run "/(/"': '', 'pnpm run "/^x/i"': '', 'pnpm run xa': 'xa' });
   });
+
+  // 重い正規表現と長い名前では、照合が何秒も返らず、その間、判定が固まっていた（帳簿の B-046）
+  test('pnpm の `/…/` の照合が返らない正規表現は、上限の時間で打ち切って、全部の scripts を読む（守っているファイルに書く物が在れば、止める）', async () => {
+    const root = await workspace();
+    const heavy = `${'a'.repeat(32)}!`;
+    await scripts(root, { [heavy]: 'echo heavy', y: 'echo y' });
+    const from = performance.now();
+    await ran(root, { 'pnpm run "/^(a+)+$/"': 'heavy / y' });
+    await scripts(root, { [heavy]: 'echo BAD=1 > .env' });
+    await judged(root, true, ['pnpm run "/^(a+)+$/"']);
+    assert.ok(performance.now() - from < 5000, `${Math.round(performance.now() - from)} ミリ秒かかった`);
+  });
 });
 
 describe('作業の途中でよく打つ命令と、外や守っているファイルへ書く命令', () => {

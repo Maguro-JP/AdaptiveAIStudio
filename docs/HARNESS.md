@@ -95,6 +95,8 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
   ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
   止めるのは、scripts を走らせる命令だけで、`pnpm ls`・`bun --version`・`pnpm -r exec tsc` と、そのファイルに綴りの無い名前（`bun tsc`）は通す
   （正規表現で選ぶ `pnpm /x/` と、UTF-8 でない中身は、綴りを探せないので止める）
+- 命令に書かれた正規表現（`pnpm run "/…/"`）と、`*` の型（scripts の名前、`--filter` の名前）は、時間の上限（100 ミリ秒）つきで名前に当てる。
+  重い正規表現と長い名前で照合が返らないときは、全部の名前を当たった側に倒して読む（`src/harness/bounded-match.ts`）
 - `node --run` は、厳しい JSON でない package.json も読んで走らせるので、JSON として読めない物と、同じ名前の重なる物は、訳を言って止める
 - npm・yarn・pnpm の package.json が JSON として読めないときは、ツールもそこで止まるので、通す
 - 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える、作業場の並びが長すぎるか、

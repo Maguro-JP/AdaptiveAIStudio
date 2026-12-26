@@ -3,6 +3,8 @@
  *
  * どの命令がどの scripts を走らせるかは `package-calls.ts`。命令がパッケージのツールのときだけ要るので、起動では読まない。
  */
+import { matchingNames } from './bounded-match.ts';
+
 export { readScripts } from './package-manifest.ts';
 
 /** 名前を指して走らせると、その前と後ろに走るもの。 */
@@ -14,13 +16,13 @@ export const TEST_WORDS: ReadonlySet<string> = new Set(['test', 't', 'tst']);
 
 /**
  * 走る命令の名前。形（npm-run-all・concurrently の `lint:*`・`build:**`、pnpm の `/^lint:.*$/`）なら、当たる名前を全部。
- * `*` は `:` も越えて当てる（ツールより多めに読む側に倒す）。読めない正規表現なら全部の名前を読む
+ * `*` は `:` も越えて当てる（ツールより多めに読む側に倒す）。読めない正規表現なら全部の名前を読む。
+ * 照合が時間の上限までに返らない正規表現でも、全部の名前を読む（`bounded-match.ts`）
  */
 export function matchingScripts(pattern: string, names: string[]): string[] {
   if (pattern.length > 2 && pattern.startsWith('/') && pattern.endsWith('/')) {
     try {
-      const re = new RegExp(pattern.slice(1, -1));
-      return names.filter((n) => re.test(n));
+      return matchingNames(new RegExp(pattern.slice(1, -1)), names);
     } catch {
       return names;
     }
@@ -30,7 +32,7 @@ export function matchingScripts(pattern: string, names: string[]): string[] {
   // `*`・`?` のほかの形（`{a,b}`・`[ab]`・`!(fix)`）は、その前までが同じ名前を全部読む（多めに読む）
   if (/[[\]{}()!@+|]/.test(pattern)) return names.filter((n) => n.startsWith(pattern.slice(0, special)));
   const re = new RegExp(`^${[...pattern].map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.^$\\/]/g, '\\$&'))).join('')}$`);
-  return names.filter((n) => re.test(n));
+  return matchingNames(re, names);
 }
 
 /** node の、次の語を値として取る選択肢。 */

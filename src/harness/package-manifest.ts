@@ -8,6 +8,7 @@ import { readdir, realpath, stat } from 'node:fs/promises';
 import { join, posix, relative, resolve, sep } from 'node:path';
 import { matcher, minimatch } from './glob.ts';
 import { isAbsent, readRegularText } from './put-back.ts';
+import { matchingNames } from './bounded-match.ts';
 
 export type Scripts = Record<string, unknown>;
 
@@ -677,7 +678,11 @@ export function selectFiltered(all: readonly Package[], filters: readonly string
       // 型で選ぶ形も、「型 + /package.json」で照らす（`./docs/**` は、docs そのものも選ぶ）
       return all.filter((p) => (at.includes('*') ? minimatch(manifestIn(p.dir), manifestIn(at.split(sep).join('/'))) : tool === 'bun' ? p.dir === at : within(p.dir, at)));
     }
-    const named = (pattern: string): Package[] => all.filter((p) => p.name !== undefined && nameLike(pattern).test(p.name));
+    const named = (pattern: string): Package[] => {
+      // `*` の多い型と長い名前では、照合が返らないことが在る。時間の上限つきで当て、超えたら全部を選ぶ（落とさない側）
+      const hit = new Set(matchingNames(nameLike(pattern), all.flatMap((p) => (p.name === undefined ? [] : [p.name]))));
+      return all.filter((p) => p.name !== undefined && hit.has(p.name));
+    };
     const hits = named(filter);
     // pnpm は、当たる名前が無ければ、`@…/` の付いた名前の、1 つだけの物を選ぶ
     if (hits.length > 0 || tool !== 'pnpm' || /^@|\//.test(filter)) return hits;
