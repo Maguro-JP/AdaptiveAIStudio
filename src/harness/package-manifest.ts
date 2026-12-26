@@ -201,6 +201,11 @@ function wordYaml(given: string): string | null | undefined {
 const ROW_WORD = /[\w./][\w./*@+-]*(?:[ \t]+[\w./*@+-]+)*/y;
 /** `{…}` の中の、引用符の無い 1 語（`^1.2`・`build:dev`・`workspace:*`）。`:` は、後ろに字の続く物だけ。 */
 const PAIR_WORD = /[\w./^~](?:[\w./*@+^~-]|:(?=[\w./*@+^~-]))*/y;
+/**
+ * `{…}` の中の、引用符の無い値。語の間の空白は、値の中の字（`echo -p .`）。2 語目からは `-` で始まってよい。
+ * 語に使える字は 1 語の物と同じ（`>`・`;`・`#`・引用符の入る値は、引用符で囲んだ物だけを読む）。行はまたがない。
+ */
+const PAIR_VALUE = /[\w./^~](?:[\w./*@+^~-]|:(?=[\w./*@+^~-]))*(?:[ \t]+[\w./*@+^~-](?:[\w./*@+^~-]|:(?=[\w./*@+^~-]))*)*/y;
 
 /** YAML の 1 行を、名前と値に分ける（`名前: 値`・`名前:`）。その形でなければ undefined。 */
 function pairYaml(text: string): [name: string, value: string] | undefined {
@@ -398,7 +403,7 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
         if (named.has(name)) unknown('同じ名前が 2 つあります');
         at += 1;
         skip();
-        named.set(name, word(PAIR_WORD));
+        named.set(name, word(PAIR_VALUE));
       } else row.push(word(ROW_WORD));
       if (skip() === ',') at += 1;
       else if (lines[i]![at] !== close) unknown();
@@ -486,9 +491,15 @@ export function parseYaml(text: string, sections: Sections = PACKAGE_YAML): Json
       // 使う節の名前に括弧は無いので、行の最初の括弧が、値の始まり
       out.set(name, trimBlank(value).startsWith(open) ? flow(lines[i]!.indexOf(open)) : unknown());
     }
-    if (kind === 'word') out.set(name, wordYaml(value) ?? (empty ? null : unknown()));
+    if (kind === 'word') {
+      const word = wordYaml(value) ?? (empty ? null : unknown());
+      i += 1;
+      // 値が次の行に在る形と、次の行に続く値は、scripts の値と同じに読む。引用符つきの値と、注釈の後ろには、続きの行は来ない
+      out.set(name, word === null || !/^[ \t]*["']|[ \t]#/.test(value) ? continued(word, 0) : word);
+      continue;
+    }
     i += 1;
-    if (empty && kind !== 'word') {
+    if (empty) {
       // 値の `[ … ]`・`{ … }` が、次の行から始まる形（整形ツールは、長い 1 行の並びを、この形に直す）
       const inner = next();
       if (inner > 0 && lines[i]![inner] === (kind === 'list' ? '[' : '{')) {

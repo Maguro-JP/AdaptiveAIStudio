@@ -726,6 +726,8 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
   test('**package.yaml も、知っている形だけを読む**', async () => {
     // `|` は、最初の行の字下げだけを外す（全部を外すと、ヒアドキュメントの終わりの語と、`\\` と空白の区別が消える）
     assert.deepEqual(parseYaml('scripts:\n  x: |\n    a \n      b\n\n    c\n  y: >-\n    a\n    b\n')['scripts'], { x: 'a \n  b\n\nc\n', y: 'a b' });
+    assert.deepEqual(parseYaml('name:\n  my-package\nscripts: { build: echo -p ., t: node --test\t x:y }\n'), { name: 'my-package', scripts: { build: 'echo -p .', t: 'node --test\t x:y' } });
+    assert.deepEqual(parseYaml('name: my\n  package\n    more\n'), { name: 'my package more' });
     await told('package.yaml', 'pnpm run leak', [
       ['scripts: # 注釈\n  leak: echo x > .env\n', WRITES], ['scripts:\n  leak: | # 注釈\n    echo x > .env\n', WRITES], ['scripts:\n  leak: echo a\u00a0#b > .env\n', WRITES], ['a:\n  - 1\n"scripts":\n  \'leak\' : \'echo "it\'\'s" > .env\'\n', WRITES],
       ['\uFEFF\uFEFFscripts:\n  leak: echo x > .env\n', 'BOM が 2 つあります'],
@@ -736,6 +738,18 @@ describe('package.json を読む所（bun の注釈つきの形と、pnpm の pa
       ...['scripts:\n  leak:\n    echo x > .env\n', 'scripts:\n  leak: # 注釈\n     echo\n    x > .env \n\n  y: a\n', 'scripts:\n  leak: echo ok &&\n      echo x \t\n    ; echo x > .env\ndependencies: {}\n', 'scripts: {leak: "echo x > .env"}\n', 'scripts: {\n  y: tsc, # 注釈\n# 注釈\n"leak":\'echo x > .env\' ,\n} # 注釈\n', 'scripts: { y:dev: a, leak:\n  "echo x > .env" }\n...\n'].map((text) => [text, WRITES] as const),
       ['scripts: {leak: "echo x > .env", leak: a}\n', '同じ名前が 2 つあります'], ['scripts: {}\ndependencies: {}\n', undefined],
       ['scripts:\n  leak: echo x > .env\n  leak: echo ok\n', '同じ名前が 2 つあります'],
+      // `{…}` の、引用符の無い値は、語の間の空白ごと読む。name の値は、次の行に在ってもよく、次の行に続いてもよい（帳簿の B-081）
+      ...['scripts: {leak: cp a .env}\n', 'scripts: { y: echo -p ., leak: cp\t-f  a .env }\n', 'name:\n  p\nscripts:\n  leak: echo x > .env\n', 'name: # 注釈\n    my\n    package\nscripts: {leak: "echo x > .env"}\n',
+        'name: my\n  package\nscripts:\n  leak: echo x > .env\n'].map((text) => [text, WRITES] as const),
+      ['scripts: {y: echo -p ., z: node --test x:y}\n', undefined], ['name:\n  p\nscripts:\n  leak: echo ok\n', undefined],
+      ...([
+        // 括弧の中の値は、行をまたがない。語に使えない字（`>`・`;`・引用符）と、`: `・` #` の後ろは、読まない
+        ['scripts: {leak: cp a\n  .env}\n', 2], ['scripts: {leak: cp a; cp b .env}\n', 1], ['scripts: {leak: echo "x" .env}\n', 1], ['scripts: {leak: cp a: .env}\n', 1], ['scripts: {leak: cp a #b, x: .env}\n', 2],
+        ['scripts: {leak: -f a .env}\n', 1], ['scripts: {leak: cp a .env\n', 2],
+        // name の下の、名前と値・並び・空行をはさむ続き・引用符の後ろの続きは、読まない
+        ['name:\n  a: b\nscripts:\n  leak: echo ok\n', 2], ['name:\n  - a\nscripts:\n  leak: echo ok\n', 2], ['name:\n\n  a\nscripts:\n  leak: echo ok\n', 3], ['name: "a"\n  b\nscripts:\n  leak: echo ok\n', 2],
+        ['name: a # 注釈\n  b\nscripts:\n  leak: echo ok\n', 2], ['name:\n  a # 注釈\nscripts:\n  leak: echo ok\n', 2],
+      ] as const).map(([text, line]) => [text, `package.yaml の ${line} 行目を読めません`] as const),
       ...([
         ['scripts: {leak: echo x > .env}\n', 1], ['{"scripts": {"leak": "echo x > .env"}}', 1], ['scripts: &a\n  leak: echo x > .env\n', 1], ['a: &a\n  leak: echo x > .env\nscripts: *a\n', 3],
         ['a: &a\n  leak: echo x > .env\nscripts:\n  <<: *a\n', 4], ['scripts:\n  ? leak\n  : echo x > .env\n', 2], ['  scripts:\n    leak: echo x > .env\n', 1],

@@ -90,7 +90,7 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
 - 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
 - 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
 - bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。行をまたぐ `packages: [ … ]`、
-  語だけの `scripts: { … }` と `dependencies: {}`、次の行に在る値と続く値（空白 1 つで繋ぐ）、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml は読む。
+  語だけの `scripts: { … }`（値は、`echo -p .` のように、語を空白で並べてよい）と `dependencies: {}`、次の行に在る値と続く値（空白 1 つで繋ぐ。`name` の値も同じ）、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml は読む。
   ほかの形（YAML の `&a`・`*a`・入れ子の `{…}`・行をまたぐ引用符・空行をはさむ値・`-` や `&&` で始まる続きの行・`\x41` の逃がし、同じ名前の重なりなど）は、
   ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
   止めるのは、scripts を走らせる命令だけで、`pnpm ls`・`bun --version`・`pnpm -r exec tsc` と、そのファイルに綴りの無い名前（`bun tsc`）は通す
