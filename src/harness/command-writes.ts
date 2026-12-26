@@ -187,6 +187,25 @@ export function writesOf(words: readonly string[], root?: string, readers?: GitR
   return [];
 }
 
+/** `ln` の語から読んだ、作るリンクの形。名前は、最後の語が在るフォルダかどうかで変わるので、呼ぶ側が決める。 */
+export interface LinkCall {
+  /** シンボリックリンク（`-s`）。偽なら、ハードリンク（同じファイルの別の名前）。 */
+  soft: boolean;
+  /** 指す先を、今いる場所から読む（`-r`。ハードリンクも）。偽なら、リンクの在るフォルダから読む。 */
+  fromCwd: boolean;
+  /** `-t` で書いた、リンクを置くフォルダ。 */
+  into: string | undefined;
+  /** 最後の語を、フォルダとして扱わない（`-T`・`-n`）。 */
+  whole: boolean;
+  rest: string[];
+}
+
+export function linkCall(args: readonly string[]): LinkCall {
+  const got = read('ln', args);
+  const soft = got.has('s', 'symbolic');
+  return { soft, fromCwd: !soft || got.has('r', 'relative'), into: got.values('t', 'target-directory').at(-1), whole: got.has('T', 'no-target-directory', 'n', 'no-dereference'), rest: got.rest };
+}
+
 /** 書き換える先を読めない形を表す値（`git stash pop`・中身を読めないパッチ）。守りはこれを見たら断る。 */
 export const UNKNOWN_WRITE = '<書き換える先を確かめられない git の命令>';
 

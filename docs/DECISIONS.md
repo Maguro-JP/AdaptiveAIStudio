@@ -186,6 +186,7 @@
 - `git config 名前 値 --global` は、止めたままにする
 - `git apply` のパッチは、git の読み方を写して読む
 - git の書き込み先を変える環境変数と、git が走らせる命令も読む
+- 同じ命令の中で作ったリンクは、後ろの書き込みを、リンクの先でも照らす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14766,3 +14767,12 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: (1) 命令を走らせる環境変数（`GIT_EDITOR` など）を、まとめて止める（`GIT_EDITOR=true git rebase --continue` のような、普通の使い方が止まる）。(2) 当てる前に何かの命令が走っていれば、パッチを確かめられない物として止める（`git status && git apply x.patch` が止まる。分からないプログラムは、パッチを通さなくても守っているファイルを書けるので、止めても守りは増えない）。(3) 読み方を持たない git のサブコマンドを、全部止める（判断待ちの 16）
 - 確かめていないこと: git 2.43.0 のほかの版、Windows の cmd.exe での `set NAME=値`（読み方だけを足した。実機では走らせていない）、`git grep -O`・`GIT_PAGER`・`EDITOR`・`VISUAL`・`filter-branch` の filter（端末の無いここでは、git が走らせなかった。読む側に倒してある）（自律の回での決定。利用者は言っていない）
 - 触る場所: `src/harness/git-outputs.ts`、`src/harness/git-runs.ts`、`src/harness/command-boundary.ts`（`simple`・`ranByGit`・`written`・`touched`）、`src/harness/command-writes.ts`（`GitReaders`・`gitWriteTargets`）、`test/git-named-outputs.test.ts`、`test/git-env-and-runs.test.ts`、`test/git-apply-same-command.test.ts`
+
+## 2026-12-26 同じ命令の中で作ったリンクは、後ろの書き込みを、リンクの先でも照らす
+
+- 決めたこと: 守り（作業場の外の決まり・守っているファイルの決まり）は、同じ命令の中で作ったリンク（`ln -s`・ハードリンクの `ln`・`mv` で名前を変えたリンク・`cp -P` などでリンクのまま写したリンク）を覚え、後ろの書き込みの道がそのリンクを通るなら、リンクの先の道でも照らす（帳簿の B-091）。前から在る様子で読んだ道も、今までどおり照らす（どちらかが外・守っているファイルなら、止める）
+- 理由: 道を実際の場所に直すのは、命令を走らせる前の様子なので、先にリンクを作る形（`ln -s ../out l && echo x > l/f`・`ln -s .git/hooks h && cp x h/pre-commit`・`ln -s .env e && echo A=2 > e`）は、作業場の中の普通の道に見えていた。本物の sh で、外と .git/hooks と .env に書かれるのを見た。`docs/HARNESS.md` には「読まない」と書いてあったが、`sh -c` や引用符の中と同じ、命令に書いてある書き込みなので、読む
+- 逆の向きは、変えない（帳簿の B-042 は、直さない物にした）: 外を指すリンクを同じ命令の中で消す・置き換えてから、同じ名前に書く形（`rm -f link && echo x > link`）は、今までどおり止める。通すには、前の命令が成功してリンクが消えたと決めることになり、消せなかったときは、外に書かれる
+- 選ばなかった案: リンクを作る命令（外や守っているファイルを指す `ln -s`）そのものを止める（リンクを作るだけ・読むだけの使い方が止まる）
+- 読まない形: フォルダごと動かした中のリンク、`git checkout` や `tar` が作るリンク、PowerShell と cmd.exe でリンクを作る命令（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/command-boundary.ts`（`linked`・`through`・`check`）、`src/harness/command-writes.ts`（`linkCall`）、`test/command-links.test.ts`

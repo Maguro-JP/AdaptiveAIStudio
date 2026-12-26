@@ -6,7 +6,7 @@
  * 命令は、その本文も、package.json の場所で走る命令として読む（帳簿の B-034）。成否が分かるのは、`true`・`false`・`cd`・ファイルが在るかの
  * `test` だけで、ほかの命令は成功すると見る。`grep` や変数を見る `test` のように、どちらにもなる命令は、両方を追う。
  */
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, readlink, stat } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -18,7 +18,7 @@ import {
 import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
 import { neverNames, readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
-import { COPIES, UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { COPIES, UNKNOWN_WRITE, WRITERS, linkCall, options, writesOf, type WriteTarget } from './command-writes.ts';
 import { applyReads, applyTargets } from './git-apply.ts';
 import { namedOutputs } from './git-outputs.ts';
 import { GIT_ENV, gitEnvOptions, gitEnvWrites, gitRuns } from './git-runs.ts';
@@ -259,6 +259,8 @@ class Walk {
   private gitEnv: string[] = [];
   /** ここまでの命令が書いた道（絶対の道）。同じ命令の中で書いたファイルを、後ろでパッチとして当てる形を見分ける（帳簿の B-087）。 */
   private readonly touched = new Set<string>();
+  /** ここまでの命令が作ったリンク（名前の絶対の道 → 指す先の絶対の道）。後ろの書き込みを、リンクの先でも照らす（帳簿の B-091）。 */
+  private readonly links = new Map<string, Set<string>>();
   /** `exit`・`return`・`break` で抜けた様子。 */
   private exits: World[] = [];
   private returns: World[] = [];
@@ -520,6 +522,71 @@ class Walk {
       if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
     }
     if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
+    if (['ln', 'cp', 'mv'].includes(head)) await this.linked(head, expanded, w, dirs);
+  }
+
+  /**
+   * この命令が作るリンクを覚える（帳簿の B-091）。`ln` は、名前と指す先。`mv` と、リンクをリンクのまま写す `cp`（`-P`・`-d`・`-a`・`-R`）は、
+   * 元がリンクなら、新しい名前も同じ先を指す。どちらの名前になるか決めきれない形は、両方を覚える（照らす道が増えるだけ）。
+   */
+  private async linked(head: string, args: readonly string[], w: World, dirs: readonly string[]): Promise<void> {
+    const base = this.baseOf({ path: '', kind: 'name' }, w, dirs);
+    const at = (word: string): string => resolve(base, this.pathOf(word, w));
+    const point = (name: string, to: string): void => { this.links.set(name, (this.links.get(name) ?? new Set()).add(to)); };
+    if (head === 'ln') {
+      const call = linkCall(args);
+      // シンボリックリンクの指す先は、リンクの在るフォルダから読む（`-r` とハードリンクは、今いる場所から）
+      const make = (name: string, target: string): void => {
+        const to = this.pathOf(target, w);
+        point(name, call.fromCwd || isAbsolute(to) ? resolve(base, to) : resolve(dirname(name), to));
+      };
+      const last = call.rest.at(-1);
+      if (last === undefined) return;
+      if (call.into !== undefined) for (const target of call.rest) make(join(at(call.into), basename(at(target))), target);
+      else if (call.rest.length === 1) make(join(base, basename(at(last))), last);
+      else {
+        // 最後の語が在るフォルダなら、その中に、元と同じ名前で作る。そうでなければ、最後の語が名前
+        if (call.rest.length === 2) make(at(last), call.rest[0]!);
+        if (!call.whole || call.rest.length > 2) for (const target of call.rest.slice(0, -1)) make(join(at(last), basename(at(target))), target);
+      }
+      return;
+    }
+    if (head === 'cp' && !args.some((a) => /^-[A-Za-z]*[PdaRr]/.test(a) || ['--no-dereference', '--archive', '--recursive'].includes(a))) return;
+    const plain = args.filter((a) => !a.startsWith('-'));
+    const to = plain.at(-1);
+    if (to === undefined || plain.length < 2) return;
+    for (const source of plain.slice(0, -1)) {
+      const from = at(source);
+      for (const name of [at(to), join(at(to), basename(from))]) {
+        for (const target of this.links.get(from) ?? []) point(name, target);
+        // 前から在る本物のリンク。指す先が相対の道なら、新しい場所から数え直される
+        try {
+          const text = await readlink(from);
+          point(name, isAbsolute(text) ? text : resolve(dirname(name), text));
+        } catch { /* 元がリンクでない・無い。覚える物は無い */ }
+      }
+    }
+  }
+
+  /**
+   * 道が、同じ命令の中で作ったリンクを通るなら、リンクの先に読み替えた道（重ねたリンクも辿る）。リンクそのものを消す・置き換える形
+   * （`follow` が偽で、道がリンクの名前そのもの）は、読み替えない。
+   */
+  private through(base: string, path: string, follow: boolean): string[] {
+    if (this.links.size === 0) return [];
+    const out = new Set<string>();
+    const queue = [resolve(base, path)];
+    for (let steps = 0; queue.length > 0 && steps < 64; steps += 1) {
+      const at = queue.shift()!;
+      for (const [name, targets] of this.links) {
+        if ((at !== name || !follow) && !at.startsWith(`${name}${sep}`)) continue;
+        for (const to of targets) {
+          const next = resolve(to, relative(name, at));
+          if (!out.has(next)) { out.add(next); queue.push(next); }
+        }
+      }
+    }
+    return [...out];
   }
 
   /** 在るフォルダの中へ置く形の、置いた先（`cp a/x dir` の `dir/x`）を見る。写す元がフォルダなら、中の物のうち、置く先にも在る物だけを見る。 */
@@ -840,6 +907,13 @@ class Walk {
     if (target.path !== UNKNOWN_WRITE) this.touched.add(resolve(base, path));
     if (this.writes) await this.collect(this.writes, target, base, path);
     else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
+    if (target.path === UNKNOWN_WRITE) return;
+    // 同じ命令の中で作ったリンクを通る道は、リンクの先でも照らす（読むときには、リンクがまだ無い）
+    for (const real of this.through(base, path, target.kind !== 'name')) {
+      if (this.found !== undefined) return;
+      if (this.writes) await this.collect(this.writes, { ...target, path: real }, base, real);
+      else if (await this.escapes(base, real, target.kind)) this.found = spelled(target.path);
+    }
   }
 
   /** 道を読み始める場所（`git -C`・`sudo -D` で移った先）。 */
