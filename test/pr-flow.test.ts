@@ -872,6 +872,58 @@ describe('手元と GitHub を読むところから', () => {
         assert.equal(stuck(mine.cwd, hub).step, 'open_pr');
       });
 
+      // 通らない手（新しい名前のブランチ、force push）だけを言っていた（B-078）
+      test('main を取り込んでいなくて、リモートと分かれているときは、先に main を取り込ませる。そのあとは、履歴を繋いで普通の push で出せる', async () => {
+        const { clone, gh } = await hosted();
+        const [mine, other] = [await clone('-b', 'start'), await clone('-b', 'main')];
+        mine.git('switch', '-q', '-c', 'work');
+        add(mine.cwd, mine.git, 'mine.ts');
+        mine.git('push', '-q', '-u', 'origin', 'work');
+        // 手元で題だけを変え（中身は同じ）、main はほかの変更で進む
+        mine.git('commit', '-q', '--amend', '-m', '題を変えた');
+        add(other.cwd, other.git, 'main.ts');
+        other.git('push', '-q', 'origin', 'main');
+        mine.git('fetch', '-q', 'origin');
+        // 付けなければ今までどおり
+        assert.equal(nextOf(mine.cwd, gh).step, 'new_branch');
+
+        const next = stuck(mine.cwd, gh);
+        assert.equal(next.step, 'merge_main');
+        assert.equal(next.command, 'git merge origin/main');
+        assert.doesNotMatch(`${next.command}\n${next.notes.join('\n')}`, /switch -c|force/);
+        obey(mine.git, next);
+        const join = stuck(mine.cwd, gh);
+        assert.equal(join.step, 'join_remote');
+        obey(mine.git, join);
+        const push = stuck(mine.cwd, gh);
+        assert.equal(push.step, 'push');
+        obey(mine.git, push);
+        assert.equal(stuck(mine.cwd, gh).step, 'open_pr');
+        assert.equal(mine.git('diff', '--name-only', 'origin/main...HEAD'), 'mine.ts');
+      });
+
+      // 言われたとおりに打つと必ず止まる realign のコマンドを言っていた（B-079）
+      test('済んだ PR が残っていて、リモートに手元に無いコミットも在るときは、必ず止まる realign より先に、リモートを取り込ませる', async () => {
+        const { mine, hub, obeyRealign } = await mergedAway();
+        add(mine.cwd, mine.git, 'next.ts');
+        mine.git('push', '-q', 'origin', 'work');
+        mine.git('commit', '-q', '--amend', '-m', '題を変えた');
+        mine.git('fetch', '-q', 'origin');
+
+        const next = stuck(mine.cwd, hub);
+        assert.equal(next.step, 'pull');
+        assert.match(next.notes.join('\n'), /realign が止まる[^]*git merge -s ours --no-edit origin\/work/);
+        obey(mine.git, next);
+        const join = stuck(mine.cwd, hub);
+        assert.equal(join.step, 'join_main');
+        obeyRealign(join);
+        const push = stuck(mine.cwd, hub);
+        assert.equal(push.step, 'push');
+        obey(mine.git, push);
+        assert.equal(stuck(mine.cwd, hub).step, 'open_pr');
+        assert.equal(mine.git('diff', '--name-only', 'origin/main...HEAD'), 'next.ts');
+      });
+
       test('リモートにブランチがもう無ければ、載せ直しても普通の push で出せるので、載せ直す', async () => {
         const { mine, hub } = await mergedAway();
         mine.git('push', '-q', 'origin', ':work');

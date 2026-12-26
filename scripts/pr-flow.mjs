@@ -442,7 +442,17 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
     const left = `main へマージ済みの PR #${github.stale} のコミットが、このブランチに残っている。このままだと、済んだ中身がもう一度 PR に載る`;
     const at = { same: main.tree.length === 0, head: github.staleHead };
     // リモートにブランチが無ければ、載せ直しても普通の push で出せる
-    if (noRewrite && remote) return joinMainStep(left, at);
+    if (noRewrite && remote) {
+      // リモートにだけ在るコミットが残っていると、書き換えない push が断られるので、realign --merge は必ず止まる。先に取り込む
+      if (remote.behind > 0) {
+        return {
+          ...pull(),
+          notes: [left, `origin/${branch} に、手元に無いコミットが ${remote.behind} コミット在る。残したまま main を取り込もうとすると、realign が止まる`,
+            `載せ直す前の自分のコミットなどで、中身が要らないと確かめたときだけ、ファイルを変えずに履歴だけを繋ぐ: git merge -s ours --no-edit ${quote(`origin/${branch}`)}`],
+        };
+      }
+      return joinMainStep(left, at);
+    }
     if (!main.ancestor && !main.replayable) {
       return {
         step: 'merge_main',
@@ -484,6 +494,15 @@ export function nextStep({ repo, local, github, fresh, noRewrite = false }) {
         say: '手元のファイルは変えずに、リモートの履歴だけを繋ぐ（そのあとは普通の push で出せる）',
         notes: [apart, 'リモートにだけ在るコミットの中身は、手元か main に全部在る'],
         command: `git merge -s ours --no-edit ${quote(`origin/${branch}`)}`,
+      };
+    }
+    // 書き換える push も、新しい名前のブランチの push も断られる所では、下の手は通らない。先に main を取り込めば、次に履歴だけを繋げる
+    if (noRewrite) {
+      return {
+        step: 'merge_main',
+        say: '先に main を取り込んで、もう一度見る',
+        notes: [apart, 'main を取り込んだあとは、手元のファイルを変えずに、リモートの履歴だけを繋いで、普通の push で出せる'],
+        command: 'git merge origin/main',
       };
     }
     return {
