@@ -197,6 +197,7 @@
 - 文書に載せるスマホの画面の画像は、偽のモデルを相手に、手元で撮る
 - 担当と並んで起きることの順は、試験の側で、偽のモデルの答えを待たせて決める
 - 変えた試験は、push の手前で、配る形の中でも回す。配る形は、リポジトリの外に組む
+- 試験の出し方は、走らせ役が TAP に決める（Node の版の既定に任せない）
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14892,3 +14893,14 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 見ていないもの: `src/` だけを変えた PR で、前から在る試験が、配る形の中でだけ落ちるようになる形（週に一度の回と `npm run check:bundle` が見る）
 - 触る場所: `scripts/bundle-tests.mjs`、`scripts/check.mjs`、`scripts/check-bundle.mjs`、`test/source-only.ts`、`test/bundle-tests.test.ts`
 - 確かめていないこと: Windows での回り方（この PR のブランチで、CI を手で回して見る）（自律の回での決定。利用者は言っていない）
+
+## 2026-12-26 試験の出し方は、走らせ役が TAP に決める（Node の版の既定に任せない）
+
+- 決めたこと（帳簿の B-100）: 試験の走らせ役（`scripts/run-tests.mjs`）は、`node --test` に `--test-reporter=tap` を渡す。読む側（走らせ役の `failedNames`、`src/cli/tests-verdict.ts` の `testsPassed`、`src/cli/selftest.ts` の件数）は、前から TAP を読む
+- 理由: node の試験の既定の出し方は、版で変わる。22 は、端末でなければ TAP（`# fail 0`）で、24 は、いつも spec（`ℹ fail 0`）（Node v24 の文書の Test reporters と、手元の v22.23.5・v24.22.3 で見た。`docs/knowledge/tech/2026-12-26-node-reporter.md`）。配る形に同梱する Node は 24 なので、全部通った回を、selftest が「?件通過 — 失敗あり」と言っていた。出ている版にも在る。走らせ役の「落ちた試験」の一覧も、24 では出なかった
+- 見つけ方: PR の CI の Windows（Node 24）で、足した試験（配る形の中の回の出力を `# pass` で読む）が落ちた。同じ読み違いは、前に `test/installed-env.test.ts` でも起きていて、そのときは、その試験の中だけで、出し方を固定していた
+- 確かめ: 再現の試験（`test/tests-verdict.test.ts`。この Node で走らせ役を起こした出力を、読む側に渡す）は、直す前は Node 24 で落ち、Node 22 では通る。直したあとは、どちらでも通る
+- 選ばなかった案: 読む側を、2 つの形の両方を読むようにする（spec の形は、読む約束の無い見え方で、版でまた変わりうる。読む所が 3 つ在る）
+- 変わること: Node 24 で `npm test` を回したときの見え方が、spec から TAP になる（Node 22 では、前から TAP）
+- 触る場所: `scripts/run-tests.mjs`（引数）、`test/tests-verdict.test.ts`
+- 確かめていないこと: Windows の実機の selftest（CI の Windows は、試験で同じ読み方を通す）。出ている版では、直した版を出すまで、NG が出続ける（`docs/reports/pending.md` の 19）（自律の回での決定。利用者は言っていない）
