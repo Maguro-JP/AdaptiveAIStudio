@@ -14,6 +14,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { findAppBrowser } from '../src/core/app-window.ts';
+import { approvalsFit } from './phone-layout.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -204,6 +205,11 @@ const CHECKS = [
       const ok = id !== null && expanded === 'true' && kept === draft;
       return { ok, why: `開き直した後、開いていた頼み（${id}）は ${expanded === 'true' ? '開いたまま' : '閉じていた'}。欄: 「${kept}」` };
     },
+  },
+  {
+    id: 'phone-approval-fits-small',
+    what: '縦も横も小さい画面でも、承認が出ている間、頁が縦にはみ出さず、命令の文は 2 行以上、許可と拒否は見えている',
+    run: () => approvalsFit(phone),
   },
   {
     id: 'phone-manifest-installable',

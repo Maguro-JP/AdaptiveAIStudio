@@ -112,3 +112,15 @@ button:disabled { opacity: .55; }
   .chat:has(.approval) > .composer { padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
   .chat:has(.approval) textarea { height: 52px; }
 }
+/* 縦も横も小さい画面（画面を分けて使うときなど）で承認が在る間は、見出し・切り替え・書く欄を低くし、会話の欄を畳んで、承認に高さを回す。
+   見出しと切り替えは 2 行のまま（1 行に並べると、つながりの様子の文が隠れる）。10rem は、低くした見出しと切り替えと書く欄の分。
+   高さが 400px より高ければ、低くしなくても収まる */
+@media (max-height: 400px) and (max-width: 479.98px) {
+  .chat:has(.approval) > .top { padding-block: env(safe-area-inset-top) 0; }
+  .chat:has(.approval) > .tabs { padding-block: 0; }
+  .chat:has(.approval) .brand { display: none; }
+  .chat:has(.approval) > .log { padding-block: 0; }
+  .chat:has(.approval) > .approvals { max-height: max(8rem, min(55dvh, 100dvh - 10rem)); }
+  .chat:has(.approval) > .composer { padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
+  .chat:has(.approval) textarea { height: 52px; }
+}
