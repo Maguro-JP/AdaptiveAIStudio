@@ -62,10 +62,11 @@
 | `requires-deliberation` | 守りの仕掛けへの変更、広がりすぎた書き換え | 独りで決めさせない |
 
 `workspace-boundary` は、`run_command` の命令を、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で読む。読むのは、リダイレクトと、
-ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など）と、行き先を書いた git だけ。道は `cd` で移った先から
+ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など。cmd の `copy`・`move`・`ren`・`del`・`mklink` も）と、行き先を書いた git だけ。道は `cd` で移った先から
 読み、リンクを辿って実際に書かれる場所で見る。`&&`・`||`・`if` は殻と同じに進み、失敗した `cd` は移ったことにしない。成否の分からない命令は成功と見て、
-`grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）、`$HOME` のほかの変数、
-同じ命令の中で作ったリンクの先は読まない。`"$(…)"` の中の命令は、その場で走るので、引用符の外と同じに読む。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
+`grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）と、`$HOME` のほかの変数は読まない。
+同じ命令の中で作ったリンク（`ln -s ../out l && echo x > l/f`。ハードリンクと、リンクの名前を変える・リンクのまま写す形、cmd の `mklink /J l ..\out & echo x > l\f` も）は、後ろの書き込みを、リンクの先でも照らす
+（フォルダごと動かした中のリンクは読まない）。`"$(…)"` の中の命令は、その場で走るので、引用符の外と同じに読む。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
 dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、まだ読まない（帳簿の B-045）。
 
 `protected-paths` も、同じ読み方で、作業場の中の書き込みも全部読む。道は、書いてある綴りと、実際に書かれる場所の両方で照らす。走らないと分かっている所
@@ -74,6 +75,34 @@ dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、
 殻の命令ではない名前のファイルに書くだけで、同じ命令の中で殻に渡していない本文は読まない。在るフォルダの中へ置く形（`cp backup/.env .`）は、元の名前を付けた道で
 照らし、`cp -r` は、置く先にも在るファイルを照らす。フォルダごと消す・動かす・戻す形（`mv keys k2`・`git checkout .`）の中身と、git の命令が自分で書く `.git` の中
 （`git config a.b c`・`git remote add`）は見ない。
+
+`git apply` は、パッチの中身から、書き換える道を読む（`src/harness/git-apply.ts`。git 2.43.0 の読み方を写し、乱数で作ったパッチを本物の git に当てて突き合わせた）。
+
+- 塊（`@@ -a,b +c,d @@` の後ろ）の本文は、git と同じに行の数で追い、名前として読まない（`-- ` で始まる行を消す差分を、外への書き込みと読まない）
+- 名前は、git と同じに読む: 引用符の中の逆斜線の書き方、空白や TAB の入った名前、`---`・`+++` の後ろの日時、`rename`・`copy` の行、`-p` と `--directory`。
+  段を落とす数を書いていないときは、git が推し量りうる数（`/` の無い名前なら 0、深い所なら、その深さと、深さ + 1）でも読む
+- git の形の差分（`diff --git` の見出し）の名前は、リポジトリの根からの道。今いる場所が深い所（`cd sub`・`git -C sub`）なら、根からの道でも照らす。
+  パッチのファイルは、git が動く場所から読む
+- 選択肢も、git と同じに読む: 打ち消し（`--no-check`）、紛れない所まで縮めた綴り（`--ap`・`--dir=`）、まとめた短い選択肢（`-Rp0`）。当てない形
+  （`--check`・`--stat`・`--numstat`・`--summary`）は通し、`--build-fake-ancestor` が書くファイルは、書き込み先として照らす
+- 読めない形は、止める: 知らない選択肢、2 つ以上に読める綴り、標準入力のパッチ、読めないファイル、名前の無いパッチ、大きすぎるパッチ、名前の多すぎるパッチ
+- `git am` は、メールの形（MIME の符号化・折り返し）を戻した後の中身を読めないので、当てる形・続きを当てる形を止める（`--show-current-patch`・`--quit` だけは通す）
+- 同じ命令の中で、前に書いたファイル（リダイレクト・`cp`・`mv`・`tee`・`sed -i`・`git format-patch -o` など）をパッチとして当てる形は、読んだ中身と当たる中身が
+  違いうるので、止める（`cp b.patch a.patch && git apply a.patch`）。当てたあとで消す形（`git apply a.patch && rm a.patch`）は通す
+
+git のほかの書き込みは、次の形を読む（`src/harness/git-outputs.ts`・`git-runs.ts`。どれも、本物の git 2.43.0 で、書かれる・走るのを確かめた）。
+
+- 行き先を命令に書くサブコマンド: `merge-file`（1 つ目のファイルを上書きする。`-p` は通す）、`mailinfo`、`mailsplit`、`fast-export`・`fast-import` の `--export-marks`、
+  `interpret-trailers --in-place`、`bugreport -o`・`diagnose -o`、`credential-store`、`pack-objects`、`index-pack`
+- 書き込み先を変える環境変数: `GIT_WORK_TREE`・`GIT_DIR` は、`--work-tree`・`--git-dir` と同じに読む（`export` した後ろの git と、cmd の `set 名前=値` の後ろの git も。cmd の `set` の値は、行の残りの全部で、空白で切らない）。`GIT_INDEX_FILE`・`GIT_CONFIG`・
+  `GIT_OBJECT_DIRECTORY`・`GIT_COMMON_DIR` と、絶対の道を入れた `GIT_TRACE…` は、書き込み先として照らす。作業ツリーを別のフォルダに向けた形
+  （`git --work-tree=.git/hooks checkout HEAD -- pre-commit`）は、道を、そのフォルダからも照らす
+- git が走らせる命令は、殻に渡した文（`sh -c`）と同じに読む: `rebase --exec`・`bisect run`・`submodule foreach`・`-c alias.x='!…'`・`filter-branch` の filter・
+  `difftool -x`・`grep -O`・`--upload-pack`・`--receive-pack`・`--exec` と、環境変数の `GIT_EDITOR`・`GIT_SEQUENCE_EDITOR`・`GIT_PAGER`・`GIT_SSH_COMMAND`・
+  `GIT_EXTERNAL_DIFF`・`EDITOR`・`VISUAL`・`PAGER`。何が走るかを読めない形（`GIT_CONFIG_COUNT`・`GIT_CONFIG_PARAMETERS`・`GIT_EXEC_PATH`・`GIT_TEMPLATE_DIR`・
+  `GIT_SSH`・`--config-env` で渡す別名）は、止める
+- 読まない形: コミットから作業ツリーへ書き戻す形（`git checkout <ブランチ>`・`git merge`・`git rebase`）の中身、`git submodule add`、ここに無いサブコマンドの行き先
+  （判断待ちの 16）
 
 `workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
 `bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる
@@ -95,6 +124,8 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
   ツールは読むかもしれないので、ファイルの場所と行を言って止める（「p/b/package.yaml の 3 行目を読めません」）。
   止めるのは、scripts を走らせる命令だけで、`pnpm ls`・`bun --version`・`pnpm -r exec tsc` と、そのファイルに綴りの無い名前（`bun tsc`）は通す
   （正規表現で選ぶ `pnpm /x/` と、UTF-8 でない中身は、綴りを探せないので止める）
+- 命令に書かれた正規表現（`pnpm run "/…/"`）と、`*` の型（scripts の名前、`--filter` の名前）は、時間の上限（100 ミリ秒）つきで名前に当てる。
+  重い正規表現と長い名前で照合が返らないときは、全部の名前を当たった側に倒して読む（`src/harness/bounded-match.ts`）
 - `node --run` は、厳しい JSON でない package.json も読んで走らせるので、JSON として読めない物と、同じ名前の重なる物は、訳を言って止める
 - npm・yarn・pnpm の package.json が JSON として読めないときは、ツールもそこで止まるので、通す
 - 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える、作業場の並びが長すぎるか、

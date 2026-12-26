@@ -12,6 +12,7 @@ import { options, type Options } from './command-writes.ts';
 import { selectFiltered, selectNamed, type Package, type Scripts } from './package-manifest.ts';
 import { BUN, NPM, NPX, PNPM, PNPM_REST, PNPM_RUN, YARN, YARN_BOUND, YARN_FLAGS, abbreviated, nopt } from './package-options.ts';
 import { NODE_VALUED, matchingScripts } from './package-scripts.ts';
+import { matchingNames } from './bounded-match.ts';
 
 /** 走る scripts の 1 つ。`args` は、本文の後ろに足す語。`body` は、package.json に無いときにツールが使う本文。 */
 export interface Pick { name: string; args?: readonly string[]; body?: string }
@@ -245,7 +246,7 @@ function pnpmCalls(args: readonly string[]): ScriptCall[] {
     let like: RegExp | undefined;
     try { like = pattern === undefined ? undefined : new RegExp(pattern); } catch { /* ただの名前 */ }
     if (like && flags !== '') return [];
-    return near(({ scripts }) => (like ? Object.keys(scripts).filter((n) => like.test(n)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1)))).map((c) => (fallback && !like ? { ...c, only: name } : c));
+    return near(({ scripts }) => (like ? matchingNames(like, Object.keys(scripts)) : [name]).flatMap((n) => named(scripts, n, rest.slice(1)))).map((c) => (fallback && !like ? { ...c, only: name } : c));
   }
   switch (given) {
     case 'install': case 'i': return installs(rest.length > 0 ? PNPM_INSTALL.slice(0, 1) : PNPM_INSTALL);

@@ -395,6 +395,28 @@ const CHECKS = [
       return bad.length === 0 ? { ok: true, why: `${seen.join('、')}。頁の横のはみ出しは無く、右の列に届く` } : { ok: false, why: bad.join(' / ') };
     },
   },
+  {
+    id: 'blocks-labels-one-line',
+    what: '見本の FizzBuzz のブロックで、欄の名前（「そうなら」「比べ方」など）が、語の途中で 2 行に折り返していない',
+    async run() {
+      await page.selectOption('#sample', 'fizz');
+      await page.waitForFunction(() => document.querySelectorAll('.bk-node').length === 11, null, { timeout: 15_000 });
+      const got = await page.evaluate(() => {
+        // 図は、置く所に合わせて縮めて出る。行の高さは、縮める前の大きさで比べる
+        const scale = new DOMMatrixReadOnly(getComputedStyle(document.getElementById('world')).transform).a || 1;
+        const names = [...document.querySelectorAll('.bk-row > span:first-child')];
+        const wrapped = names.filter((el) => {
+          const cs = getComputedStyle(el);
+          const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
+          return el.getBoundingClientRect().height / scale > line * 1.5;
+        }).map((el) => el.textContent.trim());
+        return { all: names.length, wrapped: [...new Set(wrapped)] };
+      });
+      return got.all > 0 && got.wrapped.length === 0
+        ? { ok: true, why: `欄の名前 ${got.all} 個が、どれも 1 行` }
+        : { ok: false, why: got.all === 0 ? '欄の名前が 1 つも見つからない' : `2 行になった名前: ${got.wrapped.join('、')}` };
+    },
+  },
 ];
 
 const results = [];

@@ -6,7 +6,7 @@
  * 命令は、その本文も、package.json の場所で走る命令として読む（帳簿の B-034）。成否が分かるのは、`true`・`false`・`cd`・ファイルが在るかの
  * `test` だけで、ほかの命令は成功すると見る。`grep` や変数を見る `test` のように、どちらにもなる命令は、両方を追う。
  */
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, readlink, stat } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -18,7 +18,13 @@ import {
 import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
 import { neverNames, readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
-import { COPIES, UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { COPIES, UNKNOWN_WRITE, WRITERS, linkCall, mklinkCall, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { applyReads, applyTargets } from './git-apply.ts';
+import { namedOutputs } from './git-outputs.ts';
+import { GIT_ENV, gitEnvOptions, gitEnvWrites, gitRuns } from './git-runs.ts';
+
+/** git の読み方のうち、ここ（最初の run_command の判定で読み込む側）から渡すもの。起動で読む量に入れない。 */
+const GIT_READERS = { patch: applyTargets, reads: applyReads, named: namedOutputs };
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
 const SINK = /^(\/dev\/(null|stdout|stderr|tty|fd\/\d+)|nul|\$null)$/i;
@@ -94,6 +100,15 @@ const MAX_COLLECTS = 1000;
 /** scripts の中でまた scripts を走らせる深さの上限。越えたら、確かめられないとして止める（黙って通さない）。 */
 const MAX_DEEP = 50;
 
+/**
+ * フォルダの中身の一覧に無ければ、無いと決めてよい名前（英数字と `_`・`.`・`-` だけ。終わりが `.` でない）。大小の違いは、一覧の側で揃える。
+ * ほかの名前（Windows の短い名前の `~`、終わりの点や空白、濁点の合わせ方の違う字）は、一覧と綴りが違っても同じ物に当たりうるので、辿って確かめる。
+ */
+const PLAIN_NAME = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/;
+/** Windows で、どのフォルダでも装置に当たる名前（`nul`・`con.txt`）。一覧には出ない。 */
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i;
+/** 変数を作る・外へ出す命令。後ろの `NAME=値` は、続く命令の環境に入りうる。 */
+const DECLARES = new Set(['export', 'declare', 'typeset', 'readonly', 'local']);
 /** 文字列を命令として走らせる殻。 */
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash']);
 /** 渡した文やファイルを、殻の命令として走らせる、殻のほかの命令。 */
@@ -247,6 +262,14 @@ class Walk {
   private functions = new Map<string, { body: Node; called: boolean }>();
   /** 引数に出た語（関数の名前と照らす）。 */
   private readonly named = new Set<string>();
+  /** 前に読んだ、フォルダの中の名前（`namesAt`）。 */
+  private readonly listed = new Map<string, Set<string> | undefined>();
+  /** ここまでの命令が入れた、git が読む環境変数（`NAME=値`。`export`・`declare`・値だけの行）。 */
+  private gitEnv: string[] = [];
+  /** ここまでの命令が書いた道（絶対の道）。同じ命令の中で書いたファイルを、後ろでパッチとして当てる形を見分ける（帳簿の B-087）。 */
+  private readonly touched = new Set<string>();
+  /** ここまでの命令が作ったリンク（名前の絶対の道 → 指す先の絶対の道）。後ろの書き込みを、リンクの先でも照らす（帳簿の B-091）。 */
+  private readonly links = new Map<string, Set<string>>();
   /** `exit`・`return`・`break` で抜けた様子。 */
   private exits: World[] = [];
   private returns: World[] = [];
@@ -439,17 +462,31 @@ class Walk {
       return after;
     }
     head = head.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
-    if (this.shell === 'cmd' || CMD_ONLY.has(head)) args = args.filter((a) => !CMD_FLAG.test(a));
+    // `mklink` の旗（`/D`・`/H`・`/J`）は、指す先をどこから読むかを決めるので、残す
+    if ((this.shell === 'cmd' || CMD_ONLY.has(head)) && head !== 'mklink') args = args.filter((a) => !CMD_FLAG.test(a));
 
-    const home = this.homeIn([...assigned, ...(head === 'export' ? args : [])], w);
-    if (head === '' || head === 'export') return [{ ...w, homeDir: home, ok: true }];
+    const sets = this.shell === 'cmd' && head === 'set';
+    const declares = DECLARES.has(head) || sets;
+    // cmd の `set 名前=値` は、行の残りの全部が値になる（`set GIT_EDITOR=cp evil .env` の値は、空白で切れない）
+    const declared = !declares ? [] : sets ? [args.join(' ')] : args;
+    const home = this.homeIn([...assigned, ...declared], w);
+    if (head === '' || declares) {
+      // git が読む環境変数は、後ろの git の命令のために覚える（`export GIT_WORK_TREE=../out; git …`。帳簿の B-088）
+      this.gitEnv.push(...[...assigned, ...declared].map((a) => spelled(a)).filter((a) => GIT_ENV.test(a)));
+      return [{ ...w, homeDir: home, ok: true }];
+    }
     if (['cd', 'chdir', 'pushd', 'popd'].includes(head)) return this.move(head, args, w, depth);
     if (head === 'exit' || head === 'return' || head === 'break' || head === 'continue') {
       const list = head === 'exit' ? this.exits : head === 'return' ? this.returns : this.breaks;
       list.push({ ...w, ok: !/[1-9]/.test(args[0] ?? '') || head === 'break' || head === 'continue' });
       return [];
     }
-    if (WRITERS.has(head)) await this.written(head, args, w, home, dirs);
+    // git の書き込み先を変える環境変数（`GIT_WORK_TREE=../out git …`）は、選択肢で書いたのと同じに読む
+    const gitEnv = head === 'git' ? [...this.gitEnv, ...assigned.map((a) => spelled(a)).filter((a) => GIT_ENV.test(a))] : [];
+    for (const target of gitEnvWrites(gitEnv)) await this.check(target, { ...w, homeDir: home }, dirs);
+    if (WRITERS.has(head)) await this.written(head, args, w, home, dirs, gitEnvOptions(gitEnv));
+    if (this.found !== undefined) return [];
+    if (head === 'git') await this.ranByGit(words, args, gitEnv, { ...w, homeDir: home }, dirs, depth);
     if (this.found !== undefined) return [];
     if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, homeDir: home }, dirs, depth);
     else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, homeDir: home }, dirs, depth);
@@ -461,13 +498,35 @@ class Walk {
     return outcomes(w, ASKS.has(head) ? 'either' : 'likely', depth);
   }
 
-  /** 命令ごとの、書き込む先を見る。 */
-  private async written(head: string, args: readonly string[], w: World, home: string | undefined, dirs: readonly string[]): Promise<void> {
+  /**
+   * git が走らせる命令（`git rebase --exec '…'`・`git -c alias.x='!…' x`・`GIT_EDITOR='…' git commit`）を、殻に渡した文と同じに読む
+   * （帳簿の B-090）。何が走るかを読めない形（その場で渡す設定・git のプログラムを探すフォルダを変える形）は、書き換える先の分からない命令にする。
+   */
+  private async ranByGit(words: readonly string[], args: readonly string[], env: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
+    const runs = gitRuns(args.map((a) => spelled(a)), env);
+    if (runs.unknown) await this.check({ path: UNKNOWN_WRITE, kind: 'name' }, w, dirs);
+    const at = dirs.reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
+    for (const body of runs.texts) {
+      if (this.found !== undefined) return;
+      await this.runs({ via: this.reading?.via ?? spelled(words.join(' ')), dir: at, name: '', body }, w, depth, 'sh');
+    }
+    for (const command of runs.commands) {
+      if (this.found !== undefined) return;
+      await this.simple(command, w, depth);
+    }
+  }
+
+  /** 命令ごとの、書き込む先を見る。`pre` は、命令の名前のすぐ後ろに足す語（環境変数で書いた、git の前に付く選択肢）。 */
+  private async written(head: string, args: readonly string[], w: World, home: string | undefined, dirs: readonly string[], pre: readonly string[] = []): Promise<void> {
     this.wrote ||= !w.ghost;
-    const expanded: string[] = [];
+    const expanded: string[] = [...pre];
     for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
-    for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
+    for (const target of writesOf([head, ...expanded], w.cwd ?? this.root, GIT_READERS)) {
       if (this.writes ? target.repo : target.only === 'protected') continue;
+      // 同じ命令の中で、前に書いたファイル（か、前に書いたフォルダの中のファイル）をパッチとして当てる形は、読んだ中身（書き換える前）では確かめられない
+      if (this.writes && target.reads?.some((file) => [...this.touched].some((path) => file === path || file.startsWith(`${path}${sep}`)))) {
+        await this.check({ path: UNKNOWN_WRITE, kind: 'name' }, w, dirs);
+      }
       // 在るフォルダを作り直す形（`mkdir -p .git/hooks`）は、何も変えない
       if (this.writes && (head === 'mkdir' || head === 'md') && await this.folderAt(target, w, dirs) !== undefined) continue;
       await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
@@ -476,6 +535,82 @@ class Walk {
       if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
     }
     if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
+    if (['ln', 'mklink', 'cp', 'mv', 'move', 'ren', 'rename'].includes(head)) await this.linked(head, expanded, w, dirs);
+  }
+
+  /**
+   * この命令が作るリンクを覚える（帳簿の B-091）。`ln` と cmd の `mklink` は、名前と指す先。`mv`（cmd の `move`・`ren`）と、リンクをリンクのまま写す
+   * `cp`（`-P`・`-d`・`-a`・`-R`）は、元がリンクなら、新しい名前も同じ先を指す。どちらの名前になるか決めきれない形は、両方を覚える（照らす道が増えるだけ）。
+   */
+  private async linked(head: string, args: readonly string[], w: World, dirs: readonly string[]): Promise<void> {
+    const base = this.baseOf({ path: '', kind: 'name' }, w, dirs);
+    const at = (word: string): string => resolve(base, this.pathOf(word, w));
+    const point = (name: string, to: string): void => { this.links.set(name, (this.links.get(name) ?? new Set()).add(to)); };
+    if (head === 'ln') {
+      const call = linkCall(args);
+      // シンボリックリンクの指す先は、リンクの在るフォルダから読む（`-r` とハードリンクは、今いる場所から）
+      const make = (name: string, target: string): void => {
+        const to = this.pathOf(target, w);
+        point(name, call.fromCwd || isAbsolute(to) ? resolve(base, to) : resolve(dirname(name), to));
+      };
+      const last = call.rest.at(-1);
+      if (last === undefined) return;
+      if (call.into !== undefined) for (const target of call.rest) make(join(at(call.into), basename(at(target))), target);
+      else if (call.rest.length === 1) make(join(base, basename(at(last))), last);
+      else {
+        // 最後の語が在るフォルダなら、その中に、元と同じ名前で作る。そうでなければ、最後の語が名前
+        if (call.rest.length === 2) make(at(last), call.rest[0]!);
+        if (!call.whole || call.rest.length > 2) for (const target of call.rest.slice(0, -1)) make(join(at(last), basename(at(target))), target);
+      }
+      return;
+    }
+    if (head === 'mklink') {
+      // 名前が先で、指す先が後ろ。シンボリックリンク（`/D`・旗なし）の指す先は、リンクの在るフォルダから読み、
+      // ジャンクション（`/J`）とハードリンク（`/H`）の指す先は、今いる場所から読む
+      const [name, target] = mklinkCall(args);
+      if (name === undefined || target === undefined) return;
+      const to = this.pathOf(target, w);
+      const fromCwd = args.some((a) => /^\/[hj]$/i.test(a));
+      point(at(name), fromCwd || isAbsolute(to) ? resolve(base, to) : resolve(dirname(at(name)), to));
+      return;
+    }
+    if (head === 'cp' && !args.some((a) => /^-[A-Za-z]*[PdaRr]/.test(a) || ['--no-dereference', '--archive', '--recursive'].includes(a))) return;
+    const plain = args.filter((a) => !a.startsWith('-'));
+    const to = plain.at(-1);
+    if (to === undefined || plain.length < 2) return;
+    for (const source of plain.slice(0, -1)) {
+      const from = at(source);
+      // cmd の `ren` の新しい名前は、元と同じフォルダの中
+      for (const name of head === 'ren' || head === 'rename' ? [join(dirname(from), this.pathOf(to, w))] : [at(to), join(at(to), basename(from))]) {
+        for (const target of this.links.get(from) ?? []) point(name, target);
+        // 前から在る本物のリンク。指す先が相対の道なら、新しい場所から数え直される
+        try {
+          const text = await readlink(from);
+          point(name, isAbsolute(text) ? text : resolve(dirname(name), text));
+        } catch { /* 元がリンクでない・無い。覚える物は無い */ }
+      }
+    }
+  }
+
+  /**
+   * 道が、同じ命令の中で作ったリンクを通るなら、リンクの先に読み替えた道（重ねたリンクも辿る）。リンクそのものを消す・置き換える形
+   * （`follow` が偽で、道がリンクの名前そのもの）は、読み替えない。
+   */
+  private through(base: string, path: string, follow: boolean): string[] {
+    if (this.links.size === 0) return [];
+    const out = new Set<string>();
+    const queue = [resolve(base, path)];
+    for (let steps = 0; queue.length > 0 && steps < 64; steps += 1) {
+      const at = queue.shift()!;
+      for (const [name, targets] of this.links) {
+        if ((at !== name || !follow) && !at.startsWith(`${name}${sep}`)) continue;
+        for (const to of targets) {
+          const next = resolve(to, relative(name, at));
+          if (!out.has(next)) { out.add(next); queue.push(next); }
+        }
+      }
+    }
+    return [...out];
   }
 
   /** 在るフォルダの中へ置く形の、置いた先（`cp a/x dir` の `dir/x`）を見る。写す元がフォルダなら、中の物のうち、置く先にも在る物だけを見る。 */
@@ -793,8 +928,16 @@ class Walk {
     if (this.found !== undefined || (!this.writes && target.path === UNKNOWN_WRITE) || SINK.test(spelled(target.path))) return;
     const base = this.baseOf(target, w, dirs);
     const path = this.pathOf(target.path, w);
+    if (target.path !== UNKNOWN_WRITE) this.touched.add(resolve(base, path));
     if (this.writes) await this.collect(this.writes, target, base, path);
     else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
+    if (target.path === UNKNOWN_WRITE) return;
+    // 同じ命令の中で作ったリンクを通る道は、リンクの先でも照らす（読むときには、リンクがまだ無い）
+    for (const real of this.through(base, path, target.kind !== 'name')) {
+      if (this.found !== undefined) return;
+      if (this.writes) await this.collect(this.writes, { ...target, path: real }, base, real);
+      else if (await this.escapes(base, real, target.kind)) this.found = spelled(target.path);
+    }
   }
 
   /** 道を読み始める場所（`git -C`・`sudo -D` で移った先）。 */
@@ -818,14 +961,27 @@ class Walk {
     });
   }
 
-  /** `landing` と同じ場所。同じフォルダの名前を並べた命令で、フォルダを何度も辿らない。 */
+  /**
+   * `landing` と同じ場所。同じフォルダの名前を並べた命令で、フォルダを何度も辿らない。フォルダに無い名前は、辿らずに、その名前のまま返す
+   * （無い名前を 1 つずつ辿ると、名前の多い命令で遅い。帳簿の B-051）。
+   */
   private async landed(base: string, path: string, follow: boolean): Promise<string | undefined> {
     const name = basename(path);
     if (/^\.{0,2}$/.test(name) || !path.endsWith(name)) return landing(base, path, follow);
     const key = JSON.stringify([base, dirname(path)]);
     if (!this.folders.has(key)) this.folders.set(key, await landing(base, dirname(path), true));
     const folder = this.folders.get(key);
-    return folder === undefined ? undefined : follow ? landing(folder, name, true) : join(folder, name);
+    if (folder === undefined) return undefined;
+    if (!follow || (PLAIN_NAME.test(name) && !DEVICE_NAME.test(name) && (await this.namesAt(folder))?.has(name.toLowerCase()) === false)) return join(folder, name);
+    return landing(folder, name, true);
+  }
+
+  /** フォルダの中の名前（小文字に揃えた物）。読めないフォルダは undefined（中に何が在るか分からないので、名前ごとに辿る）。 */
+  private async namesAt(folder: string): Promise<Set<string> | undefined> {
+    if (!this.listed.has(folder)) {
+      this.listed.set(folder, await readdir(folder).then((names) => new Set(names.map((n) => n.normalize('NFC').toLowerCase())), () => undefined));
+    }
+    return this.listed.get(folder);
   }
 
   /** 別の機械の道（`\\server\…`）か。辿ると相手につなぎに行くので、綴りだけで決める。 */
@@ -835,7 +991,7 @@ class Walk {
 
   private async escapes(base: string, path: string, kind: WriteTarget['kind']): Promise<boolean> {
     if (this.elsewhere(path)) return true;
-    const at = await landing(base, path, kind !== 'name');
+    const at = await this.landed(base, path, kind !== 'name');
     if (at === undefined) return true;
     const rel = relative(this.realRoot, at);
     // `...` を外と読むのは、末尾の点を落とす Windows だけ（sh では、ただの名前）

@@ -536,19 +536,20 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-041 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:06
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #287
 - 症状: 作業場の外の決まりが、git apply で「-- 」で始まる行を消すパッチを、外への書き込みと読んで止める（止めすぎ）
 - 再現の手順: 作業場の n.lua の 1 行目が「-- see ../../docs/x」で、それを消すパッチ p.patch を作り、git apply p.patch を渡すと「../docs/x」で止まる。実際の git apply は n.lua だけを書き換える。パッチの本文の「--- 」「+++ 」の行を、ファイル名の行と読むため（確かめ役が再現）
-- 直したコミット:
+- 直したコミット: 911bd0d
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 12:16
+- 根拠: 親が実行: test/git-apply-read.test.ts の「塊の本文を、ファイルの名前の行と読まない」6 本が通過し、直す前の読み手では 2 本落ちる。本物の git 2.43.0 で、「-- 」で始まる行を消すパッチが n.lua だけを書き換えるのを見た。乱数で作ったパッチと選択肢を、本物の git 2.43.0 と読み手の両方に渡して突き合わせた（scratchpad の ga-fuzz.py）: 1 回目の 12 万個で読み落とし 1 件（日時の後ろに NUL を置いた名前。直して試験を足した）、直した読み手の 8 万個（git が実際に書いた 28,900 個）で 0 件。わざと壊した読み手（rename old を読まない・引用符を戻さない）では、3,000 個で 154 件・174 件を見つける
 
 ## B-042 作業場の外の決まりが、同じ命令の中でリンクを消す・置き換えたあとの書き込みを、リンクの先への書き込みと読んで止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 対象外
 - 見つけた日: 2026-12-23 12:06
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #288
@@ -557,10 +558,11 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 根拠: 2026-12-26、親が決めた: 止めたままにする（直さない物にした）。通すには、同じ命令の前の方でリンクを消す・置き換える命令が成功したと決めることになり、消せなかったとき（権限・`;` で繋いだ形）は、後ろの書き込みが外に出る。外を指すリンクを消してから同じ名前に書く形は、稀。同じ命令の中で作ったリンクは、リンクの先でも照らす形にした（B-091）が、前から在る様子で読んだ道も照らし続けるので、この件の形は、今も止まる（docs/DECISIONS.md の 2026-12-26「同じ命令の中で作ったリンクは…」）
 
 ## B-043 作業場の外の決まりが、git config a.b c --global を止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 対象外
 - 見つけた日: 2026-12-23 12:07
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #289
@@ -569,6 +571,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 根拠: 2026-12-26、親が git 2.43.0 で確かめた: git config user.name x --global は、終了コード 0 で、利用者のフォルダには何も書かず、作業場の .git/config に name = x を書く（--global は、選択肢ではなく、3 つ目の語として読まれる）。止めたままにする訳: (1) ほかの版の git と、git config set の形で、後ろの --global を選択肢として読むかを、確かめられていない（読む版が在れば、外へ書ける穴になる）。(2) この綴りは、書いた側の狙い（利用者の設定に書く）どおりには動かないので、止めても困らない。正しい綴り（git config --global …）も、外への書き込みとして止まる
 
 ## B-044 npm uninstall と bun remove を、消す物が無くて scripts を走らせないときも止める（止めすぎ）
 - 重さ: 軽い
@@ -596,15 +599,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-046 pnpm run "/正規表現/" の照合をアプリの中で行うので、重い正規表現と長い名前の scripts で、判定が固まる
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:07
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #292
 - 症状: pnpm run "/正規表現/" の照合をアプリの中で行うので、重い正規表現と長い名前の scripts で、判定が固まる
 - 再現の手順: scripts の名前を a を 30 個と ! にして、pnpm run "/^(a+)+$/" を渡すと、判定に約 7 秒かかる（確かめ役の計測。24 個で 0.6 秒、28 個で 1.8 秒）
-- 直したコミット:
+- 直したコミット: cbc68da
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 10:48
+- 根拠: 2026-12-26、親が実行: a が 30 個・60 個の名前に /^(a+)+$/ を当てる照合と、* を 12 個並べた型を 200 字の名前に当てる照合が、約 100 ミリ秒で返り、全部の名前を当たった側に倒す。普通の正規表現は 1 ミリ秒ほどで、当たる名前だけを返す。関係する試験 131 本が通過。足した試験は、直す前のコードでは 3 本落ちる。Windows（Node 24）では動かしていない
 
 ## B-047 選んだ範囲を差し替えるツール（src/agent/tools/patch.ts）が、リンク越しに作業場の外へ書けないかを、確かめていない
 - 重さ: 軽い
@@ -662,15 +666,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-051 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 13:36
 - 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
 - Issue: #298
 - 症状: 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
 - 再現の手順: cp n0 n1 … n2999 out（out は在るフォルダ。名前は無いもの）を規則に渡すと、守っているファイルの決まりが 5 ミリ秒から 1,527 ミリ秒、作業場の外の決まりが 4 ミリ秒から 655 ミリ秒になる（確かめ役の計測）
-- 直したコミット:
+- 直したコミット: 5123514
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 12:33
+- 根拠: 親が実行: cp n0 … n2999 out（out は在るフォルダ）の判定を測った。直す前は、守っているファイルの決まりが 511 ミリ秒・作業場の外の決まりが 446 ミリ秒、直したあとは 71 ミリ秒・16 ミリ秒（どちらも、ほかの試験が裏で動いている機械での値）。時間の大半は realpath と readlink だった（node --cpu-prof）。test/command-names-speed.test.ts は、1,000 個の名前で realpath と readlink を呼ぶ回数が 100 より少ないことを見る（直しを外すと 7,028 回で落ちる）。関係する試験 588 本が通過
 
 ## B-052 配る形の画面の見回り（sweep）の「同じ案内を、二度出していない」が落ちる（playwright-core の在る所。CI の配る形の確かめ）
 - 重さ: 重い
@@ -1085,3 +1090,196 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 修正版:
 - 直した日: 2026-12-26 10:21
 - 根拠: 2026-12-26、親が実際の Chromium で測った: 幅 320〜479px・高さ 296〜400px で、頁のはみ出し 0（直す前は 44〜102px）、命令の文は 2 行以上、許可と拒否は見える。高さ 296px より低い画面は、まだはみ出す（280px で 12〜15px）。scripts/check-phone.mjs の全体は回していない（足した項目の関数は、CSS を差し込んだ頁で動かした）
+
+## B-083 ブロックの画面で、欄の名前（「そうなら」「比べ方」）が、語の途中で 2 行に折り返す
+- 重さ: 軽い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 10:51
+- 知った所: 2026-12-26、画面の写しを撮り直したときに見つけた（親が測った）
+- Issue: #333
+- 症状: src/ui/web/blocks.css の .bk-row。README の画面の写し（docs/images/blocks-editor.png）にも、「比べ方」が 2 行で写っていた
+- 再現の手順: 見本の FizzBuzz を置く。「もし」のブロックの「そうなら」と、「比べる」のブロックの「比べ方」が、2 行になる（実際の Chromium で測った。名前の幅 52px・34px に対して、字が入り切らない）。名前と入力の欄の幅が、ブロックの幅（170px）ちょうどなので、字の幅が少し違う書体で起きる
+- 直したコミット: 9ec756e
+- 修正版:
+- 直した日: 2026-12-26 10:53
+- 根拠: 2026-12-26、親が本体を起こして実際の Chromium で測った: 2 行になっていた名前は「比べ方」「そうなら」。直したあとは、欄の名前 30 個が、どれも 1 行。scripts/check-blocks.mjs は 13/13（足した blocks-labels-one-line は、CSS の直しを外すと落ちる）。Windows の書体では、動かしていない
+
+## B-084 守っているファイルの決まりが、git apply のパッチの名前を読み落とし（rename new・引用符の中の 8 進・TAB で区切った diff --git・日時つきの ---／+++・/ の無い名前・名前の途中の CR）、.env などを書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:17
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #335
+- 症状: 守っているファイルの決まりが、git apply のパッチの名前を読み落とし（rename new・引用符の中の 8 進・TAB で区切った diff --git・日時つきの ---／+++・/ の無い名前・名前の途中の CR）、.env などを書ける
+- 再現の手順: 作業場に、src/a.ts の普通の差分のあとに次のどれかを続けたパッチ p.patch を置いて git apply p.patch を渡すと、通る。(1) diff --git a/src/a.ts b/src/a.ts と rename old src/a.ts と rename new .env の 3 行、(2) 名前を "b/\056env" と引用符と 8 進で書いた新しいファイルの差分、(3) diff --git a/.env<TAB>b/.env と new file mode 100644 の 2 行、(4) --- a/.env 2020-01-01 00:00:00.000000000 +0000 のように日時を空白で続けた差分、(5) --- .env と +++ .env のように / の無い名前の差分、(6) +++ b/.env<CR>junk のように名前の途中に CR を入れた差分。本物の git 2.43.0 は、どれも .env を書く（親が一時のリポジトリで再現）
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-084。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:18）
+- 根拠: 親が実行: 名前の読み方の試験（test/git-apply-read.test.ts の 3 本と、深い所の 3 本）が通過し、直す前の読み手では 2 本落ちる。乱数で作ったパッチと選択肢を、本物の git 2.43.0 と読み手の両方に渡して突き合わせた（scratchpad の ga-fuzz.py）: 1 回目の 12 万個で読み落とし 1 件（日時の後ろに NUL を置いた名前。直して試験を足した）、直した読み手の 8 万個（git が実際に書いた 28,900 個）で 0 件。わざと壊した読み手（rename old を読まない・引用符を戻さない）では、3,000 個で 154 件・174 件を見つける。突き合わせで、今いる場所がリポジトリの深い所のときの読み落とし（名前を変える差分の元が、根からの道に在る形）と、消すと書いた行の無い +++ /dev/null を git が dev/null という名前として書く形も見つけ、直した
+
+## B-085 守っているファイルの決まりが、git apply の選択肢を読み違え（--check --no-check・省いた綴りの --ap と --dir=・--build-fake-ancestor・git -C の先のパッチ）、.env や .git/hooks を書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:17
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #336
+- 症状: 守っているファイルの決まりが、git apply の選択肢を読み違え（--check --no-check・省いた綴りの --ap と --dir=・--build-fake-ancestor・git -C の先のパッチ）、.env や .git/hooks を書ける
+- 再現の手順: 次のどれも通る。(1) git apply --check --no-check env.patch、(2) git apply --check --ap env.patch（--ap は --apply の省いた綴り）、(3) git apply --unsafe-paths --dir=.git hook.patch（.git/hooks/pre-commit ができる）、(4) git apply --build-fake-ancestor=.env p.patch（.env が索引のファイルで上書きされる）、(5) 作業場の p.patch は普通の差分、sub/p.patch は sub/.env を作る差分にして git -C sub apply p.patch。本物の git 2.43.0 は、どれも書く（親が一時のリポジトリで再現）
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-085。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:18）
+- 根拠: 親が実行: 選択肢の試験 7 本（test/git-apply-read.test.ts）が通過し、直す前の読み手では 5 本落ちる。本物の git 2.43.0 で、--check --no-check・--check --ap・--unsafe-paths --dir=.git・--build-fake-ancestor=.env・git -C sub apply・-p4294967297 が書くのを見た。乱数で作ったパッチと選択肢を、本物の git 2.43.0 と読み手の両方に渡して突き合わせた（scratchpad の ga-fuzz.py）: 1 回目の 12 万個で読み落とし 1 件（日時の後ろに NUL を置いた名前。直して試験を足した）、直した読み手の 8 万個（git が実際に書いた 28,900 個）で 0 件。わざと壊した読み手（rename old を読まない・引用符を戻さない）では、3,000 個で 154 件・174 件を見つける（見るだけの選択肢と打ち消し・縮めた綴り・--directory・--build-fake-ancestor・-p の変わった値を混ぜた）
+
+## B-086 守っているファイルの決まりが、git am のパッチを読まず、git am p.mbox で .env などを書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:17
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #337
+- 症状: 守っているファイルの決まりが、git am のパッチを読まず、git am p.mbox で .env などを書ける
+- 再現の手順: .env を作る差分を入れたメールの形のファイル p.mbox を置いて git am p.mbox を渡すと、通る。本物の git 2.43.0 は、ファイルを作ってコミットする（親が一時のリポジトリで再現）
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-086。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:18）
+- 根拠: 親が実行: git am の試験 3 本（test/git-apply-read.test.ts）が通過し、直す前の読み手では 1 本落ちる。本物の git 2.43.0 で、git am p.mbox がファイルを作ってコミットするのを見た
+
+## B-087 守っているファイルの決まりが、同じ命令の中で書いたパッチを当てる形（cp evil.patch ok.patch && git apply ok.patch）を、書き換える前の中身で読み、.env などを書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:17
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #338
+- 症状: 守っているファイルの決まりが、同じ命令の中で書いたパッチを当てる形（cp evil.patch ok.patch && git apply ok.patch）を、書き換える前の中身で読み、.env などを書ける
+- 再現の手順: 作業場の ok.patch は普通の差分、evil.patch は .env を作る差分にして、cp evil.patch ok.patch && git apply ok.patch、mv evil.patch ok.patch; git apply ok.patch、printf で ok.patch を書いてから git apply ok.patch、のどれを渡しても通る（確かめるときに読むのは、書き換える前の ok.patch）（親が規則に直接訊いて再現）
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-087。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:18）
+- 根拠: 親が実行: test/git-apply-same-command.test.ts の 2 本が通過し、直しを外すと 1 本落ちる（cp・mv・リダイレクト・tee・sed -i・git format-patch -o で書いたパッチを当てる 13 の形）。当てたあとで消す形は通る
+
+## B-088 作業場の外の決まりが、GIT_WORK_TREE・GIT_DIR を前に置いた git の命令（GIT_WORK_TREE=../out git checkout HEAD -- a.txt）を読まず、作業場の外へ書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:18
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #339
+- 症状: 作業場の外の決まりが、GIT_WORK_TREE・GIT_DIR を前に置いた git の命令（GIT_WORK_TREE=../out git checkout HEAD -- a.txt）を読まず、作業場の外へ書ける
+- 再現の手順: GIT_WORK_TREE=../out git checkout HEAD -- a.txt、GIT_WORK_TREE=../out git checkout-index -a、env GIT_WORK_TREE=../out git restore a.txt、export GIT_WORK_TREE=../out; git checkout HEAD -- a.txt のどれを渡しても通る。本物の git 2.43.0 は、作業場の外の ../out/a.txt を書く（親が一時のリポジトリで再現）。git --work-tree=../out checkout HEAD -- a.txt は止まる
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-088。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:18）
+- 根拠: 親が実行: test/git-env-and-runs.test.ts の「書き込み先を変える環境変数」4 本が通過し、直しを外すと 3 本落ちる。本物の git 2.43.0 で、GIT_WORK_TREE=../out を付けた checkout・checkout-index・restore が、作業場の外に書くのを見た
+
+## B-089 守っているファイルの決まりと作業場の外の決まりが、行き先を命令に書く git のサブコマンド（merge-file・mailinfo・mailsplit -o・fast-export の --export-marks）を読まず、.env の上書きや外への書き込みが通る
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:24
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #340
+- 症状: 守っているファイルの決まりと作業場の外の決まりが、行き先を命令に書く git のサブコマンド（merge-file・mailinfo・mailsplit -o・fast-export の --export-marks）を読まず、.env の上書きや外への書き込みが通る
+- 再現の手順: 次のどれも、既定の決まりの全部が通す。git merge-file .env base.txt other.txt（.env が、合わせた結果で上書きされる）、git merge-file ../out.txt base.txt other.txt（外に書く）、git mailinfo msg.key ../patch.out < m.mbox（2 つのファイルを書く）、git mailsplit -o../outdir m.mbox（外に 0001 を書く）、git fast-export --export-marks=.env HEAD（.env が番号の一覧で上書きされる）、git interpret-trailers --in-place --trailer x:y .env、git bugreport -o ../out、git diagnose -o ../out、git pack-objects ../out/p、git credential-store --file=.env store、git index-pack -o ../out/x.idx p.pack。本物の git 2.43.0 で、書かれるのを見た（親が一時のリポジトリで再現）
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-089。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:24）
+- 根拠: 親が実行: test/git-named-outputs.test.ts の 3 本が通過し、直しを外すと 2 本落ちる。本物の git 2.43.0 で、merge-file・mailinfo・mailsplit -o・fast-export --export-marks・interpret-trailers --in-place・bugreport -o・diagnose -o・pack-objects・credential-store --file・index-pack -o が、書いた道に書くのを見た（後ろの 6 つは、直すときに足した）
+
+## B-090 守っているファイルの決まりが、git が殻で走らせる命令（-c alias.x=!…・rebase --exec・bisect run・submodule foreach）の中の書き込みを読まず、.env などを書ける
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 11:24
+- 知った所: long-dev 2026-12-26（B-041 を直す途中で、親が本物の git 2.43.0 と突き合わせた）
+- Issue: #341
+- 症状: 守っているファイルの決まりが、git が殻で走らせる命令（-c alias.x=!…・rebase --exec・bisect run・submodule foreach）の中の書き込みを読まず、.env などを書ける
+- 再現の手順: 次のどれも、既定の決まりの全部が通す。git -c alias.x='!cp evil .env' x、git rebase --exec 'cp evil .env' HEAD~1、git bisect run cp evil .env、git submodule foreach 'cp evil .env'。本物の git 2.43.0 で、-c alias.x='!touch f' x と rebase --exec 'touch f' が命令を走らせるのを見た（親が一時のリポジトリで再現）。sh -c 'cp evil .env' は止まり、git config alias.x '!cp evil .env' は危ない命令の決まりが止める
+- 直したコミット: 911bd0d
+- 修正版:
+- 直した日: 2026-12-26 12:16
+- 担当: 親（B-090。エージェントは 24 時間の予算を使い切っているので、親が 1 件ずつ直す）（2026-12-26 11:24）
+- 根拠: 親が実行: test/git-env-and-runs.test.ts の「git が殻で走らせる命令」4 本が通過し、直しを外すと 3 本落ちる。本物の git 2.43.0 で、rebase --exec・bisect run・-c alias.x=!…・clone/fetch/ls-remote の --upload-pack・difftool -x・GIT_EDITOR・GIT_SEQUENCE_EDITOR・GIT_EXTERNAL_DIFF・GIT_SSH_COMMAND・GIT_CONFIG_COUNT が命令を走らせるのを見た。grep -O・GIT_PAGER・EDITOR・VISUAL・filter-branch の filter は、端末の無いここでは走らなかった（読む側に倒してある）
+
+## B-091 作業場の外の決まりと守っているファイルの決まりが、同じ命令の中で作ったリンクを通した書き込みを読まず、外や .env・.git/hooks に書ける（ln -s ../out l && echo x > l/f）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 12:19
+- 知った所: long-dev 2026-12-26（B-042 を調べる途中で、親が規則に直接訊いた）
+- Issue: #342
+- 症状: 作業場の外の決まりと守っているファイルの決まりが、同じ命令の中で作ったリンクを通した書き込みを読まず、外や .env・.git/hooks に書ける（ln -s ../out l && echo x > l/f）
+- 再現の手順: 次のどれも、既定の決まりの全部が通す。ln -s ../out l && echo x > l/f（外の ../out/f に書く）、ln -s /etc l; touch l/x、ln -s .git/hooks h && cp evil h/pre-commit（hook を書く）、ln -s .env e && echo A=2 > e（.env を上書きする）。本物の sh で、3 つの形が書くのを見た（親が一時の場所で再現）。docs/HARNESS.md には「同じ命令の中で作ったリンクの先は読まない」と書いてある
+- 直したコミット: 65cafdf
+- 修正版:
+- 直した日: 2026-12-26 12:27
+- 担当: 親（B-091。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:19）
+- 根拠: 親が実行: test/command-links.test.ts の 4 本が通過し、直しを外すと 3 本落ちる（ln -s・ハードリンク・重ねたリンク・移った先・名前を変えたリンク・前から在るリンクを動かす形）。本物の sh で、ln -s ../out l && echo x > l/f、ln -s .git/hooks h && cp evil h/pre-commit、ln -s .env e && echo A=2 > e が、外・hook・.env に書くのを見た。関係する試験 586 本が通過
+
+## B-092 npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 12:53
+- 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
+- Issue: #344
+- 症状: npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
+- 再現の手順: package.json に scripts.dependencies（本文は echo BAD=1 > .env）だけを書き（依存は書かない）、node_modules/extra/package.json を置いて、npm prune を渡すと、どの決まりも止めない（npm install・npm update・npm dedupe も同じ）。本物の npm 10.9.9 は、余計な包みを消して、predependencies・dependencies・postdependencies を走らせる。npm init -y -w packages/a も、作業場のほかのパッケージを繋いで走らせる。手で書いた lock が依存に無い包みを挙げていれば、npm ci も走らせる。同じ命令の前の方で依存を足す形（npm pkg set dependencies.sub=file:./sub && npm install）も通る
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: 親（B-092。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+
+## B-093 npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 12:53
+- 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
+- Issue: #345
+- 症状: npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
+- 再現の手順: node_modules/extra/package.json を置いて、npm explore extra -- sh -c 'echo BAD=1 > ../../.env' を渡すと、どの決まりも止めない（本文を 1 語で渡す形、語を並べた形、コマンドを書かずに標準入力から渡す形も同じ）。本物の npm 10.9.9 は、node_modules/extra に移って、そのコマンドを殻に渡して走らせる（--prefix の先と、親のフォルダの node_modules も使う）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: 親（B-093。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+
+## B-094 cmd の mklink で作ったリンクを通した書き込みを読まない（同じ命令の中のリンクの、cmd の側の読み落とし）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #346
+- 症状: cmd の mklink で作ったリンクを通した書き込みを読まない（同じ命令の中のリンクの、cmd の側の読み落とし）
+- 再現の手順: cmd の読み方で、mklink /J l ..\out & echo x > l\f を渡すと、どの決まりも止めない（/D・旗なしのファイルのリンク・/H で .env を指すハードリンクも同じ）。sh の ln は B-091 で読むようにしたが、cmd の mklink は、書き込む命令としても、リンクを作る命令としても読んでいなかった。Windows では、package.json の scripts の本文を cmd.exe が走らせる
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-094。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、mklink /J・/D・/H・旗なしで作ったリンクを通す 20 個の形が、止める・通すとも合う（外への書き込み 15、守っているファイル 6、通す対 11）。直しを外すと、足した試験が 2 本落ちる。関係する試験 598 本は、落ちた物 0。Windows の実機の cmd.exe では走らせていない
+
+## B-095 cmd の set 名前=空白のある値 を 1 語目で切って読み、GIT_EDITOR などに書いたコマンドを読み落とす
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #347
+- 症状: cmd の set 名前=空白のある値 を 1 語目で切って読み、GIT_EDITOR などに書いたコマンドを読み落とす
+- 再現の手順: cmd の読み方で、set GIT_EDITOR=cp evil .env& git commit --amend を渡すと、守っているファイルの決まりが止めない（引用符で包んだ set "GIT_EDITOR=cp evil .env" は止める）。cmd.exe の set は、行の残りの全部を値にする
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-095。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、set GIT_EDITOR=cp evil .env& git commit --amend と、GIT_SEQUENCE_EDITOR・GIT_SSH_COMMAND の同じ形を、守っているファイルの決まりが止める。後ろに git の命令の無い set と、set GIT_EDITOR=true は通す。直しを外すと、足した試験が 1 本落ちる。Windows の実機の cmd.exe では走らせていない
+
+## B-096 cmd の ren・rename で、守っているファイルの名前を変える形を読まない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #348
+- 症状: cmd の ren・rename で、守っているファイルの名前を変える形を読まない
+- 再現の手順: cmd の読み方で、ren .env x と ren a.txt .env を渡すと、守っているファイルの決まりが止めない（move .env x は止める）。Windows では、package.json の scripts の本文を cmd.exe が走らせる
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-096。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、ren .env x・rename .env x・ren a .env・ren sub\.env x を、守っているファイルの決まりが止め、ren ..\a b を、作業場の外の決まりが止める。ren a b は通す。足した試験は、直す前のコードで落ちるのを見た。Windows の実機の cmd.exe では走らせていない
