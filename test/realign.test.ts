@@ -967,6 +967,121 @@ describe('履歴を書き換えずに main を取り込む（--merge）', () => 
     assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
   });
 
+  /**
+   * main から切った 2 本のブランチ（one は base.txt を変え、two は two.txt を足す）を、どちらも手元に取り込んだ形。
+   * 手元には、まだ main に入っていない自分のコミット（a.txt・b.txt）が先に在る。ブランチの先頭を返す
+   */
+  const twoSides = (r: Clone): { one: string; two: string } => {
+    r.git('checkout', '-q', '-b', 'one', 'main');
+    const one = r.commit('base.txt', 'one\n', '1 本目の先頭');
+    r.git('checkout', '-q', '-b', 'two', 'main');
+    const two = r.commit('two.txt', 'two\n', '2 本目の先頭');
+    r.git('checkout', '-q', 'work');
+    for (const side of ['one', 'two']) r.git('merge', '-q', '--no-ff', '--no-edit', side);
+    return { one, two };
+  };
+  /** 手元で、1 本目か 2 本目のブランチの変更を打ち消す */
+  const undo = (r: Clone, side: 'one' | 'two'): void => {
+    if (side === 'one') {
+      r.commit('base.txt', 'base\n', '1 本目の打ち消し');
+    } else {
+      r.git('rm', '-q', 'two.txt');
+      r.git('commit', '-q', '-m', '2 本目の打ち消し');
+    }
+  };
+  /** 打ち消しが残っているか。残っていれば、main との差分に、打ち消したファイルが出る */
+  const undone = (r: Clone, side: 'one' | 'two'): void => {
+    assert.equal(r.git('ls-tree', '--name-only', 'HEAD'), side === 'one' ? 'a.txt\nb.txt\nbase.txt\ntwo.txt' : 'a.txt\nb.txt\nbase.txt');
+    assert.equal(r.git('show', 'HEAD:base.txt'), side === 'one' ? 'base' : 'one');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), side === 'one' ? 'a.txt\nb.txt\nbase.txt' : 'a.txt\nb.txt\ntwo.txt');
+  };
+
+  test('**別々の PR でマージした 2 本のブランチを、どちらも手元に取り込んである形で、渡さなかった方を手元で打ち消していたら、打ち消しを消さずに止まる**', async () => {
+    for (const side of ['one', 'two'] as const) {
+      const r = await clone();
+      const heads = twoSides(r);
+      land(r, 'one');
+      land(r, 'two');
+      undo(r, side);
+      const other = side === 'one' ? heads.two : heads.one;
+      const named = new RegExp(`${short(other)}[^]*とは別のブランチから手元に取り込んだ ${short(heads[side])} ${side === 'one' ? '1' : '2'} 本目の先頭`
+        + '[^]*git merge --no-ff --no-commit origin/main[^]*git diff HEAD');
+      stops(r, named, '--merged-head', other);
+      // 打ち消した方の先頭を基にすれば、結果は、2 本とも合わせた物を基にしたときと同じで、打ち消しが残る
+      joins(r, '--merged-head', heads[side]);
+      assert.equal(r.git('rev-parse', 'HEAD^2'), r.git('rev-parse', 'origin/main'));
+      undone(r, side);
+    }
+  });
+
+  test('**1 本目の PR のあとに main を取り込み済みで、2 本目の PR の先頭を渡しても、1 本目の打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    const { one, two } = twoSides(r);
+    land(r, 'one');
+    joins(r, '--merged-head', one);
+    land(r, 'two');
+    undo(r, 'one');
+    stops(r, new RegExp(`とは別のブランチから手元に取り込んだ ${short(one)} 1 本目の先頭`), '--merged-head', two);
+    r.git('merge', '-q', '--no-edit', 'origin/main'); // 普通のマージは、2 本目だけが入るので、打ち消しが残る
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+    undone(r, 'one');
+  });
+
+  test('**手元の変更を全部打ち消したあとに取り込んだブランチの先頭を渡しても、前に取り込んだブランチの打ち消しを消さずに止まる**', async () => {
+    const r = await clone();
+    r.git('checkout', '-q', '-b', 'one', 'main');
+    const one = r.commit('base.txt', 'one\n', '1 本目の先頭');
+    r.git('checkout', '-q', '-b', 'two', 'main');
+    const two = r.commit('two.txt', 'two\n', '2 本目の先頭');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-ff', '--no-edit', 'one');
+    land(r, 'one');
+    joins(r, '--merged-head', one);
+    // 手元の変更を全部打ち消してから 2 本目を取り込むと、マージのツリーは、2 本目の先頭と同じになる。
+    // それでも、第一の親の側（打ち消しの在る側）を辿って、1 本目を見つける
+    r.git('rm', '-q', 'a.txt', 'b.txt');
+    r.commit('base.txt', 'base\n', '全部の打ち消し');
+    r.git('merge', '-q', '--no-ff', '--no-edit', 'two');
+    assert.equal(r.git('rev-parse', 'HEAD^{tree}'), r.git('rev-parse', `${two}^{tree}`));
+    land(r, 'two');
+    stops(r, new RegExp(`とは別のブランチから手元に取り込んだ ${short(one)} 1 本目の先頭`), '--merged-head', two);
+    r.git('merge', '-q', '--no-edit', 'origin/main'); // 普通のマージは、2 本目だけが入るので、打ち消しが残る
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'base');
+    assert.equal(r.git('ls-tree', '--name-only', 'HEAD'), 'base.txt\ntwo.txt');
+  });
+
+  test('前に取り込んだ PR の中身を、次の PR のブランチが main から引き継いで書き換えていても、次の PR の先頭を渡せば止まらない', async () => {
+    const r = await clone();
+    r.git('checkout', '-q', '-b', 'one', 'main');
+    const one = r.commit('base.txt', 'one\n', '1 本目の先頭');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-ff', '--no-edit', 'one');
+    land(r, 'one');
+    joins(r, '--merged-head', one);
+    // 2 本目は、1 本目が入ったあとの main から切って、同じファイルを書き換える。1 本目の先頭は、2 本目の履歴には無いが、中身は在る
+    r.git('checkout', '-q', '-b', 'two', 'main');
+    const two = r.commit('base.txt', 'two\n', '2 本目の先頭');
+    r.git('checkout', '-q', 'work');
+    r.git('merge', '-q', '--no-ff', '--no-edit', 'two');
+    r.commit('new.txt', 'new\n');
+    land(r, 'two');
+    joins(r, '--merged-head', two);
+    assert.equal(r.git('show', 'HEAD:base.txt'), 'two');
+    assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'a.txt\nb.txt\nnew.txt');
+  });
+
+  test('2 本のブランチを別々の PR でマージしていても、手元で打ち消していなければ、どちらの先頭を渡しても止まらない', async () => {
+    for (const side of ['one', 'two'] as const) {
+      const r = await clone();
+      const heads = twoSides(r);
+      land(r, 'one');
+      land(r, 'two');
+      r.commit('new.txt', 'new\n');
+      joins(r, '--merged-head', heads[side]);
+      assert.equal(r.git('diff', '--name-only', 'origin/main...HEAD'), 'a.txt\nb.txt\nnew.txt');
+    }
+  });
+
   test('**PR を開いたあとに打ち消して main を取り込んでいても、PR の先頭を渡せば打ち消しが残り、取り込んだあとのコミットでは止まる**', async () => {
     const r = await clone();
     r.commit('base.txt', 'one\n');
