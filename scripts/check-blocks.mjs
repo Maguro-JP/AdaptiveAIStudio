@@ -7,11 +7,12 @@
  * 1 行ずつ「== PASS <id>: …」「== FAIL <id>: …」を出し、最後に「== 結果: n/m」。1 つでも落ちたら 1 で終わる。
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { findAppBrowser } from '../src/core/app-window.ts';
 import { liveTruth, weatherGroup } from './work-judge.mjs';
+import { connect, emptyGraph, makeNode, serializeFile } from '../src/ui/web/blocks-core.js';
 
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -280,6 +281,42 @@ const CHECKS = [
       const top = await page.locator('#puzzle > .bk-stack > .bk-block').count();
       if (top !== 2) return { ok: false, why: `落としたあとの一番上の階のブロックが ${top} 個（くり返すと表示の 2 個のはず）` };
       return { ok: true, why: `出た: ${got.lines.join(',')}。引いて落とした「表示」が一番下に入った` };
+    },
+  },
+  {
+    id: 'blocks-tidy-fits',
+    what: '40 個つないだ図を小さいウィンドウ（800×500）で開いて 整える。どの向きでも、全部のブロックが置く所に入る',
+    async run() {
+      const g = emptyGraph();
+      for (let i = 1; i <= 40; i += 1) {
+        g.nodes.push(makeNode(i === 1 ? 'text' : 'join', `n${i}`, 40, 40));
+        if (i > 1) connect(g, { node: `n${i - 1}`, port: 'out' }, { node: `n${i}`, port: 'a' });
+      }
+      if (g.links.length !== 39) return { ok: false, why: `線が ${g.links.length} 本（39 本のはず）` };
+      writeFileSync(join(work, 'long.blocks.json'), serializeFile(g, undefined, 'graph'));
+      const before = page.viewportSize();
+      await page.setViewportSize({ width: 800, height: 500 });
+      try {
+        const seen = [];
+        for (const dir of ['ttb', 'wrap', 'ltr']) {
+          // 毎回開き直す。前のお知らせの行の数が、整えたあとの行の数と違う所から始める
+          await page.click(`[data-dir="${dir}"]`);
+          await page.click('#openOne');
+          await page.locator('#askList button', { hasText: 'long.blocks.json' }).click();
+          await page.waitForFunction(() => /開きました/.test(document.getElementById('note')?.textContent ?? ''), null, { timeout: 15_000 });
+          await page.click('#tidy');
+          const got = await page.evaluate(() => {
+            const s = document.getElementById('stage').getBoundingClientRect();
+            const all = [...document.querySelectorAll('.bk-node')].map((e) => e.getBoundingClientRect());
+            return { all: all.length, out: all.filter((b) => b.left < s.left - 0.5 || b.top < s.top - 0.5 || b.right > s.right + 0.5 || b.bottom > s.bottom + 0.5).length };
+          });
+          if (got.all !== 40 || got.out) return { ok: false, why: `${dir}: ${got.all} 個のうち ${got.out} 個が置く所からはみ出した` };
+          seen.push(dir);
+        }
+        return { ok: true, why: `${seen.join('・')} で 40 個とも置く所に入った` };
+      } finally {
+        await page.setViewportSize(before);
+      }
     },
   },
 ];

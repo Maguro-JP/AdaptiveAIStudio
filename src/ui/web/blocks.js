@@ -302,7 +302,10 @@ function applyView() {
   $('world').style.transform = `translate(${S.pan.x}px, ${S.pan.y}px) scale(${S.zoom})`;
 }
 
-/** 全部のブロックが見えるように、大きさと位置を合わせる（大きくはしない） */
+/**
+ * 全部のブロックが見えるように、大きさと位置を合わせる（大きくはしない）。
+ * お知らせ（note）を出したあとに呼ぶ。お知らせが折り返すと、置く所の高さが縮む。
+ */
 function fitView() {
   const r = $('stage').getBoundingClientRect();
   Object.assign(S, fitGraphViewport(S.graph, r.width, r.height));
@@ -1092,8 +1095,8 @@ async function open() {
   S.fileName = name;
   remember();
   renderAll();
-  if (S.view === 'graph') { fitView(); applyView(); }
   note(parsed.problems.length ? `開きました（${parsed.problems.join('、')}）` : `開きました: ${name}`);
+  if (S.view === 'graph') { fitView(); applyView(); }
 }
 
 /* ---------- 見方と向き ---------- */
@@ -1204,7 +1207,7 @@ $('openOne').onclick = () => void open();
 $('newOne').onclick = () => { S.pan = { x: 0, y: 0 }; S.zoom = 1; S.minZoom = 0.3; S.graph = emptyGraph(); S.workflow = emptyWorkflow(); S.fileName = ''; S.shown.clear(); S.failed = undefined; remember(); renderAll(); armTrigger(); note('空にしました（↶ で戻せます）'); };
 $('undo').onclick = doUndo;
 $('redo').onclick = doRedo;
-$('tidy').onclick = () => { autoLayout(S.graph, S.dir, { width: $('stage').clientWidth }); remember(); fitView(); renderGraph(); note(`${DIRECTIONS[S.dir].title}に並べ直しました（中身は同じです）`); };
+$('tidy').onclick = () => { autoLayout(S.graph, S.dir, { width: $('stage').clientWidth }); remember(); note(`${DIRECTIONS[S.dir].title}に並べ直しました（中身は同じです）`); fitView(); renderGraph(); };
 $('aiBuild').onclick = () => void aiBuild();
 $('copyCode').onclick = async () => {
   const text = wrapForNode(currentCode().code);
@@ -1229,8 +1232,8 @@ $('sample').onchange = () => {
   else { S.graph = autoLayout(v === 'fizz' ? sampleFizzBuzz() : sampleHello(), S.dir, { width: $('stage').clientWidth || 1600 }); S.view = 'graph'; }
   remember();
   renderAll();
-  if (S.view === 'graph') { fitView(); applyView(); }
   note('見本を置きました。▶ 動かす で動きます');
+  if (S.view === 'graph') { fitView(); applyView(); }
 };
 document.addEventListener('keydown', (e) => {
   if (e.target.closest?.('input,textarea,select,dialog')) return;
