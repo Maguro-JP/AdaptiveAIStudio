@@ -656,7 +656,13 @@ class Walk {
       // 同じ綴りにそろえる（Windows の一時のフォルダは `RUNNER~1` のような短い名前で渡り、綴りのままでは同じ場所と読めなかった）
       const cwds = [await landing(at, '.', true) ?? at, ...(w.cwd === undefined ? [] : [here ?? w.cwd])];
       if (call.inner && !call.choose) {
-        await this.runs({ via, dir: at, name: '', body: this.textOf(call.inner) }, w, depth);
+        // `npm explore 包み -- 命令` は、npm の根の node_modules/包み で走る。全体（`-g`）の物は、作業場の外に在る
+        const places = call.under === undefined ? [at]
+          : call.elsewhere ? [join(dirname(this.realRoot), call.under)] : (await this.npmRoots(at, call.up === true)).map((dir) => join(dir, call.under!));
+        for (const dir of places) {
+          await this.runs({ via, dir, name: '', body: this.textOf(call.inner) }, w, depth);
+          if (this.found !== undefined || this.gaveUp) return;
+        }
       } else {
         for (const pkg of await this.packagesOf(call, at, cwds, via)) {
           if (call.edit) {
@@ -674,6 +680,21 @@ class Walk {
       }
       if (this.found !== undefined || this.gaveUp) return;
     }
+  }
+
+  /**
+   * npm が根と見るフォルダの候補。`--prefix` を書いていれば、その先。無ければ、今いる場所から作業場の根までの、package.json か node_modules の在る
+   * フォルダの全部（作業場のほかのパッケージの中では、npm は、作業場の根を使う。どれになるかを決めずに、全部で読む）。無ければ、今いる場所。
+   */
+  private async npmRoots(at: string, up: boolean): Promise<string[]> {
+    const start = await landing(at, '.', true) ?? at;
+    if (!up) return [start];
+    const found: string[] = [];
+    for (let dir = start; ; dir = dirname(dir)) {
+      if (await isFolder(join(dir, 'node_modules')) || await landingExists(join(dir, 'package.json'))) found.push(dir);
+      if (dir === this.realRoot || dir === dirname(dir)) break;
+    }
+    return found.length > 0 ? found : [start];
   }
 
   /** `sh -c '命令'`・`eval 命令` の中の命令を読む。 */

@@ -7,7 +7,7 @@
  * 対応は、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を走らせて確かめた物。
  */
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { options, type Options } from './command-writes.ts';
 import { selectFiltered, selectNamed, type Package, type Scripts } from './package-manifest.ts';
 import { BUN, NPM, NPX, PNPM, PNPM_REST, PNPM_RUN, YARN, YARN_BOUND, YARN_FLAGS, abbreviated, nopt } from './package-options.ts';
@@ -36,6 +36,10 @@ export interface ScriptCall {
   picks?(pkg: Package, at: { cwds: string[]; member: boolean }): Pick[];
   /** scripts でなく、渡された命令を走らせる形（`npm exec -c '命令'`・`yarn exec 命令`）。 */
   inner?: { words: string[] } | { text: string };
+  /** 渡された命令が走る場所を、npm の根（`--prefix` の先か、package.json か node_modules の在る、いちばん近い親）から数えた道（`npm explore 包み` の `node_modules/包み`）。 */
+  under?: string;
+  /** `under` の道が、作業場の外（全体の node_modules）に在る。 */
+  elsewhere?: true;
   /** 走らせるのでなく、scripts を書き換える形（`npm pkg set scripts.x=…`）。 */
   edit?: Record<string, string>;
 }
@@ -150,6 +154,8 @@ function npmCalls(args: readonly string[]): ScriptCall[] {
     const dir = folder(word);
     return dir === undefined ? [] : [{ tool: 'npm', dir, picks: () => picks }];
   });
+  // node_modules を組み直す命令は、中が変われば、dependencies の scripts を走らせる。変わるかどうかは、判定の時の node_modules と lock の中身で決まり、
+  // 同じ命令の前の方でも変えられるので、走る物として読む（依存を書いていなければ走らないと読んで、読み落としていた。帳簿の B-092）
   const changes = bare || global || got.flag('dry-run') || got.flag('package-lock-only') ? [] : CHANGED;
   /** 入れる命令。作業場の根と、作業場のほかのパッケージの物も走る。 */
   const installs = (given: readonly string[], hooks: Pick[]): ScriptCall[] => (bare ? [] : [
@@ -157,7 +163,7 @@ function npmCalls(args: readonly string[]): ScriptCall[] {
     { ...base, choose: (at) => (got.flag('workspaces') === false ? [at.near] : [at.root, ...members(at)]), picks: (pkg, { cwds, member }) => {
       if (member) return LINKED;
       const others = given.filter((word) => !same(word, pkg.dir, cwds));
-      return [...(others.length > 0 || pkg.deps.length > 0 || pkg.workspaces ? changes : []), ...(others.length === 0 ? hooks : [])];
+      return [...changes, ...(others.length === 0 ? hooks : [])];
     } },
   ]);
   const run = (name: string, given: readonly string[]): ScriptCall[] => near(({ scripts }) => {
@@ -194,6 +200,17 @@ function npmCalls(args: readonly string[]): ScriptCall[] {
       // 作業場のほかのパッケージの版を上げると、入れ直しも走る
       return [...near(() => VERSION), ...(base.choose ? [{ ...base, choose: (at: Workplace) => [at.root, ...at.members], picks: (_: Package, { member }: { member: boolean }) => (member ? LINKED : changes) }] : [])];
     case 'pkg': return rest[0] === 'set' ? [{ ...base, edit: edits(rest.slice(1), got.flag('json') === true) }] : [];
+    // 作業場のパッケージを作る形（`npm init -w packages/a`）は、作ったあとに、作業場の根で node_modules を組み直す
+    case 'init': return (names.length > 0 || every) && got.flag('workspaces-update') !== false && changes.length > 0
+      ? [{ tool: 'npm', dir: base.dir, up: base.up, choose: (at) => [at.root], picks: () => changes }] : [];
+    case 'explore': {
+      // `npm explore 包み -- 命令` は、node_modules/包み に移って、語を空白で繋いだ文を、殻に渡す（帳簿の B-093）。命令を書かない形は、殻が標準入力から読むので、読まない
+      const [name, ...given] = rest;
+      // npm は、名前の `..` を落としてから、node_modules に繋ぐ
+      const inside = name === undefined ? '' : join('/', name).replace(/^[\\/]+/, '');
+      if (inside === '' || given.length === 0) return [];
+      return [{ tool: 'npm', dir: base.dir, up: base.up, under: join('node_modules', inside), ...(global ? { elsewhere: true as const } : {}), inner: { text: given.join(' ') } }];
+    }
     case 'exec': {
       const text = got.values('call').at(-1);
       const place = { dir: base.dir, choose: base.choose };

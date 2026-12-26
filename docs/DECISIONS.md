@@ -189,6 +189,7 @@
 - 同じ命令の中で作ったリンクは、後ろの書き込みを、リンクの先でも照らす
 - フォルダに無い名前は、辿らずに、その名前のまま読む
 - 決まりに命令を訊く試験は、殻を名指す
+- npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14797,3 +14798,12 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: 試験のときだけ、OS の殻の決め方を環境変数で替える（製品のコードに、読み方を替える入口が増える。入れた環境で、決まりが命令を違う殻で読む）。前から在る試験を全部書き直す（数が多い。増やさない形にして、触るときに直す）
 - 確かめていないこと: Windows の実機での cmd.exe の動き（`set` の値の終わりの空白、`mklink` の権限）。読み方は、cmd.exe の文書と、名指した試験で確かめた（自律の回での決定。利用者は言っていない）
 - 触る場所: `test/shell-named.test.ts`（`KNOWN`）、`src/harness/command-boundary.ts`（`simple` の `set`・`linked` の `mklink`）、`src/harness/command-writes.ts`（`mklinkCall`・`RENAMES`）
+
+## 2026-12-26 npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
+
+- 決めたこと: 守りは、npm が node_modules を組み直す命令（install・ci・uninstall・update・dedupe・prune・link・`audit fix`・`init -w`）を、predependencies・dependencies・postdependencies を走らせる物として読む（帳簿の B-092）。`--ignore-scripts`・`--dry-run`・`--package-lock-only`・`-g` のときだけ、走らないと読む。`npm explore 包み -- 命令` は、渡した命令を、node_modules/包み で走る物として読む（帳簿の B-093）
+- 理由: 今までは、依存も workspaces も書いていない package.json なら走らないと読んでいた。本物の npm 10.9.9 は、node_modules の中が変われば走らせる（arborist の reify.js。組み直した差分が空でないとき）。依存を書いていなくても、node_modules に余計な物（包み、package.json の無いフォルダ、ただのファイル）が在るときの install・prune・update・dedupe、作業場のほかのパッケージを繋ぐ `npm init -w`、依存に無い包みを lock が挙げているときの `npm ci` で走った。scripts.dependencies に `echo BAD=1 > .env` を書いて `npm prune` を渡すと、どの決まりも止めなかった
+- 帳簿の B-044（消す物が無くて scripts を走らせないときも、`npm uninstall` と `bun remove` を止める）は、直さない物にした: 走るかどうかは、判定の時の node_modules・lock・package.json の中身で決まり、同じ命令の前の方（`mkdir node_modules/x`・`npm install ./sub --no-save --ignore-scripts`・`bun add ./sub --ignore-scripts`）で変えられる。走らないと読める条件を足すと、その条件を同じ命令の中で崩す形が読み落としになる。止めすぎになるのは、本文が守っているファイルか作業場の外に書く scripts を持っていて、しかも消す物の無い命令（何もしない命令）を渡したときだけで、作業は止まらない。bun は、依存の欄が 1 つも無いときだけ何も走らせず、ほかの依存が在れば、名指した物が無くても入れ直して走らせる（bun 1.4.4 で見た）
+- 選ばなかった案: node_modules の中身を判定の時に読んで、変わらないと分かるときだけ通す（同じ命令の前の方で作れる。lock が挙げていれば入る。読む物が増えるほど、崩し方も増える）
+- 読まない物（文書に書いた）: 殻でない物に本文を渡す `--script-shell`、命令を書かない `npm explore`、包みのツールそのものが書く先（今いるフォルダ、pack の行き先、`--cache`・`--logs-dir`、`-g --prefix`）。作業場の外へ移ってから入れる形（`cd .. && npm install`）は、今は通る。読むようにするかは、次の開発の候補（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/package-calls.ts`（`npmCalls` の `changes`・`installs`・`init`・`explore`）、`src/harness/command-boundary.ts`（`packageScripts`・`npmRoots`）、`test/npm-reify-and-explore.test.ts`

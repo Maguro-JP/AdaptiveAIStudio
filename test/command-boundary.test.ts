@@ -459,7 +459,8 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     const pnpm = 'preinstall / install / postinstall / prepare / postprepare';
     const rebuilt = 'preinstall / install / postinstall';
     await ran(root, {
-      'npm install ./': npm, 'npm rebuild': rebuilt, 'npm rebuild left-pad': '', 'npm link': 'preinstall / prepare / install / postinstall', 'npm install left-pad': 'dependencies',
+      // 自分を指して入れる形も、node_modules の中が変われば、dependencies の scripts が走る（帳簿の B-092）
+      'npm install ./': `dependencies / ${npm}`, 'npm rebuild': rebuilt, 'npm rebuild left-pad': '', 'npm link': 'preinstall / prepare / install / postinstall', 'npm install left-pad': 'dependencies',
       'npm uninstall left-pad': 'dependencies', 'npm install left-pad --dry-run': '', 'npm install left-pad --ignore-scripts': '', 'npm audit': '',
       'npm pack ./': 'prepack / prepare / postpack', 'npm publish ./ --dry-run': 'prepublishOnly / prepack / prepare / postpack', 'npm pack --ignore-scripts=false': 'prepack / prepare / postpack',
       'pnpm rebuild': 'preinstall / install / postinstall / prepublish / prepare', 'pnpm prune': pnpm, 'pnpm update --offline': pnpm, 'pnpm dedupe --offline': pnpm, 'pnpm install --offline': pnpm,
@@ -570,9 +571,11 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     await writeFile(join(real, 'packages', 'b', 'package.json'), JSON.stringify({ name: 'b', scripts: echoes('x', 'b:') }));
     await scripts(real, echoes('x preinstall install postinstall prepublish prepare postprepare dependencies'));
     await ran(root, {
-      'npm install ./': 'preinstall / install / postinstall / prepublish / prepare / postprepare',
+      // 同じ場所と読めなければ、prepublish と postprepare は走らない（フォルダを指して入れた物の scripts になる）
+      'npm install ./': 'dependencies / preinstall / install / postinstall / prepublish / prepare / postprepare',
       'pnpm --filter ./packages/b x': 'b:x',
     });
+    assert.equal((await scriptRuns('npm install ./', root)).some((r) => r.name === 'postprepare'), true, '`./` を、作業場の根と同じ場所と読めていない');
   });
 
   test('同じ命令の前の方で書き換えた package.json を読む', async () => {

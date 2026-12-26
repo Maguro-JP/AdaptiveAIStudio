@@ -116,7 +116,12 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
   外さない。名前の途中の `**` と、`.` で始まる名前のフォルダは外さない）。並びに書いていなくても、bun の `run --filter` と pnpm の `-r` は、下のフォルダを見る
 - 同じフォルダに package.json・package.json5・package.yaml のうち 2 つが在ると、pnpm は、`-r`・`--filter`・install では、1 つを読む時と違う方の scripts を
   走らせる。どちらかを決めずに、訳を言って止める（`cd p/a && pnpm run x` のように 1 つを読む形は、package.json を読む）
-- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
+- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む。
+  `npm explore 包み -- 命令` は、npm の根（`--prefix` の先か、package.json か node_modules の在る親）の node_modules/包み で走る物として読む
+  （全体の `-g` は、作業場の外で走る物として読む）
+- npm が node_modules を組み直す命令（install・ci・uninstall・update・dedupe・prune・link・`audit fix`・作業場のパッケージを作る `init -w`）は、
+  predependencies・dependencies・postdependencies を走らせる物として読む。npm は、node_modules の中が変わったときだけ走らせるが、変わるかどうかは、
+  判定の時の node_modules と lock の中身で決まり、同じ命令の前の方でも変えられる。`--ignore-scripts`・`--dry-run`・`--package-lock-only`・`-g` では走らない
 - 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
 - bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。行をまたぐ `packages: [ … ]`、
   語だけの `scripts: { … }`（値は、`echo -p .` のように、語を空白で並べてよい）と `dependencies: {}`、次の行に在る値と続く値（空白 1 つで繋ぐ。`name` の値も同じ）、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml は読む。
@@ -133,6 +138,9 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
 
 読まない物は、ほかの書き換え方（`sed -i`・`echo … > package.json`）の後の package.json、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
 `.yarnrc`・`bunfig.toml`）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中。
+殻でない物に本文を渡す `--script-shell`（`npm run x --script-shell=python3`）と、命令を書かない `npm explore 包み`（殻が、標準入力から命令を読む）も読まない。
+包みのツールそのものが書く先（今いるフォルダの node_modules と lock、`npm pack --pack-destination`・`yarn pack --filename`・`pnpm pack --out` の行き先、
+`--cache`・`--logs-dir`、`-g --prefix`）も読まないので、作業場の外へ移ってから入れる形（`cd .. && npm install`）は通る。
 
 ### 実際の挙動
 
