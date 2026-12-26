@@ -653,6 +653,19 @@ describe('スマホから届く口', () => {
         }
       }
 
+      // 綴りを変えた口も届かない（一覧は、メソッドと道のちょうどの組で照らす）
+      for (const [method, p] of [
+        ['PUT', '/api/config?x=1'], ['PUT', '/api/config/'], ['PUT', '//api/config'], ['PUT', '/api/%63onfig'], ['PUT', '/API/CONFIG'],
+        ['PUT', '/api/events/../config'], ['POST', '/api/phone/../quit'], ['PATCH', '/api/config'], ['OPTIONS', '/api/config'], ['POST', '/api/events'],
+      ] as const) {
+        assert.equal((await call(lan, method, p, { workRoot: other })).status, 403, `${method} ${p} にスマホから届いた`);
+      }
+      assert.equal(await workRoot(), was, '綴りを変えた口で、作業場が変わった');
+      // 問い合わせの付いた、一覧に在る口は、今までどおり届く（スマホの画面は、頼みを開くときに ?id= を付ける）
+      for (const p of ['/api/approvals?x=1', '/api/requests?id=none', '/phone.html?v=2']) {
+        assert.notEqual((await call(lan, 'GET', p)).status, 403, `GET ${p} を止めた（スマホの画面が使う口）`);
+      }
+
       // PC の画面の口は変わらない
       assert.equal((await call(base, 'GET', '/app.js')).status, 200);
       assert.equal((await call(base, 'PUT', '/api/config', { workRoot: other })).status, 200);
