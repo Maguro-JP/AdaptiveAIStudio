@@ -419,7 +419,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
-- 担当: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
+- 担当: B-032（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）、前: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
 - 根拠: 2026-12-23: open の PR #256（head aca890d。4 ファイル: src/ui/web/blocks.js、blocks-core.js、blocks-core.d.ts、test/blocks-core.test.ts）が、同じ所（fitView の倍率の下限 0.3 と、ホイールの下限）を直している。gh api の pulls/256 は state=open、mergeable=false、mergeable_state=dirty（main と衝突）。担当の報告では、衝突は blocks.js と test/blocks-core.test.ts の import の一覧の 2 か所。人の PR なので触っていない
 
 ## B-033 run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
@@ -962,3 +962,30 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 担当: B-073（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）
+
+## B-074 スマホのトークンを持っていれば、LAN の口から、PC の設定の口（PUT /api/config など）まで呼べる（スマホの画面が使わない口も通す）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 09:12
+- 知った所: Issue #261 の 2026-12-23 11:30 ほか（詳しい説明は 2026-12-08 16:20 の回）
+- Issue:
+- 症状: docs/PHONE.md の「守り」が約束しているのは、スマホの設定を変えられないことまでで、約束には反していない。ただ、LAN の口は平文の HTTP なので、トークンを知った物が届く範囲は、スマホの画面が使う口だけに絞る方が安全。重さは、迷ったので重い側にした
+- 再現の手順: 「スマホから使う」を入れ、POST /api/phone/pair でトークンを取り、LAN の口に、その Cookie を付けて PUT /api/config {"workRoot":"別のフォルダ"} を送ると、200 が返り、作業場が変わる（トークンなしは 401。スマホの設定の POST /api/phone は 403）。src/ui/server.ts の #phoneGate は、トークンが通ると /api/phone 以下だけを断り、ほかは全部通す。/api/config の PUT と /api/mcp/github に、スマホから来たかの見分けは無い（読み手が動かした報告の写し。/api/mcp/github・/api/update・/api/quit は、コードを読んだだけ）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-074（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）
+
+## B-075 テストの数の比べ方（compareTests）が、作業の前に読めなかったテストのファイルを見ないので、比べられないのに ok と返す（分からないと言わない）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 09:12
+- 知った所: Issue #261 の 2026-12-23 11:30 ほか（詳しい説明は 2026-12-06 の回）
+- Issue:
+- 症状: テストの数の比べ方（compareTests）が、作業の前に読めなかったテストのファイルを見ないので、比べられないのに ok と返す（分からないと言わない）
+- 再現の手順: compareTests({files:new Map(),totalCases:0,totalFiles:0,unreadable:new Set(['test/a.test.ts'])}, {files:new Map(),totalCases:0,totalFiles:0}) が { ok: true } を返し、unsure が付かない（読み手が動かした報告の写し）。src/agent/test-integrity.ts の compareTests は、after.unreadable だけを見て、before.unreadable を見ない。src/core/session.ts の 1067 行と 2307 行の辺りは、作業の前の記録が無いと { ok: true } にする
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-075（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）
