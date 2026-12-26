@@ -955,15 +955,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-072 README と docs の画面の画像が古い（blocks-editor.png は、見方のボタンが 2 つの頃の画面。phone-chat.png と phone-requests.png は、押す所の高さを直す前）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 17:13
 - 知った所: long-dev 2026-12-23（B-036・B-037 の担当の報告）
 - Issue: #321
 - 症状: README と docs の画面の画像が古い（blocks-editor.png は、見方のボタンが 2 つの頃の画面。phone-chat.png と phone-requests.png は、押す所の高さを直す前）
 - 再現の手順: README.md の 16 行目と docs/BLOCKS.md の docs/images/blocks-editor.png を、今のブロックの画面（見方と向きの押しボタンが 7 個）と比べる。docs/PHONE.md の phone-chat.png と phone-requests.png は、scripts/check-phone.mjs が撮る（切り替えと札のボタンの高さが 44px から 48px に変わった）
-- 直したコミット:
+- 直したコミット: b47ff96
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 15:50
+- 担当: 親（B-072。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 15:50）
+- 根拠: 2026-12-26、親が実行: blocks-editor.png は 6b8f224 で撮り直してある。残りの 2 枚（phone-chat.png・phone-requests.png）は、scripts/shot-phone.mjs（npm run shot:phone）で撮り直し、2 枚とも目で見た（日本語が読める。会話は「1234 × 5678 は?」の答えが出た所、頼みは、答え・「確かめ（試験）: 通りました」・変えたファイル（1）・「やり直す」が見える。大きさは前と同じ 1170 × 1992）。main で回した CI の確かめ（phone のジョブ）の写しは、日本語の字が全部四角だったので、使っていない。日本語のフォントを外した設定で台本を回すと、撮らずに終了コード 1 で止まる。docs-images・wording・publishing・lenient-reads・lockfile の試験は tests 14・pass 14・fail 0。本物のスマホでは、見ていない
 
 ## B-073 スマホの横向きの低い画面で、書き換えるファイルのパスが長いと、承認の見出しが 2 行ちょうどで切れ、ファイル名が隠れたまま「許可」を押せる
 - 重さ: 軽い
