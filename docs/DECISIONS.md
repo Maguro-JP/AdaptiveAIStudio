@@ -202,6 +202,7 @@
 - 試験には、本物の ProgramData を渡さない（走らせ役が、回ごとの場所へ向ける）
 - 動いている版は、`ps` の出力から、行を切らせずに、ASCII でない所を決め打ちにせずに探す
 - push の手前の確かめは、配る形を、空白と全角の入った道に置いて回す。ProgramData に見立てた場所が変わらないことも見る
+- 配る形の確かめ（check:bundle）も、空白と全角の入った道に組む（前の節の、Windows の書き方を直す）
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14958,3 +14959,12 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 見ていないもの: 配る形の確かめ（`npm run check:bundle`。smoke と doctor と自己診断を通す）は、まだ、扱いにくい道に置いていない。製品のコードだけを変えた PR では、この段は試験を選ばない（前からの決まり）
 - 触る場所: `scripts/bundle-tests.mjs`（`awkwardName`・`plantProgramData`・`programDataChanges`）、`test/bundle-tests.test.ts`、直した 3 つの試験
 - 確かめていないこと: Windows での回り方（PR の CI の Windows が、選んだ試験を、空白の入った道で回す）（自律の回での決定。利用者は言っていない）
+
+## 2026-12-26 配る形の確かめ（check:bundle）も、空白と全角の入った道に組む（前の節の、Windows の書き方を直す）
+
+- 決めたこと: 配る形の確かめ（`scripts/check-bundle.mjs`）は、配る形を、リポジトリの外の、扱いにくい名前のフォルダ（`awkwardName`）の下に組み、中の全部の試験を、同じ形の一時の場所と、ProgramData に見立てた場所を立てて回す。回のあとに、見立ての場所が変わっていれば落とす。画面を起こす段と smoke と sweep も、その道に組んだ配る形で通す
+- 直す所（1 つ前の節と、PR #364 の本文）: 「PR の CI の Windows が、選んだ試験を、空白の入った道で回す」と書いたのは、誤り。PR の CI の Windows のジョブが回すのは `npm test` だけで、配る形の中で回す段（`scripts/bundle-tests.mjs`）は、push の手前（`scripts/check.mjs`）でしか回らない。PR #364 の CI の Windows で、空白の入った道（`Program Files`）の中で回ったのは、台本の試験（`test/bundle-tests.test.ts`）が組む 2 回だけで、どちらも通った
+- 理由: Windows で、全部の試験を、空白の入った道の中で回す回が、どこにも無かった。配る形の確かめは、週に一度の回と、手で起こした回に、Windows で回る（CI の bundle / Windows）
+- 確かめ: 手元（Linux）では、試験の段（全部の試験）と、画面を起こす段が、空白と全角の入った道で通る。smoke は、この機械にモデルを読むライブラリが無いので、前と同じ所（「返ってくる」）で止まる
+- 触る場所: `scripts/check-bundle.mjs`、`test/bundle-tests.test.ts`
+- 確かめていないこと: Windows での回り方（この PR のブランチで、CI の bundle / Windows を手で起こして見る）（自律の回での決定。利用者は言っていない）
