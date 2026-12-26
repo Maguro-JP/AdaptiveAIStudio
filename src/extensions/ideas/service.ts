@@ -268,7 +268,7 @@ export class IdeaService {
 
   /**
    * 札を残す（value 1）・残すのをやめる（value 0）。残すと、札の語（試し方を除く）の重みが上がり、次からその語が出やすくなる。
-   * やめると、上げた分を戻す。
+   * やめると、上げた分を戻す。重みは、残した札から数え直す（`weightsOf`）。
    */
   async rate(id: string, value: number): Promise<{ card: IdeaCard; weights: Array<{ pool: string; term: string; weight: number }> }> {
     const state = await this.#store.state();
@@ -277,12 +277,6 @@ export class IdeaService {
     const star = value > 0;
     if (star !== Boolean(card.starred)) {
       if (star && state.saved.length >= MAX_SAVED) throw new IdeasError(`残せる札は ${MAX_SAVED} 枚までです。一覧から外してから残してください`);
-      for (const [pool, term] of card.terms) {
-        if (IGNORED_POOLS.has(pool)) continue;
-        const at = (state.weights[pool] ??= {});
-        const next = (at[term] ?? 1) * (star ? STAR_FACTOR : 1 / STAR_FACTOR);
-        at[term] = Math.min(Math.max(Math.round(next * 10000) / 10000, MIN_WEIGHT), MAX_WEIGHT);
-      }
       if (star) {
         card.starred = true;
         state.saved.push(card);
@@ -292,6 +286,7 @@ export class IdeaService {
         // 出した札の一覧に無ければ戻す（残したあとで古くなって落ちた札を、やめた直後に戻せるように）
         if (!state.recent.some((c) => c.id === id)) state.recent = [...state.recent, card].slice(-MAX_RECENT);
       }
+      state.weights = weightsOf(state.saved);
       // 筋の札は、出した札とは別の写し。星を揃えないと、筋の表示が古いままになり、一覧から落ちたあとに筋の写しの星を読んで、
       // 重みをもう一度割っていた（B-067）。残した札の一覧を正として、同じ id の写しを全部揃える
       for (const copy of [...state.recent, ...state.threads.flatMap((t) => t.steps)]) {
@@ -506,6 +501,29 @@ function themeList(state: IdeasState, auto: readonly string[]): ThemeList {
 }
 
 /** 抽選に渡す重み（語 → 重み）。同じ語が 2 つのプールに在れば、大きいほうを使う。 */
+/**
+ * 語の重みを、残した札から数え直す。同じ語の札を 1 枚残すごとに STAR_FACTOR 倍で、上限と下限の中に収める。
+ *
+ * 前は、残すたびに掛けて上限で切り、やめるたびに割っていた。上限で切った分まで割るので、同じ語の札を 8 枚より多く残してから
+ * 全部やめると、重みが 1 を下回り、前より出にくくなった（B-080）。数え直せば、やめた分だけが戻る。
+ */
+export function weightsOf(saved: readonly StoredCard[]): Record<string, Record<string, number>> {
+  const out: Record<string, Record<string, number>> = {};
+  for (const card of saved) {
+    for (const [pool, term] of card.terms) {
+      if (IGNORED_POOLS.has(pool)) continue;
+      const at = (out[pool] ??= {});
+      at[term] = (at[term] ?? 0) + 1;
+    }
+  }
+  for (const terms of Object.values(out)) {
+    for (const [term, count] of Object.entries(terms)) {
+      terms[term] = Math.min(Math.max(Math.round(STAR_FACTOR ** count * 10000) / 10000, MIN_WEIGHT), MAX_WEIGHT);
+    }
+  }
+  return out;
+}
+
 function flatWeights(state: IdeasState): Record<string, number> {
   const out: Record<string, number> = {};
   for (const terms of Object.values(state.weights)) {
