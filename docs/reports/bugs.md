@@ -1215,3 +1215,71 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-26 12:27
 - 担当: 親（B-091。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:19）
 - 根拠: 親が実行: test/command-links.test.ts の 4 本が通過し、直しを外すと 3 本落ちる（ln -s・ハードリンク・重ねたリンク・移った先・名前を変えたリンク・前から在るリンクを動かす形）。本物の sh で、ln -s ../out l && echo x > l/f、ln -s .git/hooks h && cp evil h/pre-commit、ln -s .env e && echo A=2 > e が、外・hook・.env に書くのを見た。関係する試験 586 本が通過
+
+## B-092 npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 12:53
+- 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
+- Issue: #344
+- 症状: npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
+- 再現の手順: package.json に scripts.dependencies（本文は echo BAD=1 > .env）だけを書き（依存は書かない）、node_modules/extra/package.json を置いて、npm prune を渡すと、どの決まりも止めない（npm install・npm update・npm dedupe も同じ）。本物の npm 10.9.9 は、余計な包みを消して、predependencies・dependencies・postdependencies を走らせる。npm init -y -w packages/a も、作業場のほかのパッケージを繋いで走らせる。手で書いた lock が依存に無い包みを挙げていれば、npm ci も走らせる。同じ命令の前の方で依存を足す形（npm pkg set dependencies.sub=file:./sub && npm install）も通る
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: 親（B-092。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+
+## B-093 npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 12:53
+- 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
+- Issue: #345
+- 症状: npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
+- 再現の手順: node_modules/extra/package.json を置いて、npm explore extra -- sh -c 'echo BAD=1 > ../../.env' を渡すと、どの決まりも止めない（本文を 1 語で渡す形、語を並べた形、コマンドを書かずに標準入力から渡す形も同じ）。本物の npm 10.9.9 は、node_modules/extra に移って、そのコマンドを殻に渡して走らせる（--prefix の先と、親のフォルダの node_modules も使う）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: 親（B-093。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+
+## B-094 cmd の mklink で作ったリンクを通した書き込みを読まない（同じ命令の中のリンクの、cmd の側の読み落とし）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #346
+- 症状: cmd の mklink で作ったリンクを通した書き込みを読まない（同じ命令の中のリンクの、cmd の側の読み落とし）
+- 再現の手順: cmd の読み方で、mklink /J l ..\out & echo x > l\f を渡すと、どの決まりも止めない（/D・旗なしのファイルのリンク・/H で .env を指すハードリンクも同じ）。sh の ln は B-091 で読むようにしたが、cmd の mklink は、書き込む命令としても、リンクを作る命令としても読んでいなかった。Windows では、package.json の scripts の本文を cmd.exe が走らせる
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-094。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、mklink /J・/D・/H・旗なしで作ったリンクを通す 20 個の形が、止める・通すとも合う（外への書き込み 15、守っているファイル 6、通す対 11）。直しを外すと、足した試験が 2 本落ちる。関係する試験 598 本は、落ちた物 0。Windows の実機の cmd.exe では走らせていない
+
+## B-095 cmd の set 名前=空白のある値 を 1 語目で切って読み、GIT_EDITOR などに書いたコマンドを読み落とす
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #347
+- 症状: cmd の set 名前=空白のある値 を 1 語目で切って読み、GIT_EDITOR などに書いたコマンドを読み落とす
+- 再現の手順: cmd の読み方で、set GIT_EDITOR=cp evil .env& git commit --amend を渡すと、守っているファイルの決まりが止めない（引用符で包んだ set "GIT_EDITOR=cp evil .env" は止める）。cmd.exe の set は、行の残りの全部を値にする
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-095。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、set GIT_EDITOR=cp evil .env& git commit --amend と、GIT_SEQUENCE_EDITOR・GIT_SSH_COMMAND の同じ形を、守っているファイルの決まりが止める。後ろに git の命令の無い set と、set GIT_EDITOR=true は通す。直しを外すと、足した試験が 1 本落ちる。Windows の実機の cmd.exe では走らせていない
+
+## B-096 cmd の ren・rename で、守っているファイルの名前を変える形を読まない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 13:00
+- 知った所: long-dev 2026-12-26（PR のチェックが Windows で落ちた原因を調べる途中で、親が cmd の読み方を名指して訊いて再現）
+- Issue: #348
+- 症状: cmd の ren・rename で、守っているファイルの名前を変える形を読まない
+- 再現の手順: cmd の読み方で、ren .env x と ren a.txt .env を渡すと、守っているファイルの決まりが止めない（move .env x は止める）。Windows では、package.json の scripts の本文を cmd.exe が走らせる
+- 直したコミット: 5bd52ab
+- 修正版:
+- 直した日: 2026-12-26 13:15
+- 担当: 親（B-096。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 13:00）
+- 根拠: 2026-12-26、親が実行: cmd の読み方を名指して、ren .env x・rename .env x・ren a .env・ren sub\.env x を、守っているファイルの決まりが止め、ren ..\a b を、作業場の外の決まりが止める。ren a b は通す。足した試験は、直す前のコードで落ちるのを見た。Windows の実機の cmd.exe では走らせていない
