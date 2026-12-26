@@ -38,6 +38,12 @@ const { DEFAULT_CONFIG } = await import('../src/config.ts');
 
 const run = promisify(execFile);
 
+/**
+ * 作業場の試験を、製品の側から回す命令。Node の道は引用符で囲む。囲まないと、道に空白の入る機械
+ * （既定の入れ先は `C:\\Program Files`）では、シェルが空白の所で語を切って、命令そのものが起きない（帳簿の B-103）。
+ */
+const VERIFY = `${JSON.stringify(process.execPath)} --test test.js`;
+
 /** 壊れた作業場を作る。足し算のはずが引き算になっている。 */
 async function brokenProject(): Promise<string> {
   const root = await tempDir('aas-work-');
@@ -215,7 +221,7 @@ describe('実走：直したあと、こちらで試験を回して「直った�
         agent: {
           root, approval: 'auto',
           // 作業場そのものの試験を、製品の側から回す。
-          verify: { enabled: true, command: `${process.execPath} --test test.js`, maxRounds: 1 },
+          verify: { enabled: true, command: VERIFY, maxRounds: 1 },
         },
       } as typeof DEFAULT_CONFIG,
     });
@@ -267,7 +273,7 @@ describe('実走：直したあと、こちらで試験を回して「直った�
         runtime: { kind: 'ollama' },
         agent: {
           root, approval: 'auto',
-          verify: { enabled: true, command: `${process.execPath} --test test.js`, maxRounds: 1 },
+          verify: { enabled: true, command: VERIFY, maxRounds: 1 },
         },
       } as typeof DEFAULT_CONFIG,
     });
@@ -308,7 +314,7 @@ describe('実走：使うほど賢くなるか（添えた覚えに、結果が�
         runtime: { kind: 'ollama' },
         agent: {
           root, approval: 'auto',
-          verify: { enabled: true, command: `${process.execPath} --test test.js`, maxRounds: 1 },
+          verify: { enabled: true, command: VERIFY, maxRounds: 1 },
         },
       } as typeof DEFAULT_CONFIG,
     });

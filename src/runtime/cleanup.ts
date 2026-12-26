@@ -64,23 +64,48 @@ async function sizeOf(path: string): Promise<number> {
 }
 
 /**
+ * `ps` の 1 行から、`base`（`bin` の道。終わりは区切り）の下の版を拾う形。拾った版は 1 番目の括弧に入る。
+ *
+ * ASCII の所は文字どおりに当てる。**ASCII でない所は、何に置き換わっていても当てる。**`ps` は、ロケールが UTF-8 でないと、
+ * ASCII でない字を別の字に置き換えて出す（procps-ng 4.0.4 は、1 バイトごとに `?`。FreeBSD の `ps` の説明書きも、複数バイトの字の
+ * 入った引数は正しく出せないと書いている）。文字どおりに探していたので、保存先の道に全角が入ると、動いている版を見つけられず、
+ * 消す一覧に挙げていた（帳簿の B-102）。置き換え方は `ps` ごとに違うので、決め打ちにせず、長さの上限だけを見る
+ * （1 バイトにつき 4 字まで。`\` と 8 進の 3 桁で書く形までが入る幅）。
+ *
+ * 当てすぎる側に倒してある。当てすぎても、動いていない古い版を 1 つ残すだけで、当て損ねると、動いている版を消す。
+ */
+export function binTagPattern(base: string): RegExp {
+  let body = '';
+  for (const part of base.split(/([\u0080-\uffff]+)/)) {
+    if (part === '') continue;
+    body += /^[\u0080-\uffff]/.test(part)
+      ? `[^\\n]{0,${Buffer.byteLength(part) * 4}}?`
+      : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`${body}(b\\d+)`, 'g');
+}
+
+/**
  * いま動いているプロセスのうち、`bin/<版>` の下の実行ファイルを使っているものの版。
  * Windows は動いている実行ファイルを消させない（消せなかったと言う）ので、見ずに空を返す。`ps` が使えなければ undefined
+ *
+ * `-ww` は、行を切らせないため。付けないと、`COLUMNS` が環境に在るとき、パイプへの出力でも行をその幅で切り、
+ * 道が途中で切れて、動いている版を見つけられなかった（帳簿の B-102）。
+ *
+ * @param env  `ps` に渡す環境（試験から渡せるようにしてある。ロケールと幅は、起こした側の環境で決まるため）
  */
-export function runningBinTags(platform: NodeJS.Platform = process.platform): Promise<Set<string> | undefined> {
+export function runningBinTags(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Set<string> | undefined> {
   if (platform === 'win32') return Promise.resolve(new Set());
-  const base = resolve(binDir()) + sep;
+  const pattern = binTagPattern(resolve(binDir()) + sep);
   return new Promise((done) => {
-    execFile('ps', ['-ax', '-o', 'args='], { maxBuffer: 16 * 1024 * 1024 }, (err, out) => {
+    execFile('ps', ['-ax', '-ww', '-o', 'args='], { maxBuffer: 16 * 1024 * 1024, env }, (err, out) => {
       if (err) return done(undefined);
       const tags = new Set<string>();
       for (const line of String(out).split('\n')) {
-        let at = line.indexOf(base);
-        while (at >= 0) {
-          const tag = /^b\d+/.exec(line.slice(at + base.length))?.[0];
-          if (tag) tags.add(tag);
-          at = line.indexOf(base, at + 1);
-        }
+        for (const found of line.matchAll(pattern)) tags.add(found[1]!);
       }
       done(tags);
     });

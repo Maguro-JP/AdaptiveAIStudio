@@ -12,7 +12,7 @@ import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { writeFile, mkdir, chmod } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
-import { installRoot } from '../src/core/home.ts';
+import { installRoot, isAsciiPath } from '../src/core/home.ts';
 import { needsStripFlag } from '../src/core/node-flags.ts';
 import { cleanAasEnv } from './env.ts';
 import { PINNED_TAG } from '../src/runtime/llama-release.ts';
@@ -376,36 +376,48 @@ describe('記録の保存先へ書けないとき', () => {
  * モデルだけ置いたはずの場所と違う所に居て、理由が分からない。
  */
 describe('根に全角が混ざっているとき', () => {
-  test('モデルを逃がしたことを、言う', async () => {
-    const { mkdir } = await import('node:fs/promises');
-    const { join, dirname } = await import('node:path');
+  /** doctor を `cwd` で一度起こして、言ったことを返す。 */
+  const doctorIn = async (cwd: string, env: Record<string, string>): Promise<string> => {
     const { execFile } = await import('node:child_process');
-    const { fileURLToPath } = await import('node:url');
-    const { tempDir } = await import('./tmp.ts');
-    const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-
-    const base = await tempDir('aas-zenkaku-');
-    const home = join(base, '全角の利用者');
-    const programData = join(base, 'pd');
-    await mkdir(home, { recursive: true });
-    await mkdir(programData, { recursive: true });
-
-    const run = (env: Record<string, string>) => new Promise<string>((ok) => {
+    return new Promise<string>((ok) => {
       execFile(
         process.execPath,
-        ['--experimental-strip-types', '--no-warnings', join(root, 'src', 'cli', 'doctor.ts')],
-        { env: cleanAasEnv(env), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+        ['--experimental-strip-types', '--no-warnings', join(installRoot(), 'src', 'cli', 'doctor.ts')],
+        { cwd, env: cleanAasEnv(env), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
         (_e, stdout, stderr) => ok(`${stdout}${stderr}`),
       );
     });
+  };
 
-    const said = await run({ AAS_HOME: home, ProgramData: programData });
+  /**
+   * 逃がす先（ProgramData）は、半角でなければ使わない（`src/core/home.ts` の `asciiModelsDir`）。本物の ProgramData は必ず半角。
+   * ここでは、起こすフォルダからの相対の名前（`pd`）で渡す。一時の場所の絶対の道で渡していたので、利用者の名前が全角の機械
+   * （一時の場所も全角になる）では、逃がす先まで全角になり、逃がさないのが正しいのに「言っていない」と落ちていた（帳簿の B-103）。
+   */
+  const world = async (): Promise<{ base: string; home: string }> => {
+    const base = await tempDir('aas-zenkaku-');
+    const home = join(base, '全角の利用者');
+    await mkdir(home, { recursive: true });
+    await mkdir(join(base, 'pd'), { recursive: true });
+    return { base, home };
+  };
+
+  test('モデルを逃がしたことを、言う', async () => {
+    const { base, home } = await world();
+    const said = await doctorIn(base, { AAS_HOME: home, ProgramData: 'pd' });
     assert.match(said, /逃がしています/, `逃がしたことを言っていない: ${said.slice(-500)}`);
     assert.match(said, /全角/, '理由を言っていない');
 
-    // **半角のときは出さない（対）。**いつも出ていると、出ていること自体が
-    // 合図にならない。
-    const plain = await run({ AAS_HOME: programData, ProgramData: programData });
+    // 逃がす先が無ければ、逃がさないし、言わない（対）
+    const nowhere = await doctorIn(base, { AAS_HOME: home, ProgramData: '' });
+    assert.ok(!/逃がしています/.test(nowhere), `逃がす先が無いのに出ている: ${nowhere.slice(-300)}`);
+  });
+
+  // **半角のときは出さない（対）。**いつも出ていると、出ていること自体が合図にならない。
+  // 半角の根は、一時の場所が半角の機械でしか作れない（利用者の名前が全角の機械では、どこに作っても全角が混ざる）
+  test('半角の根では、言わない（対）', { skip: !isAsciiPath(tmpdir()) && 'この機械の一時の場所に全角が混ざっていて、半角の根を作れない' }, async () => {
+    const { base } = await world();
+    const plain = await doctorIn(base, { AAS_HOME: join(base, 'pd'), ProgramData: 'pd' });
     assert.ok(!/逃がしています/.test(plain), `半角なのに出ている: ${plain.slice(-300)}`);
   });
 });

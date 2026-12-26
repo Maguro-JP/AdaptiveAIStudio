@@ -22,6 +22,11 @@ import type { Rule } from '../src/harness/rules.ts';
 
 const scriptRuns = async (command: string, root: string): Promise<ScriptRun[]> => (await commandWrites(command, root)).scripts;
 const posix = (path: string): string => path.replaceAll('\\', '/');
+/**
+ * 道を、sh の「引用符で囲まない 1 語」として書く。空白や記号は `\` で外す。
+ * 外さずに差し込むと、道に空白の入る機械では、空白の所で語が切れて、別の命令になる（帳簿の B-103）。
+ */
+const bare = (path: string): string => path.replace(/[^A-Za-z0-9_/.:~@%+=,\u0080-\uffff-]/g, '\\$&');
 
 /** 命令ごとに、止めるか（`stop`）・止めないかを確かめる。 */
 async function each(shell: ShellKind, root: string, stop: boolean, commands: readonly string[]): Promise<void> {
@@ -76,7 +81,7 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
   test('sh: 中への書き込み・捨てる先・向け先・読むだけの命令は止めない', async () => {
     const root = await workspace();
     await each('sh', root, false, [
-      'echo x > in.txt', `echo x > ${posix(join(root, 'in.txt'))}`, 'echo x > sub/a.txt 2>/dev/null', 'echo x > sub/../out.txt', 'echo x > ..foo', 'echo x > ...',
+      'echo x > in.txt', `echo x > ${bare(posix(join(root, 'in.txt')))}`, 'echo x > sub/a.txt 2>/dev/null', 'echo x > sub/../out.txt', 'echo x > ..foo', 'echo x > ...',
       'npm test > out.log 2>&1', 'npm test > /dev/null 2>&1', 'npm test > NUL', 'echo x > /dev/stderr', 'ls >&2', 'echo x >&-', 'echo x 2>&1 | tee log.txt',
       'echo x > a\\ b.txt', 'echo x > "a b.txt"', 'echo x > ".\\./out.txt"', 'cp a.txt "sub dir/b.txt"', 'cp /etc/hosts hosts', 'mkdir -p sub/x', 'touch sub/y', 'touch -r /etc/hosts sub/y',
       'rm -rf sub/x', 'FOO=1 npm test', 'timeout 10 npm test > out.log', 'sort < /etc/hosts > a.txt',
@@ -100,14 +105,26 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
       'echo x > ../out.txt', 'echo x >> ../out.txt', 'echo x 2> ../err.txt', 'echo x &> ../o.txt', 'echo x &>> ../o.txt', 'echo x >| ../o.txt', 'echo x >& ../o.txt',
       'cat a <> ../o.txt', 'echo \\" > ../out.txt \\"', 'echo x > "sub"/../../out.txt', 'echo x > .\\./out.txt', 'echo x > ."."/out.txt', "echo x > '..'/out.txt",
       'echo x > .\\\n./out.txt', 'echo "\\\\" > ../out.txt "\\\\"', "echo 'a\\' > ../out.txt", 'echo a#b > ../out.txt',
-      `echo x > "${outside}"`, `echo x >${outside}`, 'echo x > sub/../../out.txt',
+      `echo x > "${outside}"`, `echo x >${bare(outside)}`, 'echo x > sub/../../out.txt',
       'echo x > /tmp/aas-out.txt', 'echo x > ~/out.txt', 'echo x > $HOME/out.txt', 'echo x > "${HOME}/out.txt"', 'rm -rf ~',
-      'echo x | tee ../out.txt', 'cp in.txt ../b', `cp in.txt ${outside}`, 'cp -t .. in.txt', 'cp -rt .. sub', 'mv in.txt ../b', 'mv ../b in.txt', 'rm ../x', 'sed -i s/a/b/ ../x',
+      'echo x | tee ../out.txt', 'cp in.txt ../b', `cp in.txt ${bare(outside)}`, 'cp -t .. in.txt', 'cp -rt .. sub', 'mv in.txt ../b', 'mv ../b in.txt', 'rm ../x', 'sed -i s/a/b/ ../x',
       'sed -Ei s/a/b/ ../x', 'dd if=in.txt of=../x', 'ln -s x ../y', 'touch ../x', 'mkdir -p ../x/y', 'rmdir ../x', 'truncate -s 0 ../x',
       'npm test && echo x > ../out.txt', 'if true; then touch ../x; fi', 'echo $(touch ../x)', 'echo `touch ../x`',
       "cat > in.md <<'EOF'\n本文\nEOF\necho x > ../out.txt", 'cat <<-EOF\n\tEOF\necho x > ../out.txt', 'cp in.txt ../b 2>/dev/null',
     ]);
     assert.equal(await outsideWriteTarget('echo x > "../a\\"b"', root, 'sh'), '../a"b', '`"…"` の中の `\\"` を、ただの `"` と読めていない');
+  });
+
+  test('**作業場の道に空白と全角が入っていても、sh の読み方どおりに読む**（帳簿の B-103）', async () => {
+    const root = join(await tempDir('aas-boundary-'), '空白 と全角', 'work');
+    await mkdir(join(root, 'sub'), { recursive: true });
+    const inside = posix(join(root, 'in.txt'));
+    const outside = posix(join(dirname(root), 'f.txt'));
+    // 引用符で囲むか、空白を `\` で外してあれば、1 つの道として読む
+    await each('sh', root, false, [`echo x > "${inside}"`, `echo x > ${bare(inside)}`, `echo x >${bare(inside)}`, `cp sub/a "${inside}"`, `cp sub/a ${bare(inside)}`]);
+    await each('sh', root, true, [`echo x > "${outside}"`, `echo x > ${bare(outside)}`, `echo x >${bare(outside)}`, `cp in.txt "${outside}"`, `cp in.txt ${bare(outside)}`]);
+    // 外さずに書くと、sh は空白の所で語を切る。リダイレクトの先は、最初の空白の手前まで（作業場の外）
+    assert.equal(await outsideWriteTarget(`echo x > ${inside}`, root, 'sh'), inside.slice(0, inside.indexOf(' ')));
   });
 
   test('sh: 前に付く命令と NAME=値 を飛ばして、命令の名前を読む', async () => {
