@@ -24,7 +24,14 @@ export type Behavior =
    * 一つしか呼べないと、**読んでから書く**のような、規則が求める並びを試せない。
    * 実際に、読まずに書いて弾かれる形しか通していなかった。
    */
-  | { kind: 'steps'; calls: Array<{ name: string; args: Record<string, unknown> }>; then: string }
+  | {
+    kind: 'steps'; calls: Array<{ name: string; args: Record<string, unknown> }>; then: string;
+    /**
+     * ツールを呼ぶ答えを返す前に、待つ物（依頼の文の頭で決める。返さなければ、待たない）。
+     * ツールが走り出す前に済ませておきたいこと（利用者の書き込みなど）の順を、時間に任せないため。
+     */
+    before?: (asked: string) => Promise<unknown> | undefined;
+  }
   /**
    * 道具を呼んだあと、**終わりの合図を書かずに手を止める。**
    *
@@ -128,20 +135,28 @@ export async function startFakeServer(initial: Behavior, opts: { vision?: boolea
     }
 
     if (behavior.kind === 'steps') {
-      const messages = (body as { messages?: { role?: string }[] } | undefined)?.messages ?? [];
+      const messages = (body as { messages?: { role?: string; content?: unknown }[] } | undefined)?.messages ?? [];
       // 返ってきた道具の結果の数＝いま何段目か。
       const done = messages.filter((m) => m.role === 'tool').length;
       const next = behavior.calls[done];
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      if (next) {
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call_${done + 1}`, function: { name: next.name, arguments: JSON.stringify(next.args) } }] } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
-      } else {
-        for (const ch of withDone(behavior.then)) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
-      }
-      res.write('data: [DONE]\n\n');
-      res.end();
+      const { then } = behavior;
+      const reply = (): void => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (next) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call_${done + 1}`, function: { name: next.name, arguments: JSON.stringify(next.args) } }] } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+        } else {
+          for (const ch of withDone(then)) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: ch } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+      };
+      // ツールを呼ぶ答えは、試験が待たせていれば、済むまで返さない（待つ物が落ちても、答えは返す）
+      const asked = messages.find((m) => m.role === 'user')?.content;
+      const wait = next ? behavior.before?.(typeof asked === 'string' ? asked : '') : undefined;
+      if (wait) void wait.then(reply, reply);
+      else reply();
       return;
     }
 

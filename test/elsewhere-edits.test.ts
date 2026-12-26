@@ -102,18 +102,35 @@ describe('段取り', { timeout: 90_000 }, () => {
       agent: { root, approval: 'auto', maxTurns: 3, verify: { enabled: false } },
       initiative: { enabled: false },
     } as never, { approve: () => Promise.resolve(true) });
+    // 担当は、知らせとは別に、並んで走る。利用者の書き込みが済むまで、担当のモデルの答え（ツールを呼ぶ）を待たせる。
+    // 順を時間に任せると、書き込みが 10〜30 ミリ秒遅れた回に、ツールが走っている間の変更に数えられて落ちる（帳簿の B-097）。
+    // ツールが走っている間の利用者の保存は、見分けられない決まり（docs/DECISIONS.md 2026-10-06）なので、この試験では、ツールが走り出す前に置く
+    let saved = (): void => undefined;
+    let held = 0;
+    const userSaved = new Promise<void>((resolve) => { saved = resolve; });
     try {
       fake.setBehavior({
         kind: 'steps',
         calls: [{ name: 'run_command', args: { command: `node -e "require('fs').writeFileSync('note.txt','上書き\\n')"` } }],
         then: '書きました。',
+        // 段取りを割る問い合わせは、待たせない（担当が走り始める前に来る）
+        before: (asked) => {
+          if (!asked.startsWith('note.txt を書き換えて')) return undefined;
+          held += 1;
+          return userSaved;
+        },
       });
       let wrote = false;
       for await (const ev of session.plan('note.txt を書き換えて')) {
         // 担当が走り始めたところで、利用者が別の画面で保存する
-        if (!wrote && ev.type === 'taskStart') { wrote = true; await writeFile(join(root, 'mine.txt'), '利用者が書いた\n'); }
+        if (!wrote && ev.type === 'taskStart') {
+          wrote = true;
+          await writeFile(join(root, 'mine.txt'), '利用者が書いた\n');
+          saved();
+        }
       }
       assert.ok(wrote, '前提: 担当が走っていない');
+      assert.ok(held > 0, '前提: 担当のモデルの答えを、利用者の書き込みが済むまで待たせていない');
       assert.equal(await readFile(join(root, 'note.txt'), 'utf8'), '上書き\n', '前提: run_command が書いていない');
       const [point] = await session.undo.list();
       assert.ok(point, '戻り先が無い');
@@ -121,6 +138,8 @@ describe('段取り', { timeout: 90_000 }, () => {
       await session.undo.restore(point.id);
       assert.equal(await readFile(join(root, 'mine.txt'), 'utf8'), '利用者が書いた\n');
     } finally {
+      // 途中で落ちた回に、待たせた答えを残さない
+      saved();
       await session.close();
       delete process.env.AAS_STATE_DIR;
     }
