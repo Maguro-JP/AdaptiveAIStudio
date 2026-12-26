@@ -9,6 +9,7 @@
  * - パスフレーズは 16 字（読み違えやすい字を抜いた 32 種の字。80 ビット）。作り直すと、渡したトークンは全部効かなくなる
  * - トークンは Cookie（HttpOnly・SameSite=Strict）で渡す。本体にはトークンの SHA-256 だけを置く
  * - パスフレーズを間違えた回数を、繋いできた住所ごとと全体とで数え、多ければしばらく断る
+ * - トークンが在っても、届くのはスマホの画面が使う口（PHONE_ROUTES）だけ。設定・作業場・ファイルの口には届かない
  * - 127.0.0.1 の口（PC の画面）は今までと同じ。トークンは要らない
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -203,8 +204,25 @@ export function cookieFor(token: string): string {
   return `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${TOKEN_DAYS * 86_400}`;
 }
 
+/**
+ * LAN の口で受ける口の全部（メソッドと道）。スマホの画面（web/phone.html・phone.js・phone.css・sw.js）が使う分だけを挙げ、
+ * ここに無い口は、トークンが正しくても断る。PC の画面の口を足しても、ここに足すまでスマホからは届かない。
+ * 画面が使う口とずれたら test/phone-requests.test.ts が止める。
+ */
+export const PHONE_ROUTES: ReadonlySet<string> = new Set([
+  // 画面の頁と、それが読むファイル
+  'GET /phone.html', 'GET /phone.css', 'GET /phone.js', 'GET /sw.js', 'GET /manifest.webmanifest', 'GET /icon-192.png', 'GET /icon-512.png',
+  // 繋ぐ
+  'POST /api/phone/pair',
+  // 出来事の流れ
+  'GET /api/events', 'GET /api/events/seq',
+  // 会話と頼みを送る・承認に答える
+  'POST /api/send', 'GET /api/approvals', 'POST /api/approve',
+  // 頼みの一覧・開く・止める
+  'GET /api/requests', 'POST /api/requests/stop',
+]);
+
 /** LAN の口から、トークンなしで読ませてよい所（画面の頁そのもの。中身を持たない）。 */
 export function openWithoutToken(path: string, method: string): boolean {
-  if (path === '/api/phone/pair') return method === 'POST';
-  return !path.startsWith('/api/');
+  return PHONE_ROUTES.has(`${method} ${path}`) && (path === '/api/phone/pair' || !path.startsWith('/api/'));
 }
