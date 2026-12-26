@@ -18,7 +18,7 @@ import {
 import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
 import { neverNames, readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
-import { COPIES, UNKNOWN_WRITE, WRITERS, linkCall, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { COPIES, UNKNOWN_WRITE, WRITERS, linkCall, mklinkCall, options, writesOf, type WriteTarget } from './command-writes.ts';
 import { applyReads, applyTargets } from './git-apply.ts';
 import { namedOutputs } from './git-outputs.ts';
 import { GIT_ENV, gitEnvOptions, gitEnvWrites, gitRuns } from './git-runs.ts';
@@ -462,13 +462,17 @@ class Walk {
       return after;
     }
     head = head.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
-    if (this.shell === 'cmd' || CMD_ONLY.has(head)) args = args.filter((a) => !CMD_FLAG.test(a));
+    // `mklink` の旗（`/D`・`/H`・`/J`）は、指す先をどこから読むかを決めるので、残す
+    if ((this.shell === 'cmd' || CMD_ONLY.has(head)) && head !== 'mklink') args = args.filter((a) => !CMD_FLAG.test(a));
 
-    const declares = DECLARES.has(head) || (this.shell === 'cmd' && head === 'set');
-    const home = this.homeIn([...assigned, ...(declares ? args : [])], w);
+    const sets = this.shell === 'cmd' && head === 'set';
+    const declares = DECLARES.has(head) || sets;
+    // cmd の `set 名前=値` は、行の残りの全部が値になる（`set GIT_EDITOR=cp evil .env` の値は、空白で切れない）
+    const declared = !declares ? [] : sets ? [args.join(' ')] : args;
+    const home = this.homeIn([...assigned, ...declared], w);
     if (head === '' || declares) {
       // git が読む環境変数は、後ろの git の命令のために覚える（`export GIT_WORK_TREE=../out; git …`。帳簿の B-088）
-      this.gitEnv.push(...[...assigned, ...(declares ? args : [])].map((a) => spelled(a)).filter((a) => GIT_ENV.test(a)));
+      this.gitEnv.push(...[...assigned, ...declared].map((a) => spelled(a)).filter((a) => GIT_ENV.test(a)));
       return [{ ...w, homeDir: home, ok: true }];
     }
     if (['cd', 'chdir', 'pushd', 'popd'].includes(head)) return this.move(head, args, w, depth);
@@ -531,12 +535,12 @@ class Walk {
       if (head === 'mkdir' && w.cwd !== undefined && !w.ghost) this.made.push(resolve(w.cwd, this.pathOf(target.path, w)));
     }
     if (['cp', 'mv', 'copy', 'move'].includes(head) && !w.ghost) await this.replaces(expanded.filter((a) => !a.startsWith('-')), w);
-    if (['ln', 'cp', 'mv'].includes(head)) await this.linked(head, expanded, w, dirs);
+    if (['ln', 'mklink', 'cp', 'mv', 'move', 'ren', 'rename'].includes(head)) await this.linked(head, expanded, w, dirs);
   }
 
   /**
-   * この命令が作るリンクを覚える（帳簿の B-091）。`ln` は、名前と指す先。`mv` と、リンクをリンクのまま写す `cp`（`-P`・`-d`・`-a`・`-R`）は、
-   * 元がリンクなら、新しい名前も同じ先を指す。どちらの名前になるか決めきれない形は、両方を覚える（照らす道が増えるだけ）。
+   * この命令が作るリンクを覚える（帳簿の B-091）。`ln` と cmd の `mklink` は、名前と指す先。`mv`（cmd の `move`・`ren`）と、リンクをリンクのまま写す
+   * `cp`（`-P`・`-d`・`-a`・`-R`）は、元がリンクなら、新しい名前も同じ先を指す。どちらの名前になるか決めきれない形は、両方を覚える（照らす道が増えるだけ）。
    */
   private async linked(head: string, args: readonly string[], w: World, dirs: readonly string[]): Promise<void> {
     const base = this.baseOf({ path: '', kind: 'name' }, w, dirs);
@@ -560,13 +564,24 @@ class Walk {
       }
       return;
     }
+    if (head === 'mklink') {
+      // 名前が先で、指す先が後ろ。シンボリックリンク（`/D`・旗なし）の指す先は、リンクの在るフォルダから読み、
+      // ジャンクション（`/J`）とハードリンク（`/H`）の指す先は、今いる場所から読む
+      const [name, target] = mklinkCall(args);
+      if (name === undefined || target === undefined) return;
+      const to = this.pathOf(target, w);
+      const fromCwd = args.some((a) => /^\/[hj]$/i.test(a));
+      point(at(name), fromCwd || isAbsolute(to) ? resolve(base, to) : resolve(dirname(at(name)), to));
+      return;
+    }
     if (head === 'cp' && !args.some((a) => /^-[A-Za-z]*[PdaRr]/.test(a) || ['--no-dereference', '--archive', '--recursive'].includes(a))) return;
     const plain = args.filter((a) => !a.startsWith('-'));
     const to = plain.at(-1);
     if (to === undefined || plain.length < 2) return;
     for (const source of plain.slice(0, -1)) {
       const from = at(source);
-      for (const name of [at(to), join(at(to), basename(from))]) {
+      // cmd の `ren` の新しい名前は、元と同じフォルダの中
+      for (const name of head === 'ren' || head === 'rename' ? [join(dirname(from), this.pathOf(to, w))] : [at(to), join(at(to), basename(from))]) {
         for (const target of this.links.get(from) ?? []) point(name, target);
         // 前から在る本物のリンク。指す先が相対の道なら、新しい場所から数え直される
         try {

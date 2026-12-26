@@ -62,10 +62,10 @@
 | `requires-deliberation` | 守りの仕掛けへの変更、広がりすぎた書き換え | 独りで決めさせない |
 
 `workspace-boundary` は、`run_command` の命令を、動いている OS の殻（`/bin/sh` か cmd.exe）の読み方で読む。読むのは、リダイレクトと、
-ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など）と、行き先を書いた git だけ。道は `cd` で移った先から
+ファイルを書く基本の命令（`tee`・`cp`・`mv`・`rm`・`ln`・`touch`・`mkdir`・`sed -i`・`dd` など。cmd の `copy`・`move`・`ren`・`del`・`mklink` も）と、行き先を書いた git だけ。道は `cd` で移った先から
 読み、リンクを辿って実際に書かれる場所で見る。`&&`・`||`・`if` は殻と同じに進み、失敗した `cd` は移ったことにしない。成否の分からない命令は成功と見て、
 `grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）と、`$HOME` のほかの変数は読まない。
-同じ命令の中で作ったリンク（`ln -s ../out l && echo x > l/f`。ハードリンクと、リンクの名前を変える・リンクのまま写す形も）は、後ろの書き込みを、リンクの先でも照らす
+同じ命令の中で作ったリンク（`ln -s ../out l && echo x > l/f`。ハードリンクと、リンクの名前を変える・リンクのまま写す形、cmd の `mklink /J l ..\out & echo x > l\f` も）は、後ろの書き込みを、リンクの先でも照らす
 （フォルダごと動かした中のリンクは読まない）。`"$(…)"` の中の命令は、その場で走るので、引用符の外と同じに読む。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
 dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、まだ読まない（帳簿の B-045）。
 
@@ -94,7 +94,7 @@ git のほかの書き込みは、次の形を読む（`src/harness/git-outputs.
 
 - 行き先を命令に書くサブコマンド: `merge-file`（1 つ目のファイルを上書きする。`-p` は通す）、`mailinfo`、`mailsplit`、`fast-export`・`fast-import` の `--export-marks`、
   `interpret-trailers --in-place`、`bugreport -o`・`diagnose -o`、`credential-store`、`pack-objects`、`index-pack`
-- 書き込み先を変える環境変数: `GIT_WORK_TREE`・`GIT_DIR` は、`--work-tree`・`--git-dir` と同じに読む（`export` した後ろの git も）。`GIT_INDEX_FILE`・`GIT_CONFIG`・
+- 書き込み先を変える環境変数: `GIT_WORK_TREE`・`GIT_DIR` は、`--work-tree`・`--git-dir` と同じに読む（`export` した後ろの git と、cmd の `set 名前=値` の後ろの git も。cmd の `set` の値は、行の残りの全部で、空白で切らない）。`GIT_INDEX_FILE`・`GIT_CONFIG`・
   `GIT_OBJECT_DIRECTORY`・`GIT_COMMON_DIR` と、絶対の道を入れた `GIT_TRACE…` は、書き込み先として照らす。作業ツリーを別のフォルダに向けた形
   （`git --work-tree=.git/hooks checkout HEAD -- pre-commit`）は、道を、そのフォルダからも照らす
 - git が走らせる命令は、殻に渡した文（`sh -c`）と同じに読む: `rebase --exec`・`bisect run`・`submodule foreach`・`-c alias.x='!…'`・`filter-branch` の filter・

@@ -96,13 +96,15 @@ const read = (head: string, args: readonly string[]): Options => options(args, .
 
 export const COPIES = ['cp', 'install', 'copy', 'xcopy'];
 const MOVES = ['mv', 'move'];
+/** cmd の、名前を変える命令（`ren 元 新しい名前`）。 */
+const RENAMES = ['ren', 'rename'];
 const REMOVES = ['rm', 'unlink', 'del', 'erase', 'remove-item', 'ri'];
 const FOLDERS = ['mkdir', 'md', 'rmdir', 'rd'];
 const AWKS = ['awk', 'gawk', 'mawk', 'nawk'];
 /** PowerShell の書き込み。 */
 const CMDLETS = ['set-content', 'add-content', 'out-file', 'sc', 'ac'];
 /** 書き込む先を読む命令の名前。 */
-export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...REMOVES, ...FOLDERS, ...AWKS, ...CMDLETS]);
+export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'mklink', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...RENAMES, ...REMOVES, ...FOLDERS, ...AWKS, ...CMDLETS]);
 
 /**
  * `git apply` の後ろの語と、git が動く場所・命令に書いた `--work-tree` の先から、パッチが書き換える道を読むもの（`git-apply.ts` の applyTargets）。
@@ -154,6 +156,15 @@ export function writesOf(words: readonly string[], root?: string, readers?: GitR
     const tree = head === 'cp' && got.has('r', 'R', 'a', 'recursive', 'archive');
     return split(guarded, pair(got.rest, to, whole).map((w) => (w.kind === 'into' ? { ...w, names, tree } : w)));
   }
+  // cmd の `ren 元 新しい名前` は、元と同じフォルダの中で、名前を変える（新しい名前に、道は書けない）。元も、新しい名前も、変わる（帳簿の B-096）
+  if (RENAMES.includes(head)) {
+    const [from, to] = args;
+    if (from === undefined) return [];
+    const folder = from.slice(0, Math.max(from.lastIndexOf('\\'), from.lastIndexOf('/')) + 1);
+    return targets('name', to === undefined ? [from] : [from, folder + to]);
+  }
+  // cmd の `mklink [/D|/H|/J] 名前 指す先` は、名前の所にリンクを作る（指す先には書かない）
+  if (head === 'mklink') return targets('name', mklinkCall(args).slice(0, 1));
   if (REMOVES.includes(head)) return split(targets('name', plain), targets('name', read(head, args).rest));
   if (head === 'sed') {
     // 空の語は、macOS の `sed -i ''` の接尾辞
@@ -204,6 +215,11 @@ export function linkCall(args: readonly string[]): LinkCall {
   const got = read('ln', args);
   const soft = got.has('s', 'symbolic');
   return { soft, fromCwd: !soft || got.has('r', 'relative'), into: got.values('t', 'target-directory').at(-1), whole: got.has('T', 'no-target-directory', 'n', 'no-dereference'), rest: got.rest };
+}
+
+/** cmd の `mklink [/D|/H|/J] 名前 指す先` の、旗を除いた語（名前が先で、指す先が後ろ。`ln` と逆）。 */
+export function mklinkCall(args: readonly string[]): string[] {
+  return args.filter((a) => !/^\/[dhj]$/i.test(a));
 }
 
 /** 書き換える先を読めない形を表す値（`git stash pop`・中身を読めないパッチ）。守りはこれを見たら断る。 */

@@ -9,11 +9,12 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
-import { protectedPaths, workspaceBoundary } from '../src/harness/builtin-rules.ts';
-import type { Rule } from '../src/harness/rules.ts';
+import { protectedPaths } from '../src/harness/builtin-rules.ts';
+import { outsideWrite } from '../src/harness/command-boundary.ts';
 import { applyTargets } from '../src/harness/git-apply.ts';
 
-const guarded = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+const PATTERNS: readonly string[] = ['**/.env', '**/.git/**', '**/*.key'];
+const OUTSIDE = 'outside';
 
 /** リポジトリの根に見える作業場を作る（git がリポジトリと認める形の `.git`: HEAD・objects・refs）。 */
 async function workspace(files: Record<string, string> = {}): Promise<string> {
@@ -28,11 +29,21 @@ async function workspace(files: Record<string, string> = {}): Promise<string> {
   return root;
 }
 
-/** 作業場にファイルを置いて、命令を規則に訊く。 */
-async function ask(command: string, files: Record<string, string> = {}, rule: Rule = guarded): Promise<string> {
+/**
+ * 決まりに訊く。`rule` は、守っているファイルの型か、`OUTSIDE`（作業場の外の決まりと同じ読み方）。
+ * sh と cmd の両方の読み方で訊き、同じ答えになるのを見てから返す（ここの命令は、どちらの殻でも同じ書き方の物）。
+ * 殻を名指さないと、動いている OS の殻で読むので、手元（Linux）で通って、Windows の CI で落ちる試験になる。
+ */
+async function ask(command: string, files: Record<string, string> = {}, rule: readonly string[] | typeof OUTSIDE = PATTERNS): Promise<string> {
   const root = await workspace(files);
-  return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
-    { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  const said: string[] = [];
+  for (const shell of ['sh', 'cmd'] as const) {
+    said.push(rule === OUTSIDE ? (await outsideWrite(command, root, shell) === undefined ? 'allow' : 'deny')
+      : (await protectedPaths([...rule], { shell }).pre!({ id: 'c', name: 'run_command', args: { command } },
+        { root, history: [], instruction: '', signal: new AbortController().signal })).kind);
+  }
+  assert.equal(said[1], said[0], `sh の読み方と cmd の読み方で、答えが違う: ${command}`);
+  return said[0]!;
 }
 
 /** 守っていないファイル（src/a.ts）だけを書き換える、普通の差分。 */
@@ -46,7 +57,7 @@ describe('塊の本文を、ファイルの名前の行と読まない（帳簿�
   // 1 行目が「-- see ../../docs/x」の Lua のファイルから、その行を消す差分。本文の行は「--- see ../../docs/x」になる
   const lua = 'diff --git a/n.lua b/n.lua\n--- a/n.lua\n+++ b/n.lua\n@@ -1,2 +1 @@\n--- see ../../docs/x\n local x = 1\n';
   test('**「-- 」で始まる行を消す差分は、外への書き込みと読まない**', async () => {
-    assert.equal(await ask('git apply p.patch', { 'p.patch': lua }, workspaceBoundary), 'allow');
+    assert.equal(await ask('git apply p.patch', { 'p.patch': lua }, OUTSIDE), 'allow');
     assert.equal(await ask('git apply p.patch', { 'p.patch': lua }), 'allow');
   });
   test('「++ 」で始まる行を足す差分は、守っているファイルへの書き込みと読まない', async () => {
@@ -99,7 +110,7 @@ describe('パッチの中の名前を、git と同じに読む（帳簿の B-084
   });
   test('**-p で段を落とす数を変えた名前も、落としたあとの道で照らす**', async () => {
     // 根の secret.txt だけを守る型（どの階層でも、ではない）
-    const exact = protectedPaths(['secret.txt']);
+    const exact = ['secret.txt'];
     const copy = 'diff --git a/z/src/a.ts b/z/src/a.ts\nsimilarity index 100%\ncopy from z/src/a.ts\ncopy to z/secret.txt\n';
     assert.equal(await ask('git apply -p2 p.patch', { 'p.patch': copy }, exact), 'deny');
     const deep = 'diff --git a/x/y/secret.txt b/x/y/secret.txt\nnew file mode 100644\n--- /dev/null\n+++ b/x/y/secret.txt\n@@ -0,0 +1 @@\n+s\n';
@@ -121,7 +132,7 @@ describe('パッチの中の名前を、git と同じに読む（帳簿の B-084
 
 describe('今いる場所がリポジトリの深い所のときの名前（帳簿の B-084）', () => {
   // 根の secret.txt と sub/secret.txt だけを守る型（どの階層でも、ではない）
-  const exact = protectedPaths(['secret.txt', 'sub/secret.txt']);
+  const exact = ['secret.txt', 'sub/secret.txt'];
   test('**深い所から当てても、名前を変える差分の元（根からの道）を照らす**', async () => {
     // sub から当てると、git は、根の secret.txt を sub/y.txt に動かす（本物の git で見た）
     const move = 'diff --git a/secret.txt b/sub/y.txt\nsimilarity index 100%\nrename from secret.txt\nrename to sub/y.txt\n';
@@ -135,7 +146,7 @@ describe('今いる場所がリポジトリの深い所のときの名前（帳�
   test('深い所から、守っていないファイルだけに当てる形は、止めない（対）', async () => {
     const inner = src.replace(/src\/a\.ts/g, 'sub/a.ts');
     assert.equal(await ask('cd sub && git apply ../p.patch', { 'p.patch': inner, 'sub/a.ts': 'a\n' }, exact), 'allow');
-    assert.equal(await ask('cd sub && git apply ../p.patch', { 'p.patch': inner, 'sub/a.ts': 'a\n' }, workspaceBoundary), 'allow');
+    assert.equal(await ask('cd sub && git apply ../p.patch', { 'p.patch': inner, 'sub/a.ts': 'a\n' }, OUTSIDE), 'allow');
   });
 });
 
@@ -159,7 +170,7 @@ describe('git apply の選択肢を、git と同じに読む（帳簿の B-085�
       'git apply --build-fake-ancestor=.env p.patch', 'git apply --build-fake-ancestor .env p.patch', 'git apply --build=.env p.patch',
       'git apply --check --build-fake-ancestor=server.key p.patch',
     ]) assert.equal(await ask(command, { 'p.patch': src }), 'deny', `通ってしまった: ${command}`);
-    assert.equal(await ask('git apply --build-fake-ancestor=../x.idx p.patch', { 'p.patch': src }, workspaceBoundary), 'deny');
+    assert.equal(await ask('git apply --build-fake-ancestor=../x.idx p.patch', { 'p.patch': src }, OUTSIDE), 'deny');
   });
   test('**git -C で移った先のパッチを読む（同じ名前の別のパッチを読まない）**', async () => {
     const sub = env.replace(/\.env/g, 'sub/.env');
@@ -201,7 +212,7 @@ describe('git am は、当てるパッチを読めないので止める（帳簿
   });
   test('断るときは、git am が読めない命令だと分かる文を返す', async () => {
     const root = await workspace({ 'p.mbox': mbox });
-    const said = await guarded.pre!({ id: 'c', name: 'run_command', args: { command: 'git am p.mbox' } },
+    const said = await protectedPaths([...PATTERNS], { shell: 'sh' }).pre!({ id: 'c', name: 'run_command', args: { command: 'git am p.mbox' } },
       { root, history: [], instruction: '', signal: new AbortController().signal });
     assert.match(said.kind === 'deny' ? said.reason : '', /git am/);
     assert.match(said.kind === 'deny' ? said.reason : '', /git apply <ファイル>/);

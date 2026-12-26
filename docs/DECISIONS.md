@@ -188,6 +188,7 @@
 - git の書き込み先を変える環境変数と、git が走らせる命令も読む
 - 同じ命令の中で作ったリンクは、後ろの書き込みを、リンクの先でも照らす
 - フォルダに無い名前は、辿らずに、その名前のまま読む
+- 決まりに命令を訊く試験は、殻を名指す
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14776,6 +14777,7 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 逆の向きは、変えない（帳簿の B-042 は、直さない物にした）: 外を指すリンクを同じ命令の中で消す・置き換えてから、同じ名前に書く形（`rm -f link && echo x > link`）は、今までどおり止める。通すには、前の命令が成功してリンクが消えたと決めることになり、消せなかったときは、外に書かれる
 - 選ばなかった案: リンクを作る命令（外や守っているファイルを指す `ln -s`）そのものを止める（リンクを作るだけ・読むだけの使い方が止まる）
 - 読まない形: フォルダごと動かした中のリンク、`git checkout` や `tar` が作るリンク、PowerShell と cmd.exe でリンクを作る命令（自律の回での決定。利用者は言っていない）
+- 書き足し（同じ日。上の「読まない形」のうち、cmd.exe は置き換え済み）: cmd の `mklink` は読む（帳簿の B-094）。名前が先で、指す先が後ろ。シンボリックリンク（`/D`・旗なし）の指す先は、リンクの在るフォルダから読み、ジャンクション（`/J`）とハードリンク（`/H`）の指す先は、今いる場所から読む。`move`・`ren` で名前を変えたリンクも覚える。Windows では、package.json の scripts の本文を cmd.exe が走らせるので、読まないままだと、sh の `ln` だけを塞いだことになる。PowerShell でリンクを作る命令（`New-Item -ItemType SymbolicLink`）は、今も読まない。Windows の実機では、走らせていない（cmd の読み方を名指した試験で確かめた）
 - 触る場所: `src/harness/command-boundary.ts`（`linked`・`through`・`check`）、`src/harness/command-writes.ts`（`linkCall`）、`test/command-links.test.ts`
 
 ## 2026-12-26 フォルダに無い名前は、辿らずに、その名前のまま読む
@@ -14786,3 +14788,12 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: 何もしない（3,000 個で 1 秒前後なら待てるが、判定は命令のたびに 2 つの決まりで走る）
 - 確かめていないこと: Windows と macOS での時間（自律の回での決定。利用者は言っていない）
 - 触る場所: `src/harness/command-boundary.ts`（`landed`・`namesAt`・`escapes`）、`test/command-names-speed.test.ts`（ファイルシステムに訊いた回数を数える）
+
+## 2026-12-26 決まりに命令を訊く試験は、殻を名指す
+
+- 決めたこと: 作業場の外の決まり・守っているファイルの決まりに、命令（run_command）を訊く試験は、殻（sh か cmd）を名指す。守っているファイルの決まりは `protectedPaths(型, { shell })`、作業場の外の決まりは、同じ読み方の `outsideWrite(命令, 作業場, 殻)` で訊く。どちらの殻でも同じ書き方の命令は、両方の読み方で訊いて、同じ答えになるのを見る（`test/git-apply-read.test.ts` の `ask`）。cmd だけの書き方（`set 名前=値 & 命令`・`mklink`・`ren`）は、cmd の読み方を名指して、どの OS でも確かめる
+- 理由: 決まりは、命令を、動いている OS の殻の読み方で読む。殻を名指さない試験は、手元（Linux）では sh の読み方、Windows の CI では cmd の読み方になり、sh だけの書き方（`;`・`export`・一重の引用符・`名前=値 命令`）の命令で落ちた。同じ落ち方が 2 回目（2026-12-23 と 2026-12-26）だった。cmd の読み方を名指して訊き直すと、試験が通っていなかった間に、cmd の側の読み落としが 3 つ隠れていた（`set 名前=空白のある値`・`mklink`・`ren`。帳簿の B-094〜B-096）
+- 見張り: `test/shell-named.test.ts` が、試験のファイルごとに、殻を名指していない呼び出し（`shell` の無い `protectedPaths(…)`、`workspaceBoundary`、殻を渡していない `commandWrites`・`outsideWrite`・`outsideWriteTarget`）を数え、前から在る数（`KNOWN`）より増えたら落とす。減らしたら、`KNOWN` も下げる
+- 選ばなかった案: 試験のときだけ、OS の殻の決め方を環境変数で替える（製品のコードに、読み方を替える入口が増える。入れた環境で、決まりが命令を違う殻で読む）。前から在る試験を全部書き直す（数が多い。増やさない形にして、触るときに直す）
+- 確かめていないこと: Windows の実機での cmd.exe の動き（`set` の値の終わりの空白、`mklink` の権限）。読み方は、cmd.exe の文書と、名指した試験で確かめた（自律の回での決定。利用者は言っていない）
+- 触る場所: `test/shell-named.test.ts`（`KNOWN`）、`src/harness/command-boundary.ts`（`simple` の `set`・`linked` の `mklink`）、`src/harness/command-writes.ts`（`mklinkCall`・`RENAMES`）

@@ -1203,6 +1203,20 @@ describe('守っているファイルの決まりも、殻の読み方で読む�
     await guarded('cmd', root, false, ['echo "a > .env"', 'type .env', 'echo x > .env.example', 'echo x > a.txt 2>nul', 'copy .env.example b', 'if exist .env echo y']);
   });
 
+  test('**cmd: ren・rename で、守っているファイルの名前を変える形と、守っている名前に変える形を止める（帳簿の B-096）**', async () => {
+    const root = await workspace();
+    await writeFile(join(root, 'a'), '');
+    // `ren 元 新しい名前` は、元と同じフォルダの中で、名前を変える（新しい名前に、道は書けない）
+    await guarded('cmd', root, true, [
+      'ren .env x', 'rename .env x', 'ren a .env', 'ren sub\\.env x', 'ren sub\\a .env', 'cd sub & ren .env x', 'ren "sub\\a" ".env"', 'REN .env x', 'echo y & ren a .env',
+    ]);
+    await guarded('cmd', root, false, ['ren a b', 'ren sub\\a b', 'ren a .env.example', 'rename a b', 'ren .env.example a']);
+    assert.equal(await reason(protectedPaths(['**/.env'], { shell: 'cmd' }), root, 'ren a .env'), '.env は保護されています（**/.env）。命令を通しても書き換えられません。');
+    // 作業場の外のファイルの名前を変える形は、作業場の外の決まりが止める
+    await each('cmd', root, true, ['ren ..\\a b', 'cd .. & ren a b', 'rename ..\\x\\a b']);
+    await each('cmd', root, false, ['ren a b', 'ren sub\\a b', 'cd sub & ren a b']);
+  });
+
   test('**`"$(…)"` の中の命令も、その場で走るので読む（書いたスクリプトを、引用符の中で走らせる形）**', async () => {
     const root = await workspace();
     const script = "cat > run.sh <<'EOF'\ncp .env.example .env\nEOF\n";

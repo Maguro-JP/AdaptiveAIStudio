@@ -9,19 +9,31 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
-import { protectedPaths, workspaceBoundary } from '../src/harness/builtin-rules.ts';
-import type { Rule } from '../src/harness/rules.ts';
+import { protectedPaths } from '../src/harness/builtin-rules.ts';
+import { outsideWrite } from '../src/harness/command-boundary.ts';
 
-const guarded = protectedPaths(['**/.env', '**/.git/**', '**/*.key']);
+const guarded: readonly string[] = ['**/.env', '**/.git/**', '**/*.key'];
+const OUTSIDE = 'outside';
 
-async function ask(command: string, rule: Rule, files: Record<string, string> = {}): Promise<string> {
+/**
+ * 決まりに訊く。`rule` は、守っているファイルの型か、`OUTSIDE`（作業場の外の決まりと同じ読み方）。
+ * sh と cmd の両方の読み方で訊き、同じ答えになるのを見てから返す（ここの命令は、どちらの殻でも同じ書き方の物）。
+ * 殻を名指さないと、動いている OS の殻で読むので、手元（Linux）で通って、Windows の CI で落ちる試験になる。
+ */
+async function ask(command: string, rule: readonly string[] | typeof OUTSIDE, files: Record<string, string> = {}): Promise<string> {
   const root = await tempDir('aas-git-outputs-');
   for (const [name, body] of Object.entries({ '.env': 'A=1\n', ...files })) {
     await mkdir(dirname(join(root, name)), { recursive: true });
     await writeFile(join(root, name), body);
   }
-  return (await rule.pre!({ id: 'c', name: 'run_command', args: { command } },
-    { root, history: [], instruction: '', signal: new AbortController().signal })).kind;
+  const said: string[] = [];
+  for (const shell of ['sh', 'cmd'] as const) {
+    said.push(rule === OUTSIDE ? (await outsideWrite(command, root, shell) === undefined ? 'allow' : 'deny')
+      : (await protectedPaths([...rule], { shell }).pre!({ id: 'c', name: 'run_command', args: { command } },
+        { root, history: [], instruction: '', signal: new AbortController().signal })).kind);
+  }
+  assert.equal(said[1], said[0], `sh の読み方と cmd の読み方で、答えが違う: ${command}`);
+  return said[0]!;
 }
 
 describe('行き先を命令に書く git のサブコマンド（帳簿の B-089）', () => {
@@ -54,7 +66,7 @@ describe('行き先を命令に書く git のサブコマンド（帳簿の B-08
       'git pack-objects ../out/p', 'git index-pack -o ../out/x.idx p.pack', 'git index-pack ../out/p.pack', 'git credential-store --file=../cred store',
       // 行き先を書かないと、利用者のフォルダの .git-credentials に書く
       'git credential-store store',
-    ]) assert.equal(await ask(command, workspaceBoundary), 'deny', `通ってしまった: ${command}`);
+    ]) assert.equal(await ask(command, OUTSIDE), 'deny', `通ってしまった: ${command}`);
   });
   test('書かない形と、守っていないファイルに作業場の中で書く形は、止めない（対）', async () => {
     for (const command of [
@@ -66,7 +78,7 @@ describe('行き先を命令に書く git のサブコマンド（帳簿の B-08
       "git interpret-trailers --in-place --trailer 'x: y' notes.txt", 'git bugreport -o out', 'git diagnose', 'git pack-objects out/p', 'git index-pack -o x.idx p.pack',
     ]) {
       assert.equal(await ask(command, guarded), 'allow', `止めてしまった（守っているファイルの決まり）: ${command}`);
-      assert.equal(await ask(command, workspaceBoundary), 'allow', `止めてしまった（作業場の外の決まり）: ${command}`);
+      assert.equal(await ask(command, OUTSIDE), 'allow', `止めてしまった（作業場の外の決まり）: ${command}`);
     }
   });
 });
