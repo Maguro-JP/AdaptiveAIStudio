@@ -93,7 +93,7 @@ import { TaskRunner } from './tasks.ts';
 import { describeServers, deliverableCount } from '../mcp/tools.ts';
 import { listenOrExplain } from '../core/listen.ts';
 import { crossSiteReason } from './origin.ts';
-import { PhoneAccess, isLoopback, isPrivateAddress, canListenOn, lanAddresses, openWithoutToken, cookieFor } from './phone.ts';
+import { PhoneAccess, isLoopback, isPrivateAddress, canListenOn, lanAddresses, openWithoutToken, PHONE_ROUTES, cookieFor } from './phone.ts';
 import { Requests, isRequestId } from './requests.ts';
 import { qrSvg } from './qr.ts';
 import {
@@ -1531,6 +1531,7 @@ export class UiServer {
   /**
    * LAN の口（か、自分の機械の外）から来た要求の関所。止めたら true。
    * 開いていなければ断る。私用の範囲の外からは断る。トークンの無い要求は、画面の頁とパスフレーズの口のほかは 401。
+   * トークンが在っても、スマホの画面が使う口（`PHONE_ROUTES`）のほかは 403（拡張機能の API は 404）。
    */
   async #phoneGate(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
     const from = req.socket.remoteAddress ?? '';
@@ -1560,7 +1561,11 @@ export class UiServer {
     if (!phone.allows(req.headers.cookie)) { send(res, 401, { error: 'パスフレーズで繋いでください', pair: '/phone.html' }); return true; }
     // スマホの設定（パスフレーズを見る・作り直す・閉じる）は PC の画面からだけ
     if (path === '/api/phone' || path.startsWith('/api/phone/')) { send(res, 403, { error: 'スマホの設定は PC の画面から変えてください' }); return true; }
-    return false;
+    if (extensionForPath(path)) { send(res, 404, { error: 'この口には、拡張機能はありません' }); return true; }
+    // 通すのは、スマホの画面が使う口だけ。設定・作業場・ファイル・更新・終了の口は、トークンが正しくても断る
+    if (PHONE_ROUTES.has(`${method} ${path}`)) return false;
+    send(res, 403, { error: 'スマホからは使えない口です。PC の画面から使ってください' });
+    return true;
   }
 
   async #handle(req: IncomingMessage, res: ServerResponse, viaPhone = false): Promise<void> {
@@ -2328,7 +2333,7 @@ export class UiServer {
 
     /*
      * 拡張機能（docs/EXTENSIONS.md）。一覧と入り切り。保存したら、いま動いている設定にも入れる（その場で効く）。
-     * 切ってある拡張機能の API は、ここより下へ行く前に 404 で返す。LAN の口（スマホ）には、拡張機能の API を出さない。
+     * 切ってある拡張機能の API は、ここより下へ行く前に 404 で返す。LAN の口（スマホ）には、拡張機能の API を出さない（`#phoneGate`）。
      */
     if (path === '/api/extensions' && (req.method === 'GET' || req.method === 'PUT')) {
       if (req.method === 'PUT') {
@@ -2348,7 +2353,6 @@ export class UiServer {
     }
     const extension = extensionForPath(path);
     if (extension) {
-      if (viaPhone) return send(res, 404, { error: 'この口には、拡張機能はありません' });
       if (!extensionEnabled(this.#opts.config, extension.id)) {
         return send(res, 404, { error: `拡張機能「${extension.name}」は切ってあります（設定 → 拡張機能 で入れられます）` });
       }

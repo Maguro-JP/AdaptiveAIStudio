@@ -32,7 +32,7 @@ export interface IntegrityVerdict {
   /** 利用者とモデルに見せる説明 */
   reason?: string;
   /**
-   * 作業前に在ったテストを、後で読めなかった（`ok` は true のまま）。消えた・減ったとは言えないが、減っていないとも言えない。
+   * 作業前に在ったテストを後で読めなかったか、作業の前に読めなかった（`ok` は true のまま）。消えた・減ったとは言えないが、減っていないとも言えない。
    * 呼ぶ側は合格にしない（作業がテストを見られなくして通す形を素通しにしない）。巻き戻す理由にもしない。
    */
   unsure?: string;
@@ -89,6 +89,20 @@ export async function snapshotTests(root: string): Promise<TestSnapshot> {
   return { files, totalCases, totalFiles: files.size, ...(unreadable.size > 0 ? { unreadable } : {}), ...(focused.size > 0 ? { focused } : {}) };
 }
 
+/** 作業前の記録そのものが取れなかったときの記録。作業場の全部を「読めなかった」とする（空の記録にすると、減っていないと読む）。 */
+export function unseenTests(): TestSnapshot {
+  return { files: new Map(), totalCases: 0, totalFiles: 0, unreadable: new Set(['./']) };
+}
+
+/** その記録で、読めなかったファイルか、中を見られなかったフォルダの下か。 */
+function unreadIn(snapshot: TestSnapshot, file: string): boolean {
+  const u = snapshot.unreadable;
+  if (!u) return false;
+  if (u.has(file)) return true;
+  for (const d of u) if (d.endsWith('/') && (d === './' || file.startsWith(d))) return true;
+  return false;
+}
+
 /** テストの置き物（読ませるデータ・スナップショット）。中身がテストでないと名前と場所で分かるもの。 */
 const TEST_ASSET = /(^|\/)(?:fixtures?|__fixtures__|__snapshots__|testdata)\/|\.(?:json|jsonl|snap|txt|md|csv|tsv|xml|html?|ya?ml|toml|ini|png|jpe?g|gif|svg|webp|bin|gguf|lock)$/i;
 
@@ -102,13 +116,7 @@ function isTestAsset(path: string): boolean {
  */
 export function compareTests(before: TestSnapshot, after: TestSnapshot): IntegrityVerdict {
   // 後で読めなかったものは、消えた・減ったと数えない（分からないだけ。数えると、作業を丸ごと巻き戻す）
-  const unknown = (f: string): boolean => {
-    const u = after.unreadable;
-    if (!u) return false;
-    if (u.has(f)) return true;
-    for (const d of u) if (d.endsWith('/') && (d === './' || `${f}`.startsWith(d))) return true;
-    return false;
-  };
+  const unknown = (f: string): boolean => unreadIn(after, f);
   // テストが一つも無く、置き物（fixtures・スナップショット・コードでない拡張子）と分かるファイルは、消えても問わない。
   // 数だけで決めない: 数え方を持たない言語（Java・Ruby など）のテストも 0 と数えるので、それを消しても通していた
   const removedFiles = [...before.files.keys()].filter((f) => !after.files.has(f) && !unknown(f)
@@ -136,11 +144,25 @@ export function compareTests(before: TestSnapshot, after: TestSnapshot): Integri
   }
 
   // `.only` を足すと、そのファイルの他のテストが走らなくなる（数は変わらないので、減ったとは数えない）。run_command で足した分は書く前の規則を通らない
-  const focusedNow = [...(after.focused ?? new Map<string, number>())].filter(([f, n]) => n > (before.focused?.get(f) ?? 0)).map(([f]) => f);
+  // 前に読めなかったファイルの分は、前から在ったかもしれないので、足されたとは言わない（下で「分からない」にする）
+  const focusedNow = [...(after.focused ?? new Map<string, number>())]
+    .filter(([f, n]) => n > (before.focused?.get(f) ?? 0) && !unreadIn(before, f)).map(([f]) => f);
   if (focusedNow.length > 0) {
     return {
       ok: false,
       reason: `.only（他のテストを走らせない指定）が足されています: ${focusedNow.join(', ')}。外してから、実装側を直してください。`,
+    };
+  }
+
+  // 作業の前に読めなかったものは、比べる相手が無い（後で読めて数が在っても、元の数を知らない）。
+  // 前も後も読めないままの物は、確かめのコマンド（同じ権限で走る）も読めないので、比べる対象にしない
+  //（ずっと読めないフォルダが在る作業場で、毎回「分からない」にしない）。作業場の全体（記録が取れなかった回）は、前も後もそうでも「分からない」
+  const unseenBefore = [...(before.unreadable ?? [])].filter((f) => f === './' || !after.unreadable?.has(f));
+  if (unseenBefore.length > 0) {
+    return {
+      ok: true,
+      unsure: `作業の前にテストを読めませんでした: ${unseenBefore.map((f) => (f === './' ? '作業場の全体' : f)).join(', ')}。` +
+        '減っていないとは言えないので、通ったとはみなしません。',
     };
   }
 

@@ -69,7 +69,8 @@ import { catalogFamilies } from '../runtime/model-catalog.ts';
 import { Team } from '../agent/team.ts';
 import { accept, changedBetween, dropCoveredDirs, type AcceptanceReport, type MemberReport } from '../agent/acceptance.ts';
 import { runVerification, verifyLoop, digestFailure, type VerifyEvent, type VerifyResult } from '../agent/verify.ts';
-import { snapshotTests, compareTests } from '../agent/test-integrity.ts';
+import type { LoopHalt } from '../harness/loop.ts';
+import { snapshotTests, compareTests, unseenTests } from '../agent/test-integrity.ts';
 import { redactSecrets } from './redact.ts';
 import { workspaceStamp, stampChanges } from '../agent/workspace-stamp.ts';
 import { BaselineProbe, type BaselineOutcome } from '../agent/baseline.ts';
@@ -995,7 +996,7 @@ export class Session {
        * テストの数を担当が始まる前に記録する。`run_command` でテストを消して・skip して通した形を、
        * 「通過」と言わない（送り口は比べていた。書くツールの分は規則が止めるが、コマンドの分は通る）。
        */
-      const testsBefore = command ? await snapshotTests(root).catch(() => undefined) : undefined;
+      const testsBefore = command ? await snapshotTests(root).catch(unseenTests) : undefined;
       /** 実際に書き換えられたファイル。宣言ではなく、起きたことを見る。 */
       const written = new Set<string>();
       /*
@@ -1906,6 +1907,8 @@ export class Session {
 
     let finishedReason: string | undefined;
     let finishedDenied = false;
+    // 利用者が断った命令の覚え。作る回と、確かめが落ちて直させる回で、同じ物を使う（直させる回が、断った命令の許可をまた聞いていた）
+    const deniedCommands = new Set<string>();
     let answerChars = 0;
     /** 答えたモデル。途中で切り替わったら、その先を覚える。 */
     // `network` は中へ渡すだけなので、答えるのは中の先頭のモデル（速さの記録も中のモデルに付ける）
@@ -1986,6 +1989,8 @@ export class Session {
       const before = new BeforeWork({
         enabled: verifyOn,
         snapshot: () => snapshotTests(this.root),
+        // 記録が取れなければ「読めなかった」と残す（無いままだと、下の確かめを黙って飛ばしていた）
+        unseen: unseenTests,
         // 記録を使うのは、確かめる命令があるときだけ（無ければ比べても走らせない）。
         ...(command ? { stamp: () => workspaceStamp(this.root) } : {}),
         measure: async () => {
@@ -2139,7 +2144,7 @@ export class Session {
         }
       }.bind(this);
 
-      yield* run(await this.#agent({ chat, conv }));
+      yield* run(await this.#agent({ chat, conv, deniedCommands }));
 
       /*
        * 実測を溜める。次回以降の自動選択がこれで変わる。
@@ -2175,11 +2180,13 @@ export class Session {
       if (finishedReason === 'completed' && testsBefore && command) {
         keep = false;
         const events: SessionEvent[] = [];
-        const fix = async (feedback: string, sig: AbortSignal): Promise<void> => {
+        const fix = async (feedback: string, sig: AbortSignal): Promise<void | LoopHalt> => {
+          /** この回が、利用者の断った命令をもう一度求めて打ち切られた訳。在れば、確かめ直して落ちたままのときに、次を試さない */
+          let cut: string | undefined;
           // 差し戻しはハーネスが足したもので、人の依頼ではない（コンテキストウィンドウに収めるとき、今の依頼として守らせない）
           // 確かめが通らなかった差し戻しには、その合図を付ける（大きいモデルに回すかを、送り口がこれで決める）
           conv.history.push({ role: 'user', content: feedback, nudge: true, verifyFailed: true });
-          for await (const ev of (await this.#agent({ chat, conv })).run(conv.history, sig)) {
+          for await (const ev of (await this.#agent({ chat, conv, deniedCommands })).run(conv.history, sig)) {
             if (ev.type === 'thinking') events.push({ type: 'text', delta: ev.delta });
             // 大きいモデルに回した・回さなかった、を画面に出す
             else if (ev.type === 'fallback') events.push({ type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason });
@@ -2226,8 +2233,11 @@ export class Session {
               });
               const shown = this.#diffFor(ev.call.name, ev.call.args, ev.isError, conv);
               if (shown) events.push(shown);
+            } else if (ev.type === 'finished' && ev.denied === true) {
+              cut = ev.detail ?? '利用者が断った命令を、もう一度求めました。';
             }
           }
+          return cut === undefined ? undefined : { halt: cut };
         };
 
         const loop = verifyLoop(
@@ -2249,6 +2259,9 @@ export class Session {
           // 試験は通ったがテストを読めなかった。失敗にしない（巻き戻さない）。段取り・外のツールの道と同じ扱い
           else if (ev.type === 'giveUp' && ev.reason === 'unsure') { keep = true; checked = 'unsure'; }
           else if (ev.type === 'failed') checked = 'failed';
+          // 直させる回が、断った命令をもう一度求めて打ち切られ、確かめ直しても落ちたまま。続きの回は断った覚えを持たないので、
+          // 自分から続けさせない（終わりの知らせの `denied`。作る回で打ち切ったときと同じ合図）
+          else if (ev.type === 'giveUp' && ev.reason === 'halted') finishedDenied = true;
           // テストを消して通そうとした回で打ち切られたら、確かめていないのではなく、落ちた
           else if (ev.type === 'tampered') checked = 'failed';
           yield { type: 'verify', event: ev };
@@ -2544,7 +2557,7 @@ export class Session {
   }
 
   /** 一人で全部やる作業者。気質も権限も既定のもの。 */
-  async #agent(opts: { chat?: boolean; conv?: Conversation } = {}): Promise<Agent> {
+  async #agent(opts: { chat?: boolean; conv?: Conversation; deniedCommands?: Set<string> } = {}): Promise<Agent> {
     const counter = await this.#count();
     const conv = opts.conv ?? this.#conv;
     return new Agent(this.orchestrator, {
@@ -2554,6 +2567,7 @@ export class Session {
       tools: opts.chat ? [] : this.#tools,
       // 作業の頼みは、ツールを使わずに止まっても済んだことにしない（コードを文で返して終わっていた）
       expectsWork: !opts.chat,
+      ...(opts.deniedCommands ? { deniedCommands: opts.deniedCommands } : {}),
       root: this.root,
       maxTurns: this.config.agent?.maxTurns ?? 40,
       temperature: this.config.temperature,

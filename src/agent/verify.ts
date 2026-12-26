@@ -12,7 +12,7 @@
  */
 import { execCommand, tailOf } from './shell-exec.ts';
 import { snapshotTests, compareTests, type TestSnapshot } from './test-integrity.ts';
-import { runLoop, type LoopCheck } from '../harness/loop.ts';
+import { runLoop, type LoopCheck, type LoopHalt } from '../harness/loop.ts';
 
 export interface VerifyResult {
   passed: boolean;
@@ -28,7 +28,8 @@ export type VerifyEvent =
   | { type: 'failed'; round: number; digest: string }
   | { type: 'tampered'; reason: string }
   | { type: 'fixing'; round: number }
-  | { type: 'giveUp'; reason: 'maxRounds' | 'noProgress' | 'timeBudget' | 'aborted' | 'unsure'; detail: string };
+  /** halted: 直させる側が「もう試しても同じ」と返し（利用者が断った命令をもう一度求めた）、確かめ直しても落ちたままだった。 */
+  | { type: 'giveUp'; reason: 'maxRounds' | 'noProgress' | 'timeBudget' | 'aborted' | 'unsure' | 'halted'; detail: string };
 
 export interface VerifyOptions {
   command: string;
@@ -134,7 +135,7 @@ const UNSURE_WAIT_MS = 300;
  */
 export async function* verifyLoop(
   opts: VerifyOptions,
-  fix: (feedback: string, signal: AbortSignal) => Promise<void>,
+  fix: (feedback: string, signal: AbortSignal) => Promise<void | LoopHalt>,
   signal: AbortSignal,
   baselineTests?: TestSnapshot,
   baseline?: VerifyResult,
@@ -244,7 +245,8 @@ export async function* verifyLoop(
         type: 'giveUp',
         reason: ev.reason === 'noProgress' ? 'noProgress'
           : ev.reason === 'timeBudget' ? 'timeBudget'
-          : ev.reason === 'aborted' ? 'aborted' : 'maxRounds',
+          : ev.reason === 'aborted' ? 'aborted'
+          : ev.reason === 'halted' ? 'halted' : 'maxRounds',
         detail: ev.detail,
       };
     }

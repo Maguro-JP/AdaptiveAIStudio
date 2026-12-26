@@ -10,7 +10,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { startFakeServer, type FakeServer } from './fake-server.ts';
 
@@ -232,6 +232,102 @@ describe('やり残しを、こちらから拾う', () => {
       // 利用者がやめた物と同じに、PC の画面の「戻す」から戻せる
       assert.ok((await store.canceledSince(0)).some((u) => u.id === mine.id), '「戻す」に出ない');
     } finally { await deny.stop(); await s.stop(); await fake.close(); }
+  });
+
+  /*
+   * 確かめが落ちて直させる回は、作る回とは別の run になる。断った命令の覚えを run ごとに作り直していたので、直させる回が
+   * 同じ命令の許可をまた聞き、打ち切っても合図（denied）を捨てていたので、やり残しに入って、見回りが自分から続けた（B-077）
+   */
+  /** 書き込みは許し、命令は断る。`commands` は、命令の許可を聞かれた数。 */
+  function allowWritesOnly(base: string): { commands: Set<string>; stop: () => Promise<void> } {
+    const commands = new Set<string>();
+    let open = true;
+    const loop = (async () => {
+      while (open) {
+        const { approvals } = await (await fetch(`${base}/api/approvals`)).json() as { approvals: { id: string; request: { kind: string } }[] };
+        for (const a of approvals) {
+          const write = a.request.kind === 'write';
+          if (!write) commands.add(a.id);
+          await fetch(`${base}/api/approve`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, approved: write }),
+          });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    return { commands, stop: async () => { open = false; await loop; } };
+  }
+  const WRITE_NEW = { name: 'write_file', args: { path: 'new.js', content: 'export const a = 1;\n' } };
+  const WRITE_FIXED = { name: 'write_file', args: { path: 'fixed.js', content: 'export const b = 2;\n' } };
+  type Seen = { type?: string; reason?: string; detail?: string; denied?: boolean; checked?: string; verified?: boolean; event?: { type: string; reason?: string; detail?: string } };
+  /**
+   * 確かめ（node check.mjs）は、new.js が在って fixed.js が無い間だけ落ちる。作る回は、命令を断られたあと new.js を書いて終える。
+   * 確かめが落ちたら、直させる回の手を `fixing` に替える。
+   */
+  async function deniedThenVerified(name: string, fixing: { name: string; args: Record<string, unknown> }[]) {
+    await ownState(name);
+    const root = await tempDir(`aas-resume-root-${name}-`);
+    await writeFile(join(root, 'check.mjs'), "import { existsSync } from 'node:fs';\nprocess.exit(existsSync('new.js') && !existsSync('fixed.js') ? 1 : 0);\n");
+    const fake = await startFakeServer({ kind: 'steps', calls: [DENIED_CALL, WRITE_NEW], then: '書きました。' });
+    const c = config(fake, root);
+    const s = new UiServer({ config: { ...c, agent: { ...c.agent, approval: 'ask', verify: { command: 'node check.mjs' } } } as typeof c, port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const seen: Seen[] = [];
+    const cast = s.broadcast.bind(s);
+    s.broadcast = (ev, at) => {
+      const e = ev.type === 'session' ? ev.event as Seen : {};
+      if (e.type === 'finished' || e.type === 'settled' || e.type === 'verify') seen.push(e);
+      // 直させる回は、作る回の 2 手（断られた命令と、書き込み）の続きから始まる
+      if (e.type === 'verify' && e.event?.type === 'failed') fake.setBehavior({ kind: 'steps', calls: [DENIED_CALL, WRITE_NEW, ...fixing], then: '終わりました。' });
+      cast(ev, at);
+    };
+    const answer = allowWritesOnly(base);
+    const close = async (): Promise<void> => { await answer.stop(); await s.stop(); await fake.close(); };
+    try {
+      const sent = await fetch(`${base}/api/send`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'new.js を作って a を書いて' }),
+      });
+      assert.equal(sent.status, 202, await sent.text());
+      for (let i = 0; i < 600 && !seen.some((e) => e.type === 'settled'); i += 1) await new Promise((r) => setTimeout(r, 50));
+      await settledDown(base);
+    } catch (e) { await close(); throw e; }
+    const verify = seen.filter((e) => e.type === 'verify').map((e) => e.event!);
+    return { s, base, root, answer, close, verify, settled: seen.find((e) => e.type === 'settled') };
+  }
+
+  test('確かめが落ちて直させる回は、作る回で断った命令をまた聞かない。確かめ直しても落ちたままなら、やり残しに入れず、見回りも続けない', async () => {
+    const r = await deniedThenVerified('denied-fix', Array.from({ length: 12 }, () => DENIED_CALL));
+    try {
+      assert.equal(r.answer.commands.size, 1, `直させる回が、断った命令をもう一度聞いた: ${r.answer.commands.size} 回`);
+      // 打ち切ったあとに 1 回だけ確かめ直し、落ちたままなので、次を直させずに終える（訳は、会話に出る）
+      assert.deepEqual(r.verify.map((e) => e.type), ['running', 'failed', 'fixing', 'running', 'failed', 'giveUp']);
+      assert.equal(r.verify.at(-1)!.reason, 'halted');
+      assert.match(r.verify.at(-1)!.detail ?? '', /断った命令（node a\.js）/);
+      assert.deepEqual([r.settled?.reason, r.settled?.checked, r.settled?.verified, r.settled?.denied], ['completed', 'failed', false, true]);
+      const { list } = await (await fetch(`${r.base}/api/unfinished`)).json() as { list: { id: string }[] };
+      assert.deepEqual(list, [], 'やり残しに入れた（見回りが自分から続けて、断った命令をまた聞く）');
+      const session = await r.s.session();
+      const clock = Date.now;
+      try {
+        for (let i = 1; i <= 5; i += 1) {
+          const at = clock() + i * 16 * 60_000;
+          Date.now = () => at;
+          assert.notEqual(await r.s.idleTick(session), 'RESUMED', `${i} 回目の見回りが、続きを始めた`);
+        }
+      } finally { Date.now = clock; }
+      await settledDown(r.base);
+      assert.equal(r.answer.commands.size, 1, `見回りのあとに、断った命令をまた聞いた: ${r.answer.commands.size} 回`);
+    } finally { await r.close(); }
+  });
+
+  test('直させる回が、直したあとに断った命令を求めて打ち切られても、確かめ直して通れば、通ったと言う（直しを捨てない）', async () => {
+    const r = await deniedThenVerified('denied-fixed', [WRITE_FIXED, ...Array.from({ length: 8 }, () => DENIED_CALL)]);
+    try {
+      assert.equal(r.answer.commands.size, 1, `直させる回が、断った命令をもう一度聞いた: ${r.answer.commands.size} 回`);
+      assert.deepEqual(r.verify.map((e) => e.type), ['running', 'failed', 'fixing', 'running', 'passed']);
+      assert.deepEqual([r.settled?.reason, r.settled?.checked, r.settled?.verified, r.settled?.denied], ['completed', 'passed', true, undefined]);
+      assert.equal(await readFile(join(r.root, 'fixed.js'), 'utf8'), 'export const b = 2;\n');
+    } finally { await r.close(); }
   });
 
   test('**続きのやりとりは、元の会話のファイルへ書く**（いま本体に載っている別の会話へ書かない）', async () => {

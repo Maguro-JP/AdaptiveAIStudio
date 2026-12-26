@@ -109,4 +109,31 @@ describe('ループエンジン', () => {
     ));
     assert.equal(result.rounds, 2);
   });
+
+  // 直させる回が、利用者の断った命令をもう一度求めて打ち切られた形（B-077）。次を試しても同じ問いになるので、続けない
+  test('試す側が「もう試しても同じ」と返したら、確かめ直して落ちたままのときに、次を試さずに訳を付けて終える', async () => {
+    let attempts = 0;
+    let checks = 0;
+    const { events, result } = await drain(runLoop(
+      { name: 'test', maxRounds: 5 },
+      async () => { checks += 1; return { passed: false, digest: `d${checks}` }; },
+      async () => { attempts += 1; return { halt: '断った命令をもう一度求めました' }; },
+      new AbortController().signal,
+    ));
+    assert.equal(attempts, 1, '止めると返したあとも試している');
+    assert.equal(checks, 2, '確かめ直していない（その試行の中で直っていても、分からない）');
+    assert.deepEqual([result.passed, result.reason, result.rounds], [false, 'halted', 2]);
+    assert.deepEqual(events.at(-1), { type: 'stopped', reason: 'halted', round: 2, detail: '断った命令をもう一度求めました' });
+  });
+
+  test('「もう試しても同じ」と返した試行の中で直っていれば、通ったと言う', async () => {
+    let fixed = false;
+    const { result } = await drain(runLoop(
+      { name: 'test', maxRounds: 5 },
+      async () => ({ passed: fixed, digest: fixed ? 'ok' : 'ng' }),
+      async () => { fixed = true; return { halt: '断った命令をもう一度求めました' }; },
+      new AbortController().signal,
+    ));
+    assert.deepEqual([result.passed, result.reason, result.rounds], [true, 'passed', 2]);
+  });
 });

@@ -75,6 +75,11 @@ export interface AgentOptions {
    */
   expectsWork?: boolean;
   /**
+   * 利用者が断った命令の覚え。渡せば、同じ依頼の中の後の回（確かめが落ちて、直させる回）にも持ち越す。
+   * 渡さなければ、run のたびに新しく持つ（直させる回が、作る回で断った命令の許可を、また聞いていた）。
+   */
+  deniedCommands?: Set<string>;
+  /**
    * 狭く切った 1 つの仕事として送るか（段取りの担当の 1 件）。送り口へそのまま渡す。
    * ネットワークの送り口は、測って「サブエージェントなら使える」段の今のモデルを、この仕事では置き換えない（docs/CODING.md）。
    */
@@ -206,7 +211,7 @@ export class Agent {
     const recentCalls: string[] = [];
     // 利用者が断った命令。同じ依頼の中で同じ命令をもう一度求めたら、聞き直さずに終える
     // （Windows の check-user で、断った `node glob.js` を 3 回求め、承認待ちのまま終われなかった）
-    const deniedCommands = new Set<string>();
+    const deniedCommands = this.#opts.deniedCommands ?? new Set<string>();
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       if (signal.aborted) { yield { type: 'finished', reason: 'aborted' }; return; }

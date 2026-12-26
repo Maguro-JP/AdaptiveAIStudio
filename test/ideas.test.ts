@@ -299,6 +299,32 @@ describe('残す（星）と語の重み', () => {
     assert.deepEqual(await ideas.browse(), []);
   });
 
+  // 残すたびに掛けて上限で切り、やめるたびに割っていたので、上限で切った分まで割って、1 を下回っていた（B-080）
+  test('同じ語の札を、上限に当たったあとまで残してから全部やめると、重みは 1 に戻る。やめた 1 枚ぶんだけが下がる', async () => {
+    const { ideas } = await fresh();
+    const ids: string[] = [];
+    for (let seed = 1; ids.length < 10 && seed < 400; seed += 1) {
+      for (const c of await ideas.receive({ seed, auto: AUTO })) if (ids.length < 10 && c.material === '会議') ids.push(c.id);
+    }
+    assert.equal(ids.length, 10, '前提: 「会議」の札が 10 枚そろわない');
+    const weight = (got: Awaited<ReturnType<IdeaService['rate']>>): number => got.weights.find((w) => w.term === '会議')!.weight;
+    const up: number[] = [];
+    for (const id of ids) up.push(weight(await ideas.rate(id, 1)));
+    // 1.25 の 8 乗（約 5.96）で上限の 5 に当たる
+    assert.deepEqual(up.slice(0, 3), [1.25, 1.5625, 1.9531]);
+    assert.deepEqual(up.slice(6), [4.7684, 5, 5, 5]);
+    const down: number[] = [];
+    for (const id of ids) down.push(weight(await ideas.rate(id, 0)));
+    // 10 枚のうち 2 枚をやめても、残りの 8 枚で上限のまま。そこからは、1 枚ごとに 1 枚ぶんだけ下がる
+    assert.deepEqual(down.slice(0, 4), [5, 5, 4.7684, 3.8147]);
+    assert.deepEqual(down.slice(7), [1.5625, 1.25, 1]);
+    for (const id of ids) {
+      const off = await ideas.rate(id, 0);
+      assert.ok(off.weights.every((w) => w.weight === 1), JSON.stringify(off.weights));
+    }
+    assert.equal((await ideas.status()).grown, 0, '重みの動いた語が残っている');
+  });
+
   test('重みの上がった語は、次から多く引かれる', async () => {
     const count = async (ideas: IdeaService): Promise<number> => {
       let n = 0;

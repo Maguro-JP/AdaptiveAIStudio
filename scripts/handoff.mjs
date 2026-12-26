@@ -168,7 +168,24 @@ console.log(`${mine} へ送ります。`);
  * 利用者の index も working tree も、送る前と後で**同じまま**。
  */
 let send = 'HEAD';
+/** 署名を付けられなかったときの、git の出力。在れば、送らずに止まる */
+let unsigned;
 if (dirty) {
+  /*
+   * `git commit` は commit.gpgsign を読むが、`git commit-tree` は読まない。
+   * 読まずに作ると、署名を付ける設定の所から、署名の無いコミットを送ってしまう。
+   * 入っていない（終了コード 1）なら付けない。一時的な index を作る前に読む（止まるときに、残さない）。
+   */
+  let sign = [];
+  try {
+    if (git('config', '--type=bool', '--get', 'commit.gpgsign') === 'true') sign = ['-S'];
+  } catch (e) {
+    if (e.status !== 1) {
+      console.error('commit.gpgsign を読めませんでした。何も送っていません。git config で値を直してください。');
+      console.error(`  git の出力: ${String(e.stderr ?? e.message).trim()}`);
+      process.exit(1);
+    }
+  }
   // 一時的な index のフォルダは、使い終えたら消す（消していなかったので、送るたびに temp に一つずつ残っていた）
   const tmpDir = mkdtempSync(join(tmpdir(), 'aas-handoff-'));
   const tmpIndex = join(tmpDir, 'index');
@@ -181,14 +198,26 @@ if (dirty) {
     withTmp('add', '-A', '.');
     const tree = withTmp('write-tree');
     const when = jst(new Date().toISOString());
-    // **確かめていないことを、コミットの文にも書く。**取り込む側が見る。
-    send = withTmp('commit-tree', tree, '-p', 'HEAD', '-m',
-      `作業中（${mine} / ${when}）\n\n`
-      + '渡すために作ったコミットです。確かめていません。\n'
-      + '取り込んだ側で npm run check を通してください。');
+    try {
+      // **確かめていないことを、コミットの文にも書く。**取り込む側が見る。
+      send = withTmp('commit-tree', ...sign, tree, '-p', 'HEAD', '-m',
+        `作業中（${mine} / ${when}）\n\n`
+        + '渡すために作ったコミットです。確かめていません。\n'
+        + '取り込んだ側で npm run check を通してください。');
+    } catch (e) {
+      if (sign.length === 0) throw e;
+      unsigned = String(e.stderr ?? e.message).trim();
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+if (unsigned !== undefined) {
+  // Node のスタックを見せない。何が起きて、次に何をすればいいかを言う
+  console.error('渡すコミットに署名を付けられませんでした（commit.gpgsign が入っています）。何も送っていません。');
+  console.error('git commit で署名が付くかを確かめてから、もう一度打ってください。');
+  console.error(`  git の出力: ${unsigned}`);
+  process.exit(1);
 }
 
 // 自分の作業を置くだけのブランチなので、上書きしてよい。ただし

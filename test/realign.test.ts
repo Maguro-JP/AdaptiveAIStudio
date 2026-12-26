@@ -1134,3 +1134,70 @@ describe('履歴を書き換えずに main を取り込む（--merge）', () => 
     assert.equal(readFileSync(join(r.cwd, 'local.txt'), 'utf8'), 'mine\n');
   });
 });
+
+/**
+ * `git commit` は commit.gpgsign を読むが、`git commit-tree` は読まない。読まずに作ると、署名を付ける設定の所で、
+ * 署名の無いコミットが履歴に残る（main を取り込むマージコミットが、実際にそうなった）。
+ * 署名そのものは git の仕事なので、ここでは、署名を求めたことを、署名できない所で止まることで見る。
+ */
+describe('署名を付ける設定（commit.gpgsign）の所では、履歴に残すコミットにも署名を求める', () => {
+  /** 設定を入れ、署名のプログラムを無い物に向ける。ここからは `git commit` も失敗するので、用意のコミットのあとに呼ぶ */
+  const signer = (r: Clone, gpgsign: string): void => {
+    r.git('config', 'commit.gpgsign', gpgsign);
+    r.git('config', 'gpg.format', 'openpgp');
+    r.git('config', 'gpg.program', join(r.cwd, '..', 'no-such-signer'));
+  };
+  /** push した 3 コミットを squash で main に入れ、そのあとに 1 コミット積んだ形。old は、マージ済みの先頭 */
+  async function stacked(): Promise<{ r: Clone; old: string }> {
+    const r = await clone();
+    r.git('push', '-q', 'origin', 'work');
+    const old = r.git('rev-parse', 'HEAD');
+    r.squashToMain();
+    r.commit('a.txt', '1\n2\nnew\n', '新しい題');
+    return { r, old };
+  }
+  /** 履歴に残すコミットを作る 3 つの道。--squash は、main を取り込み済みの形でだけ通る */
+  const flows: [string, () => Promise<{ r: Clone; argv: string[] }>][] = [
+    ['載せ直し', async () => ({ r: (await stacked()).r, argv: [] })],
+    ['--squash', async () => ({ r: (await withMergeBetween()).r, argv: ['--squash', '-m', 'まとめた題'] })],
+    ['--merge', async () => {
+      const { r, old } = await stacked();
+      return { r, argv: ['--merge', '--merged-head', old] };
+    }],
+  ];
+
+  for (const [name, make] of flows) {
+    test(`${name}: **署名できない所では、--apply は何も変えずに止まる。見せるだけの回は、署名を求めない**`, async () => {
+      const { r, argv } = await make();
+      signer(r, 'true');
+      const before = r.snapshot();
+      const dry = r.run(...argv);
+      assert.equal(dry.status, 0, dry.out);
+      assert.match(dry.out, /--apply を付けてください/);
+      const got = r.run('--apply', ...argv);
+      assert.equal(got.status, 2, got.out);
+      assert.match(got.out, /何も変えていません[^]*署名を付けられませんでした[^]*git commit-tree が失敗しました/);
+      assert.equal(r.snapshot(), before);
+    });
+
+    test(`${name}: 署名を付けない設定なら、署名を求めずに作る`, async () => {
+      const { r, argv } = await make();
+      signer(r, 'false');
+      const head = r.git('rev-parse', 'HEAD');
+      const got = r.run('--apply', ...argv);
+      assert.equal(got.status, 0, got.out);
+      assert.notEqual(r.git('rev-parse', 'HEAD'), head, 'コミットを作っていない');
+      assert.doesNotMatch(r.git('cat-file', 'commit', 'HEAD'), /^gpgsig /m);
+    });
+  }
+
+  test('commit.gpgsign を真偽として読めない所では、git commit と同じく、何も変えずに止まる', async () => {
+    const { r, old } = await stacked();
+    signer(r, 'maybe');
+    const before = r.snapshot();
+    const got = r.run('--merge', '--apply', '--merged-head', old);
+    assert.equal(got.status, 2, got.out);
+    assert.match(got.out, /何も変えていません[^]*git config が失敗しました/);
+    assert.equal(r.snapshot(), before);
+  });
+});

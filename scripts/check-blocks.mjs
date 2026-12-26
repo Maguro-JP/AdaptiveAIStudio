@@ -7,11 +7,12 @@
  * 1 行ずつ「== PASS <id>: …」「== FAIL <id>: …」を出し、最後に「== 結果: n/m」。1 つでも落ちたら 1 で終わる。
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { findAppBrowser } from '../src/core/app-window.ts';
 import { liveTruth, weatherGroup } from './work-judge.mjs';
+import { connect, emptyGraph, makeNode, serializeFile } from '../src/ui/web/blocks-core.js';
 
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -280,6 +281,118 @@ const CHECKS = [
       const top = await page.locator('#puzzle > .bk-stack > .bk-block').count();
       if (top !== 2) return { ok: false, why: `落としたあとの一番上の階のブロックが ${top} 個（くり返すと表示の 2 個のはず）` };
       return { ok: true, why: `出た: ${got.lines.join(',')}。引いて落とした「表示」が一番下に入った` };
+    },
+  },
+  {
+    id: 'blocks-tidy-fits',
+    what: '40 個つないだ図を小さいウィンドウ（800×500）で開いて 整える。どの向きでも、全部のブロックが置く所に入る',
+    async run() {
+      const g = emptyGraph();
+      for (let i = 1; i <= 40; i += 1) {
+        g.nodes.push(makeNode(i === 1 ? 'text' : 'join', `n${i}`, 40, 40));
+        if (i > 1) connect(g, { node: `n${i - 1}`, port: 'out' }, { node: `n${i}`, port: 'a' });
+      }
+      if (g.links.length !== 39) return { ok: false, why: `線が ${g.links.length} 本（39 本のはず）` };
+      writeFileSync(join(work, 'long.blocks.json'), serializeFile(g, undefined, 'graph'));
+      const before = page.viewportSize();
+      await page.setViewportSize({ width: 800, height: 500 });
+      try {
+        const seen = [];
+        for (const dir of ['ttb', 'wrap', 'ltr']) {
+          // 毎回開き直す。前のお知らせの行の数が、整えたあとの行の数と違う所から始める
+          await page.click(`[data-dir="${dir}"]`);
+          await page.click('#openOne');
+          await page.locator('#askList button', { hasText: 'long.blocks.json' }).click();
+          await page.waitForFunction(() => /開きました/.test(document.getElementById('note')?.textContent ?? ''), null, { timeout: 15_000 });
+          await page.click('#tidy');
+          const got = await page.evaluate(() => {
+            const s = document.getElementById('stage').getBoundingClientRect();
+            const all = [...document.querySelectorAll('.bk-node')].map((e) => e.getBoundingClientRect());
+            return { all: all.length, out: all.filter((b) => b.left < s.left - 0.5 || b.top < s.top - 0.5 || b.right > s.right + 0.5 || b.bottom > s.bottom + 0.5).length };
+          });
+          if (got.all !== 40 || got.out) return { ok: false, why: `${dir}: ${got.all} 個のうち ${got.out} 個が置く所からはみ出した` };
+          seen.push(dir);
+        }
+        return { ok: true, why: `${seen.join('・')} で 40 個とも置く所に入った` };
+      } finally {
+        await page.setViewportSize(before);
+      }
+    },
+  },
+  {
+    id: 'blocks-open-list-focus',
+    what: '「開く」の一覧をキーボードで進むと、一覧が動く数のファイルが在っても、フォーカスの枠が入れ物に切られない',
+    async run() {
+      // 入れ物の高さより多く置いて、一覧が動く形にする
+      for (let i = 1; i <= 12; i += 1) writeFileSync(join(work, `ring-${String(i).padStart(2, '0')}.blocks.json`), serializeFile(emptyGraph(), undefined, 'graph'));
+      await page.click('#openOne');
+      await page.locator('#askList button', { hasText: 'ring-12.blocks.json' }).waitFor({ timeout: 15_000 });
+      try {
+        const count = await page.locator('#askList button').count();
+        let worst = 0;
+        let seen = 0;
+        for (let i = 0; i < count; i += 1) {
+          await page.keyboard.press('Tab');
+          const cut = await page.evaluate(() => {
+            const b = document.activeElement;
+            const list = document.getElementById('askList');
+            if (!b || !list.contains(b)) return -1;
+            const cs = getComputedStyle(b);
+            if (cs.outlineStyle === 'none') return 999;
+            const ring = parseFloat(cs.outlineWidth) + parseFloat(cs.outlineOffset);
+            const r = b.getBoundingClientRect();
+            const box = list.getBoundingClientRect();
+            const left = box.left + list.clientLeft;
+            const top = box.top + list.clientTop;
+            return Math.max(0, left - (r.left - ring), (r.right + ring) - (left + list.clientWidth), top - (r.top - ring), (r.bottom + ring) - (top + list.clientHeight));
+          });
+          if (cut < 0) break;
+          seen += 1;
+          worst = Math.max(worst, cut);
+        }
+        // 1px に満たない端数は、画素の丸め
+        const ok = seen === count && count >= 12 && worst < 1;
+        return { ok, why: `一覧のボタン ${count} 個のうち ${seen} 個に進んだ。フォーカスの枠が入れ物に切られる幅の最大は ${worst >= 999 ? '測れない（枠が出ていない）' : `${worst.toFixed(1)}px`}` };
+      } finally {
+        await page.keyboard.press('Escape');
+      }
+    },
+  },
+  {
+    id: 'blocks-narrow-stage',
+    what: '幅の狭いウィンドウ（700×600・412×915・360×640）でも、置く所の幅が 0 にならず、見本のブロックが見え、頁は横にはみ出さない（入り切らない列には、中を横に動かして届く）',
+    async run() {
+      const before = page.viewportSize();
+      const bad = [];
+      const seen = [];
+      try {
+        for (const [width, height] of [[700, 600], [412, 915], [360, 640]]) {
+          await page.setViewportSize({ width, height });
+          await page.selectOption('#sample', 'hello');
+          await page.waitForFunction(() => document.querySelectorAll('.bk-node').length === 3, null, { timeout: 15_000 });
+          const got = await page.evaluate(() => {
+            const main = document.querySelector('.bk-main');
+            const stage = document.getElementById('stage').getBoundingClientRect();
+            const nodes = [...document.querySelectorAll('.bk-node')].map((e) => e.getBoundingClientRect());
+            const right = Math.min(stage.right, window.innerWidth);
+            const bottom = Math.min(stage.bottom, window.innerHeight);
+            // 置く所の、画面に見えている所に、真ん中が入っているブロックの数
+            const shown = nodes.filter((b) => b.left + b.width / 2 > stage.left && b.left + b.width / 2 < right && b.top + b.height / 2 > stage.top && b.top + b.height / 2 < bottom).length;
+            // 右の列（JavaScript）の右の端まで、中を横に動かして届くか
+            main.scrollLeft = main.scrollWidth;
+            const reach = document.querySelector('.bk-code').getBoundingClientRect().right <= window.innerWidth + 0.5;
+            main.scrollLeft = 0;
+            return { stage: Math.round(stage.width), shown, page: document.documentElement.scrollWidth - window.innerWidth, reach };
+          });
+          seen.push(`${width}×${height} は 置く所 ${got.stage}px・見えるブロック ${got.shown} 個`);
+          if (got.stage < 280 || got.shown < 1 || got.page > 0 || !got.reach) {
+            bad.push(`${width}×${height}: 置く所の幅 ${got.stage}px、見えるブロック ${got.shown} 個、頁の横のはみ出し ${got.page}px、右の列に${got.reach ? '届く' : '届かない'}`);
+          }
+        }
+      } finally {
+        await page.setViewportSize(before);
+      }
+      return bad.length === 0 ? { ok: true, why: `${seen.join('、')}。頁の横のはみ出しは無く、右の列に届く` } : { ok: false, why: bad.join(' / ') };
     },
   },
 ];

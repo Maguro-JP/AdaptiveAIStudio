@@ -20,6 +20,7 @@ process.env.AAS_HOME = dir;
 process.env.AAS_STATE_DIR = join(dir, 'state');
 const { UiServer } = await import('../src/ui/server.ts');
 const { DEFAULT_CONFIG } = await import('../src/config.ts');
+const { PHONE_ROUTES } = await import('../src/ui/phone.ts');
 const { UnfinishedWork } = await import('../src/core/unfinished.ts');
 
 interface Listed { id: string; text: string; state: string; cause?: string; why?: string; conversationId: string; answerHead: string; files: { path: string; created: boolean }[]; retryOf?: string; resumes?: boolean }
@@ -596,6 +597,79 @@ describe('LAN の口から出した頼みにも、守りがそのまま効く', 
       const got = await one();
       assert.equal(got.state, 'done', '拒否を受けて、モデルが答えて終わる');
       assert.deepEqual(got.files, [], '書かなかったファイルを、変えたファイルに載せない');
+    } finally {
+      await server.stop();
+      await fake.close();
+    }
+  });
+});
+
+/**
+ * スマホのトークンで届く口は、スマホの画面が使う分だけ（src/ui/phone.ts の PHONE_ROUTES）。
+ * 本体の口は src/ui/server.ts から、画面が使う口は src/ui/web のスマホの頁から拾うので、どちらに口を足しても、ここが見張る。
+ */
+describe('スマホから届く口', () => {
+  const source = (p: string) => readFile(join(import.meta.dirname, '..', 'src', p), 'utf8');
+
+  test('許す口の一覧は、スマホの画面が使う口とちょうど同じ', async () => {
+    const [html, js, css, sw, manifest] = await Promise.all(['phone.html', 'phone.js', 'phone.css', 'sw.js', 'manifest.webmanifest'].map((f) => source(`ui/web/${f}`)));
+    const used = new Set<string>();
+    // 口の呼び出しは、同じ文の中に method が在ればそれ、無ければ GET
+    for (const m of js!.matchAll(/['"`](\/api\/[\w/-]+)([^;]*)/g)) used.add(`${/method: '(\w+)'/.exec(m[2]!)?.[1] ?? 'GET'} ${m[1]}`); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+    for (const text of [html, js, css, sw, manifest]) {
+      for (const m of text!.matchAll(/["'(](\/[\w.-]+\.(?:html|css|js|png|svg|webmanifest))["')]/g)) used.add(`GET ${m[1]}`);
+    }
+    assert.ok(used.has('POST /api/send') && used.has('GET /phone.js') && used.has('GET /sw.js'), 'スマホの画面が使う口を拾えていない');
+    assert.deepEqual([...PHONE_ROUTES].sort(), [...used].sort());
+  });
+
+  test('一覧に無い口は、トークンが正しくても断る。作業場も変わらない。PC の画面の口は今までどおり', async () => {
+    const root = await tempDir('aas-phone-routes-');
+    const other = await tempDir('aas-phone-routes-other-');
+    const fake = await startFakeServer({ kind: 'echo' });
+    const server = new UiServer({ port: 0, config: configFor(fake, root), phoneAddresses: ['127.0.0.1'], phonePort: 0 });
+    const base = (await server.start()).replace(/\/$/, '');
+    try {
+      const { lan, cookie } = await pairPhone(base);
+      const call = (origin: string, method: string, p: string, body: unknown = {}) => fetch(origin + p, {
+        method, headers: { 'content-type': 'application/json', cookie }, redirect: 'manual', ...(method === 'GET' ? {} : { body: JSON.stringify(body) }),
+      });
+      const workRoot = async () => (await json(await fetch(`${base}/api/config`))).workRootNow as string;
+      const was = await workRoot();
+      assert.equal(typeof was, 'string', '作業場を読めていない（この試験の前提）');
+      const refused = await call(lan, 'PUT', '/api/config', { workRoot: other });
+      assert.equal(refused.status, 403, 'スマホのトークンで、PC の設定を書けた');
+      assert.match((await json(refused)).error, /スマホからは使えない口/);
+      assert.equal(await workRoot(), was);
+
+      // 本体の口を全部なめる（=== と startsWith のどちらの書き方も）。1 つでも通ったら、そこで止める（終了の口まで進ませない）
+      const text = await source('ui/server.ts');
+      const paths = new Set([...text.matchAll(/path(?: === |\.startsWith\()'(\/api\/[^']+)'/g)].map((m) => (m[1]!.endsWith('/') ? `${m[1]}x` : m[1]!)));
+      assert.ok(paths.size > 60 && ['/api/config', '/api/mcp/connect', '/api/update', '/api/quit', '/api/file'].every((p) => paths.has(p)), '本体の口を拾えていない');
+      for (const p of [...paths, '/api/no-such', '/app.js', '/blocks.html'].sort()) {
+        for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
+          if (PHONE_ROUTES.has(`${method} ${p}`)) continue;
+          assert.equal((await call(lan, method, p)).status, 403, `${method} ${p} にスマホから届いた`);
+        }
+      }
+
+      // 綴りを変えた口も届かない（一覧は、メソッドと道のちょうどの組で照らす）
+      for (const [method, p] of [
+        ['PUT', '/api/config?x=1'], ['PUT', '/api/config/'], ['PUT', '//api/config'], ['PUT', '/api/%63onfig'], ['PUT', '/API/CONFIG'],
+        ['PUT', '/api/events/../config'], ['POST', '/api/phone/../quit'], ['PATCH', '/api/config'], ['OPTIONS', '/api/config'], ['POST', '/api/events'],
+      ] as const) {
+        assert.equal((await call(lan, method, p, { workRoot: other })).status, 403, `${method} ${p} にスマホから届いた`);
+      }
+      assert.equal(await workRoot(), was, '綴りを変えた口で、作業場が変わった');
+      // 問い合わせの付いた、一覧に在る口は、今までどおり届く（スマホの画面は、頼みを開くときに ?id= を付ける）
+      for (const p of ['/api/approvals?x=1', '/api/requests?id=none', '/phone.html?v=2']) {
+        assert.notEqual((await call(lan, 'GET', p)).status, 403, `GET ${p} を止めた（スマホの画面が使う口）`);
+      }
+
+      // PC の画面の口は変わらない
+      assert.equal((await call(base, 'GET', '/app.js')).status, 200);
+      assert.equal((await call(base, 'PUT', '/api/config', { workRoot: other })).status, 200);
+      assert.equal(await workRoot(), other);
     } finally {
       await server.stop();
       await fake.close();

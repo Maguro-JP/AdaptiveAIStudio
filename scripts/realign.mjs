@@ -375,14 +375,15 @@ export const mergeTitle = (remote) => `MERGE: squash マージのあとの ${rem
  *
  * @param {string} cwd
  */
-function gitIn(cwd) {
+export function gitIn(cwd) {
   return (args, { input, env, ok = [0] } = {}) => {
     const r = spawnSync('git', args, {
       cwd, input, env: { ...process.env, ...env }, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
     });
     if (r.error) throw new Stop('git-failed', `git を起こせませんでした: ${r.error.message}`);
     if (!ok.includes(r.status)) {
-      throw new Stop('git-failed', `git ${args[0]} が失敗しました: ${r.stderr.toString('utf8').trim() || `終了コード ${r.status}`}`);
+      // 先頭の `-c 名前=値` は、命令の名前ではない
+      throw new Stop('git-failed', `git ${args[args[0] === '-c' ? 2 : 0]} が失敗しました:${r.stderr.toString('utf8').trim() || `終了コード ${r.status}`}`);
     }
     return { status: r.status, raw: r.stdout, text: r.stdout.toString('utf8').trim() };
   };
@@ -391,12 +392,12 @@ function gitIn(cwd) {
 /** @typedef {ReturnType<typeof gitIn>} Git */
 
 /** 参照の指すコミット。無ければ undefined。 @param {Git} git @param {string} rev */
-function commitOf(git, rev) {
+export function commitOf(git, rev) {
   return git(['rev-parse', '--verify', '-q', '--end-of-options', `${rev}^{commit}`], { ok: [0, 1, 128] }).text || undefined;
 }
 
 /** rev-list でコミットの sha・ツリー・親を読む。git log は利用者の設定で形が変わるので使わない。 */
-function readCommits(git, args) {
+export function readCommits(git, args) {
   return git(['rev-list', '--format=%H %T %P', ...args]).text.split('\n')
     .filter((l) => l && !l.startsWith('commit '))
     .map((l) => {
@@ -406,13 +407,13 @@ function readCommits(git, args) {
 }
 
 /** 追跡されているファイルと index の変更。`--no-optional-locks` は、見るだけで index を書き直させないため。 */
-function dirtyLines(git) {
+export function dirtyLines(git) {
   return git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']).raw.toString('utf8')
     .split('\n').filter(Boolean);
 }
 
 /** マージ・cherry-pick・revert の途中か。同じ名前のブランチやタグと取り違えないように、.git の中のファイルを見る。 */
-function isInProgress(git, cwd) {
+export function isInProgress(git, cwd) {
   return PENDING_HEADS.some((name) => existsSync(resolve(cwd, git(['rev-parse', '--git-path', name]).text)));
 }
 
@@ -432,9 +433,37 @@ function readKeep(git, value) {
   });
 }
 
-/** ツリーからコミットを作る。メッセージは、渡されたバイトのまま入れる。 */
-function commitTree(git, { tree, parents, message, env }) {
-  return git(['-c', 'i18n.commitEncoding=UTF-8', 'commit-tree', tree, ...parents.flatMap((p) => ['-p', p])], { input: message, env }).text;
+/**
+ * このリポジトリが、コミットに署名を付ける設定（commit.gpgsign）か。
+ *
+ * `git commit` はこの設定を読むが、`git commit-tree` は読まない。読まずに作ると、署名を付ける設定の所で、
+ * 署名の無いコミットが履歴に残る。値を真偽として読めなければ、`git commit` と同じく止まる。
+ *
+ * @param {Git} git
+ */
+export function signsCommits(git) {
+  return git(['config', '--type=bool', '--get', 'commit.gpgsign'], { ok: [0, 1] }).text === 'true';
+}
+
+/**
+ * ツリーからコミットを作る。メッセージは、渡されたバイトのまま入れる。
+ *
+ * 履歴に残すコミット（sign）には、commit.gpgsign が入っていれば署名を付ける。見せるだけの回と、
+ * 比べるためだけに作る物には付けない（鍵を求める画面を、何も変えない回で出さない）。
+ */
+function commitTree(git, { tree, parents, message, env, sign = false }) {
+  const signing = sign && signsCommits(git) ? ['-S'] : [];
+  const args = ['-c', 'i18n.commitEncoding=UTF-8', 'commit-tree', ...signing, tree, ...parents.flatMap((p) => ['-p', p])];
+  try {
+    return git(args, { input: message, env }).text;
+  } catch (e) {
+    if (signing.length === 0 || !(e instanceof Stop)) throw e;
+    throw new Stop('cannot-sign', [
+      'コミットに署名を付けられませんでした（commit.gpgsign が入っています）。',
+      'git commit で署名が付くかを確かめてから、もう一度打ってください。',
+      `  git の出力: ${e.message}`,
+    ].join('\n'));
+  }
 }
 
 /** `git merge-tree --merge-base` が使えなければ止まる。 @param {Git} git @param {string} what */
@@ -489,8 +518,9 @@ function readAuthorship(git, sha) {
  * @param {Git} git
  * @param {readonly string[]} picks
  * @param {{ sha: string, tree: string }} main
+ * @param {{ sign?: boolean }} [how] sign: 履歴に残す回（--apply）か
  */
-function replay(git, picks, main) {
+function replay(git, picks, main, { sign = false } = {}) {
   needGit(git, '載せ直し');
   let onto = main;
   let count = 0;
@@ -508,7 +538,7 @@ function replay(git, picks, main) {
       dropped += 1;
       continue;
     }
-    onto = { sha: commitTree(git, { tree, parents: [onto.sha], ...readAuthorship(git, sha) }), tree };
+    onto = { sha: commitTree(git, { tree, parents: [onto.sha], sign, ...readAuthorship(git, sha) }), tree };
     count += 1;
   }
   return { ...onto, count, dropped };
@@ -850,7 +880,7 @@ function joinMain(git, { apply, remote, branch, head, main, given, message }) {
   // ツリーが同じなら、どのコミットを基にしても、結果は同じツリーになる
   const tree = merged ? mergeTrees(git, { base: merged, ours: head.sha, theirs: main.sha, where: `${remote}/main を取り込むところで` }) : head.tree;
   if (apply) {
-    const made = commitTree(git, { tree, parents: [head.sha, main.sha], message });
+    const made = commitTree(git, { tree, parents: [head.sha, main.sha], message, sign: true });
     // 既定の git merge は、.gitignore に当たる手元のファイルを、main が足した同じ名前のファイルで、言わずに上書きする
     git(['merge', '-q', '--ff-only', '--no-overwrite-ignore', made]);
     // 言う前に、出来た物を読む。違っていたら、変えたあとなので「何も変えていません」とは言わない
@@ -935,9 +965,9 @@ export function realign(opts, { cwd, now }) {
   }
 
   let next = { sha: main.sha, tree: main.tree, count: 0, dropped: 0 };
-  if (plan.action === 'replay') next = replay(git, plan.picks, main);
+  if (plan.action === 'replay') next = replay(git, plan.picks, main, { sign: opts.apply });
   if (plan.action === 'squash') {
-    next = { sha: commitTree(git, { tree: head.tree, parents: [main.sha], message: title }), tree: head.tree, count: 1, dropped: 0 };
+    next = { sha: commitTree(git, { tree: head.tree, parents: [main.sha], message: title, sign: opts.apply }), tree: head.tree, count: 1, dropped: 0 };
   }
   // 新しい名前に切り替えるときは、揃っていても先へ進む（同じ名前では force が要る push を、普通の push にするため）
   if (!fresh && next.sha === head.sha) {
