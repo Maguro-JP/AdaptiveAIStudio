@@ -15,6 +15,7 @@ import { COMMAND_HOME, spelled } from './shell-words.ts';
  * `names` は、その中へ置く元の道（`<道>/<元の名前>` に書かれる）。`tree` は、元がフォルダなら中身ごと写す形（`cp -r`）。
  * `repo` は、書く道ではなく、git が動かすリポジトリの場所（`git --git-dir .git status`）。守るファイルの決まりは照らさない。
  * `reads` は、この道を決めるために中身を読んだファイル（絶対の道。`git apply` のパッチ）。同じ命令の中で、前に書き換えられていれば、読んだ中身は古い。
+ * `gone` は、この道の物が、無くなるか、名前が変わる（`rm`・`mv` の元・`rmdir`）。フォルダなら、中のファイルも変わる。
  */
 export interface WriteTarget {
   path: string;
@@ -25,9 +26,12 @@ export interface WriteTarget {
   tree?: boolean;
   repo?: true;
   reads?: string[];
+  gone?: true;
 }
 
 const targets = (kind: WriteTarget['kind'], paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind }));
+/** 無くなる・名前が変わる道。 */
+const gone = (paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind: 'name', gone: true }));
 /** 二つの決まりで読む道が違う所。同じ選択肢を、片方だけが読める形にする。 */
 const split = (forProtected: WriteTarget[], forBoundary: WriteTarget[]): WriteTarget[] => [
   ...forProtected.map((w) => ({ ...w, only: 'protected' as const })), ...forBoundary.map((w) => ({ ...w, only: 'boundary' as const })),
@@ -137,7 +141,7 @@ export function writesOf(words: readonly string[], root?: string, readers?: GitR
     const moves = MOVES.includes(head);
     // 動かすと元は消える。元の側も書き込み先として照らす（`mv .env y` が通っていた）
     const pair = (sources: readonly string[], to: readonly string[], whole = false): WriteTarget[] => [
-      ...(moves ? targets('name', sources) : []),
+      ...(moves ? gone(sources) : []),
       ...to.flatMap((path): WriteTarget[] => [{ path, kind: COPIES.includes(head) ? 'content' : 'name' }, ...(whole ? [] : targets('into', [path]))]),
     ];
     // `-t X`・`--target-directory=X`（書き込み先が最後の語でない形）
@@ -154,18 +158,21 @@ export function writesOf(words: readonly string[], root?: string, readers?: GitR
     const to = dirs.length > 0 ? dirs : got.rest.length >= 2 ? got.rest.slice(-1) : alone;
     const names = dirs.length > 0 || alone.length > 0 ? got.rest : got.rest.slice(0, -1);
     const tree = head === 'cp' && got.has('r', 'R', 'a', 'recursive', 'archive');
-    return split(guarded, pair(got.rest, to, whole).map((w) => (w.kind === 'into' ? { ...w, names, tree } : w)));
+    // `cp -rT 元 先` は、元のフォルダの中身を、先にそのまま重ねる（先の中の、同じ名前のファイルが書き換わる）
+    const laid: WriteTarget[] = whole && tree && got.rest.length === 2
+      ? [{ path: got.rest[1]!, kind: 'into', names: [`${got.rest[0]!.replace(/[\\/]+$/, '')}/.`], tree }] : [];
+    return split(guarded, [...pair(got.rest, to, whole).map((w) => (w.kind === 'into' ? { ...w, names, tree } : w)), ...laid]);
   }
   // cmd の `ren 元 新しい名前` は、元と同じフォルダの中で、名前を変える（新しい名前に、道は書けない）。元も、新しい名前も、変わる（帳簿の B-096）
   if (RENAMES.includes(head)) {
     const [from, to] = args;
     if (from === undefined) return [];
     const folder = from.slice(0, Math.max(from.lastIndexOf('\\'), from.lastIndexOf('/')) + 1);
-    return targets('name', to === undefined ? [from] : [from, folder + to]);
+    return [...gone([from]), ...targets('name', to === undefined ? [] : [folder + to])];
   }
   // cmd の `mklink [/D|/H|/J] 名前 指す先` は、名前の所にリンクを作る（指す先には書かない）
   if (head === 'mklink') return targets('name', mklinkCall(args).slice(0, 1));
-  if (REMOVES.includes(head)) return split(targets('name', plain), targets('name', read(head, args).rest));
+  if (REMOVES.includes(head)) return split(gone(plain), gone(read(head, args).rest));
   if (head === 'sed') {
     // 空の語は、macOS の `sed -i ''` の接尾辞
     const got = read(head, args.filter((w) => w !== ''));
@@ -192,9 +199,10 @@ export function writesOf(words: readonly string[], root?: string, readers?: GitR
   }
   if (AWKS.includes(head)) {
     // 式の中の `print > "x"`。比べる `>`（`$1 > "x"`）と分けるために、`print` の後ろだけを読む
-    return split([], targets('content', [...args.join('\n').matchAll(/\bprintf?\b[^;{}\n>]*>>?\s*"([^"\n]+)"/g)].map((m) => m[1]!)));
+    // 文字列の中の `;`・`}`・`>` は、式の区切りではない（`print "a;b" > ".env"` を読み落としていた。帳簿の B-050）
+    return split([], targets('content', [...args.join('\n').matchAll(/\bprintf?\b(?:"(?:[^"\\\n]|\\.)*"|[^;{}\n>"])*>>?\s*"([^"\n]+)"/g)].map((m) => m[1]!)));
   }
-  if (FOLDERS.includes(head)) return split([], targets('name', read('mkdir', args).rest));
+  if (FOLDERS.includes(head)) return split([], head === 'rmdir' || head === 'rd' ? gone(read('mkdir', args).rest) : targets('name', read('mkdir', args).rest));
   return [];
 }
 
@@ -255,7 +263,10 @@ function gitWriteTargets(args: readonly string[], root?: string, readers?: GitRe
   boundary.push(...(readers?.named(sub, args.slice(i + 1)) ?? gitOutputs(sub, args.slice(i + 1))));
   // git が動く場所（`-C` で移った先）。パッチの道は、ここから読む（移る前の場所の、同じ名前の別のパッチを読んでいた。帳簿の B-085）
   const cwd = root === undefined ? undefined : from.reduce((at, dir) => resolve(at, dir), root);
-  const tree = gitTreeWrites(sub, args.slice(i + 1), cwd, trees, readers);
+  // 道の魔法（`:(top)x`・`:/x`・`:(glob)型`・`:!x`）は、リポジトリの根から数えたり、型で選んだりする。どのファイルかを決められないので、
+  // 書き換える先の分からない命令にする（`git checkout -- ':(top).env'` が通っていた。帳簿の B-050）
+  const tree = gitTreeWrites(sub, args.slice(i + 1), cwd, trees, readers)
+    .map((w): WriteTarget => (/^:[(/!^]/.test(w.path) ? { path: UNKNOWN_WRITE, kind: 'name' } : w));
   return [
     ...tree.map((w) => ({ ...w, from })),
     // 作業ツリーを別のフォルダに向けた形（`--work-tree=dir`）。今いる場所がその外なら、git は、道をそのフォルダから読む
@@ -319,8 +330,9 @@ function gitTreeWrites(sub: string, rest: readonly string[], root?: string, tree
   if (output.length > 0) {
     return [...targets('content', output), ...gitTreeWrites(sub, rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output'), root, trees, readers)];
   }
-  if (sub === 'mv' && plain.length > 1) return [...targets('name', plain), ...split([], [{ path: plain.at(-1)!, kind: 'into', names: plain.slice(0, -1) }])];
-  if (sub === 'rm' || sub === 'mv' || sub === 'restore') return targets('name', plain);
+  if (sub === 'mv' && plain.length > 1) return [...gone(plain.slice(0, -1)), ...targets('name', plain.slice(-1)), ...split([], [{ path: plain.at(-1)!, kind: 'into', names: plain.slice(0, -1) }])];
+  if (sub === 'rm') return gone(plain);
+  if (sub === 'mv' || sub === 'restore') return targets('name', plain);
   if (sub === 'checkout') {
     const dash = rest.indexOf('--');
     // `--` が無いと、一つ目の語はブランチか版か道（`git checkout .env` は道として戻す）。分からないので、一つ目の語も道として照らす（帳簿の B-013）

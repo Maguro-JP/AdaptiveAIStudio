@@ -191,6 +191,7 @@
 - 決まりに命令を訊く試験は、殻を名指す
 - npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
 - ループは場所が変わらなくなるまで読み直し、波括弧は広げて照らす
+- 守っているファイルの入ったフォルダごとの操作と、確かめられない形は、止める
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14817,3 +14818,14 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: ループを 2 回だけ読む（深い所から始めて、3 回目で外へ出る形を読み落とす）。無いフォルダへの `cd` を、どの命令の後ろでも失敗する物として読む（フォルダを作る命令（`npm run build; cd dist; cp ../a .`）の後ろで止めすぎになる。前からの決まりのまま、作らないと分かる命令だけを足した）
 - 確かめていないこと: Windows の実機の cmd.exe での `if "%1"==""`（cmd の読み方を名指した試験で確かめた）、zsh と ksh の波括弧（自律の回での決定。利用者は言っていない）
 - 触る場所: `src/harness/command-boundary.ts`（`node` の loop・`braced`・`GIT_MAKES_NO_FOLDER`・`MAX_LOOP_PASSES`）、`src/harness/shell-words.ts`（for の `times`・cmd の `branch`）、`test/command-unread-forms.test.ts`
+
+## 2026-12-26 守っているファイルの入ったフォルダごとの操作と、確かめられない形は、止める
+
+- 決めたこと（帳簿の B-050）: 守っているファイルの決まりは、(1) 守っているファイルの入ったフォルダごと、消す・名前を変える命令（`rm -r keys`・`mv keys k2`・`rmdir`・`git rm -r`・cmd の `ren`・`rd`）を、中のファイルを数えて止める。(2) dash の `[[ a > .env ]]` を、リダイレクトとしても読む。(3) bash の `$'\x2eenv'` の逃がしを戻す。(4) `cmd /c "命令"` の中を読む。(5) awk の文字列の中の `;` で、式を切らない。(6) `cp -rT`・`$PWD`・まだ無いフォルダへ移ってから写す形を読む。(7) git の道の魔法（`:(top)x` など）と、同じ命令の前の方で書き換えた package.json の scripts は、確かめられないので止める。(8) 書いた本文を、ほかの名前に写してから走らせる形は、本文も読む
+- 理由: どれも、守っているファイルが変わるのに通っていた。本物の dash・bash・awk・cp・git で、.env が空になる・書き換わる・消える・戻るのを見た
+- フォルダごとの操作の線引き: 依存の包みの入る node_modules の中は、数えない（中の包みが持つ lock や証明書の見本で、`rm -rf node_modules` が止まるのを避ける）。中の物が 10 万を超えるフォルダと、読めないフォルダは、確かめられないので止める。ビルドの出力に .env の写しが在れば、`rm -rf dist` も止まる（守る型に当たるファイルを消す命令なので、型のとおりに止める。困るときは、利用者が型を変える）
+- 直さない物: `git config 名前 値` が .git/config を書く形（帳簿の B-050 の 1 つ）。git が .git の中の自分の持ち物を書くのは、`git add` や `git commit` と同じ普通の動きで、止めると git の命令が使えない。危ない設定の鍵（hooksPath・alias・sshCommand・editor・pager・fsmonitor）は、dangerous-commands が止めるのを確かめた
+- 止めすぎになる形: 1 つの命令で package.json を書いてから入れる形（`cat > package.json <<E … E` のあとの `npm install`）。書いたあとの scripts を読み切れないので、2 つの命令に分けてもらう（断る文に書いた）。`[[ "$a" > "/b" ]]` のような、bash の比べ方の右に、外の道や守っている名前を書いた形（dash では、そこへ書く）
+- 選ばなかった案: フォルダごとの操作で、名前が変わっても守る型に当たり続けるファイルは見逃す（道で書いた型（`secrets/**`）は、フォルダの名前を変えると外れる。`mv .env x` も、今は止めている）。ヒアドキュメントで書いた package.json の中身を読んで、scripts を取り出す（`sed -i` や `tee` で書いた物は読めず、読める形と読めない形が混ざる）
+- 確かめていないこと: Windows の実機の cmd.exe（`cmd /c`・`ren`・`rd /s`）、PowerShell の `-Command`（読まない）、zsh の `$'…'`（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/command-boundary.ts`（`filesIn`・`collect`・`placed`・`rewrote`・`whole`）、`src/harness/command-writes.ts`（`gone`・awk・cp の `laid`・git の道の魔法）、`src/harness/shell-words.ts`（`ansiC`・`[[`）、`src/harness/builtin-rules.ts`（`inside`・`crowded`）、`test/protected-unread-forms.test.ts`

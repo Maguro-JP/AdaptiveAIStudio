@@ -217,6 +217,27 @@ abstract class Reader {
   }
 }
 
+/** bash の `$'…'` の中で、名前で書く逃がし。 */
+const ANSI_C: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+
+/**
+ * bash の `$'…'` の中の、`at` に在る 1 つ（逃がしなら、戻した字）と、その長さ。`\x2e`・`\056`・`\u002e` は `.` になる
+ * （戻さずに読んでいたので、`rm $'\x2eenv'` を、.env を消す命令と読めなかった。帳簿の B-050）。知らない逃がしは、`\` ごと残す。
+ */
+function ansiC(src: string, at: number): [text: string, length: number] {
+  if (src[at] !== '\\') return [src[at]!, 1];
+  const rest = src.slice(at + 1, at + 10);
+  const c = rest[0];
+  if (c === undefined) return ['\\', 1];
+  if (Object.hasOwn(ANSI_C, c)) return [ANSI_C[c]!, 2];
+  const coded = rest.match(/^x([0-9a-fA-F]{1,2})/) ?? rest.match(/^u([0-9a-fA-F]{1,4})/) ?? rest.match(/^U([0-9a-fA-F]{1,8})/);
+  if (coded) return [String.fromCodePoint(Math.min(parseInt(coded[1]!, 16), 0x10ffff)), coded[0].length + 1];
+  const octal = rest.match(/^[0-7]{1,3}/);
+  if (octal) return [String.fromCodePoint(parseInt(octal[0], 8) & 0xff), octal[0].length + 1];
+  if (c === 'c' && rest[1] !== undefined) return [String.fromCodePoint(rest[1].charCodeAt(0) & 0x1f), 3];
+  return [`\\${c}`, 2];
+}
+
 class ShReader extends Reader {
   private readonly ampersand: AmpersandKind;
   private depth: number;
@@ -396,6 +417,14 @@ class ShReader extends Reader {
       this.add(node, t);
       if (t.kind !== 'word') continue;
       if (words.length === 0 && t.bare && t.text === '[[') this.test = true;
+      // dash では、`[[` はただの命令の名前で、中の `>` はリダイレクトになる（`[[ a > .env ]]` は、.env を空にする）。
+      // 比べる演算子（bash）のままにして、後ろの語を、書き込み先としても読む
+      else if (this.test && t.bare) {
+        const to = t.text.match(/^[^<>]*>>?[|&]?(.*)$/s)?.[1];
+        const next = to === '' ? this.peek() : undefined;
+        if (to !== undefined && to !== '') node.writes.push(to);
+        else if (next?.kind === 'word' && !(next.bare && next.text === ']]')) node.writes.push(next.text);
+      }
       words.push(t.text);
     }
   }
@@ -614,10 +643,11 @@ class ShReader extends Reader {
       // bash の `$'…'`。中の `\'` では閉じない
       this.i += 2;
       add('', true);
-      while (this.i < src.length && src[this.i] !== "'") {
-        const step = src[this.i] === '\\' ? 2 : 1;
-        const text = src.slice(this.i, this.i + step);
-        add(/^\\['"\\]$/.test(text) ? text[1]! : text, true);
+      // bash は、NUL（`\0`）から後ろを捨てる
+      for (let cut = false; this.i < src.length && src[this.i] !== "'";) {
+        const [text, step] = ansiC(src, this.i);
+        cut ||= text === '\0';
+        if (!cut) add(text, true);
         this.i += step;
       }
       this.i += 1;
