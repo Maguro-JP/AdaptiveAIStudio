@@ -375,7 +375,7 @@ export const mergeTitle = (remote) => `MERGE: squash マージのあとの ${rem
  *
  * @param {string} cwd
  */
-function gitIn(cwd) {
+export function gitIn(cwd) {
   return (args, { input, env, ok = [0] } = {}) => {
     const r = spawnSync('git', args, {
       cwd, input, env: { ...process.env, ...env }, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
@@ -391,12 +391,12 @@ function gitIn(cwd) {
 /** @typedef {ReturnType<typeof gitIn>} Git */
 
 /** 参照の指すコミット。無ければ undefined。 @param {Git} git @param {string} rev */
-function commitOf(git, rev) {
+export function commitOf(git, rev) {
   return git(['rev-parse', '--verify', '-q', '--end-of-options', `${rev}^{commit}`], { ok: [0, 1, 128] }).text || undefined;
 }
 
 /** rev-list でコミットの sha・ツリー・親を読む。git log は利用者の設定で形が変わるので使わない。 */
-function readCommits(git, args) {
+export function readCommits(git, args) {
   return git(['rev-list', '--format=%H %T %P', ...args]).text.split('\n')
     .filter((l) => l && !l.startsWith('commit '))
     .map((l) => {
@@ -406,13 +406,13 @@ function readCommits(git, args) {
 }
 
 /** 追跡されているファイルと index の変更。`--no-optional-locks` は、見るだけで index を書き直させないため。 */
-function dirtyLines(git) {
+export function dirtyLines(git) {
   return git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']).raw.toString('utf8')
     .split('\n').filter(Boolean);
 }
 
 /** マージ・cherry-pick・revert の途中か。同じ名前のブランチやタグと取り違えないように、.git の中のファイルを見る。 */
-function isInProgress(git, cwd) {
+export function isInProgress(git, cwd) {
   return PENDING_HEADS.some((name) => existsSync(resolve(cwd, git(['rev-parse', '--git-path', name]).text)));
 }
 

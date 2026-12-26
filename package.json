@@ -31,6 +31,7 @@
     "handoff": "node scripts/handoff.mjs",
     "pr-flow": "node scripts/pr-flow.mjs",
     "realign": "node scripts/realign.mjs",
+    "take": "node scripts/take.mjs",
     "shot": "node scripts/shot.mjs"
   },
   "devDependencies": {
