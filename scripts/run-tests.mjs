@@ -91,6 +91,15 @@ function main() {
     // 画面の JS を「まとまり」として読めるか確かめるのに要る。
     // node --check ではモジュール固有の誤りを見落とす。
     '--experimental-vm-modules',
+    /*
+     * 出し方を、こちらで決める（TAP）。
+     *
+     * node の既定の出し方は、版で変わる（22 は、端末でなければ TAP で `# fail 0`。24 は、いつも spec で `ℹ fail 0`）。
+     * 読む側は TAP を読む（上の `failedNames`、`src/cli/tests-verdict.ts`、`src/cli/selftest.ts` の件数）。
+     * 既定に任せていた間は、配る形に同梱した Node 24 で、全部通った回を、selftest が「失敗あり」と言い、
+     * 落ちた試験の名前の一覧も出なかった（帳簿の B-100）。
+     */
+    '--test-reporter=tap',
     '--test',
     ...files,
   ];

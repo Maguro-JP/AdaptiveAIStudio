@@ -1,0 +1,232 @@
+/**
+ * 変えた試験を、配る形（bundle）の中でも回す。
+ *
+ * 作業場にしか無い物（`.github`・`installer`・`.claude` など）を開く試験は、作業場では通り、配る形の中でだけ落ちる。
+ * 試験の読み取り（`test/source-only.ts`）が見つけるのは、道を文字列で書いた形だけで、道を変数で渡す形
+ * （`join(root, needs)`）は、週に一度の回（CI の bundle / Windows）まで見つからなかった（帳簿の B-098。
+ * その前の回も、同じ種類の落ち方で赤かった。B-022・B-048）。
+ *
+ * 配る形に組むのは 1 秒ほどで、回すのは変えた試験だけなので、push の手前の確かめ（`scripts/check.mjs`）で回す。
+ * 全部の試験を配る形の中で回すのは `npm run check:bundle`（週に一度の回と、手で回すとき）。
+ *
+ *   node scripts/bundle-tests.mjs               main との分かれ目から変えた試験を、配る形の中で回す
+ *   node scripts/bundle-tests.mjs take home     名前で選んで回す（`scripts/run-tests.mjs` と同じ選び方）
+ *   node scripts/bundle-tests.mjs --all         全部を回す
+ *
+ * 組む先は、リポジトリの外の一時の場所にする（`placeOutside`）。配った先は git の clone の中ではないので、
+ * リポジトリの中（`dist/`）に組むと、試験が呼ぶ git が、囲んでいるリポジトリに答えてもらって通る
+ * （`test/bundle-target.test.ts` が、そうして通っていた。帳簿の B-099）。
+ *
+ * 選ぶ物（`pickTests`）:
+ *   ・変えた試験（`test/*.test.ts`）
+ *   ・変えた、試験の側の部品（`test/fake-server.ts` など）を、直にか、ほかの部品越しに読んでいる試験
+ *   ・変えた見本（`test/fixtures/` の下）の名前が、中に出てくる試験
+ *   ・変えた `scripts/` のファイルの名前が、中に出てくる試験
+ *   ・`scripts/bundle.mjs`（配る形に入れる物の一覧）を変えたら、全部
+ * `src/` だけの変更では、選ばない（製品のコードは、作業場にしか無い物を読まない。全部は `npm run check:bundle` が回す）。
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isMain } from './is-main.mjs';
+
+/** これより多く選ばれたら、名前を並べずに全部を回す（命令の行の長さを、Windows の上限に収める）。 */
+export const MAX_PICKED = 200;
+
+/**
+ * 変えたファイルの並びから、配る形の中で回す試験を選ぶ。
+ *
+ * @param {readonly string[]} changed  変えたファイル。リポジトリの根からの道（`/` 区切り）。消したファイルは入れない
+ * @param {readonly { name: string, text: string }[]} files  `test/` の直下に今在る `*.ts`（試験と部品）の名前と中身
+ * @returns {{ all: boolean, names: string[] }} `all` なら全部。`names` は試験のファイルの名前（`take.test.ts` の形）で、名前の順
+ */
+export function pickTests(changed, files) {
+  const isTest = (name) => name.endsWith('.test.ts');
+  const tests = files.filter((f) => isTest(f.name));
+  /** @type {Set<string>} */
+  const picked = new Set();
+  /** 中に、その名前が出てくる試験を選ぶ */
+  const mentioning = (name) => {
+    for (const t of tests) if (t.text.includes(name)) picked.add(t.name);
+  };
+  /** @type {Set<string>} 変えた部品。読んでいる側は、下で辿る */
+  const parts = new Set();
+  for (const path of changed) {
+    // 配る形に入れる物の一覧が変わると、どの試験の前提も変わりうる
+    if (path === 'scripts/bundle.mjs') return { all: true, names: [] };
+    const [top, ...rest] = path.split('/');
+    const name = rest.at(-1) ?? '';
+    if (name === '') continue;
+    if (top === 'test' && rest.length === 1) {
+      if (!isTest(name)) parts.add(name);
+      else if (tests.some((t) => t.name === name)) picked.add(name);
+    } else if (top === 'test' && rest[0] === 'fixtures') mentioning(name);
+    else if (top === 'scripts') mentioning(name);
+  }
+  // 部品を読んでいる側を辿る（部品が部品を読む形も）。読んでいるかは、`./名前` が中に出てくるかで見る
+  const queue = [...parts];
+  for (const part of queue) {
+    for (const f of files) {
+      if (f.name === part || !f.text.includes(`./${part}`)) continue;
+      if (isTest(f.name)) picked.add(f.name);
+      else if (!parts.has(f.name)) {
+        parts.add(f.name);
+        queue.push(f.name);
+      }
+    }
+  }
+  const names = [...picked].sort();
+  return names.length > MAX_PICKED ? { all: true, names: [] } : { all: false, names };
+}
+
+/**
+ * git がフックへ渡す、リポジトリを名指す env を外す。
+ * 継いだままだと、リポジトリの外で git を呼んでも、名指されたリポジトリが答える。
+ *
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withoutRepoEnv(env) {
+  const out = { ...env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete out[key];
+  return out;
+}
+
+/**
+ * main との分かれ目から変えたファイル（コミットした分、まだコミットしていない分、git がまだ持っていない新しいファイル）。
+ * 消したファイルは入れない。分かれ目が分からなければ（main を持っていない・git が動かない）undefined。
+ *
+ * @param {string} root
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[] | undefined}
+ */
+export function changedSinceMain(root, env = process.env) {
+  /** git に訊く。訊けなければ undefined。 */
+  const git = (...args) => {
+    try {
+      return execFileSync('git', args, { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      return undefined;
+    }
+  };
+  const base = ['origin/main', 'main'].map((ref) => git('merge-base', 'HEAD', ref)?.trim()).find(Boolean);
+  if (!base) return undefined;
+  const tracked = git('diff', '--name-only', '--diff-filter=ACMR', '-z', base, '--');
+  const fresh = git('ls-files', '--others', '--exclude-standard', '-z');
+  if (tracked === undefined || fresh === undefined) return undefined;
+  return [...new Set([...tracked.split('\0'), ...fresh.split('\0')].filter(Boolean))].sort();
+}
+
+/**
+ * その場所が、git の clone の中か（囲んでいるリポジトリが在るか）。git が無い・動かないなら、中ではない。
+ *
+ * @param {string} dir  今在るフォルダ
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function insideRepo(dir, env = process.env) {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'],
+      { cwd: dir, env: withoutRepoEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== '';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 配る形を組む先を、リポジトリの外の一時の場所に取る。
+ *
+ * 作業場ごとに決まった名前にする（回すたびに増やさない。別の作業場の回とは、ぶつからない）。
+ * 前の回の中身は消す。一時の場所が git の clone の中なら、確かめにならないので、取らずに理由を返す。
+ *
+ * @param {string} root  作業場の根
+ * @param {string} name  何の確かめか（フォルダの名前の頭）
+ * @param {{ tmp?: string, env?: NodeJS.ProcessEnv }} [opts]
+ * @returns {{ ok: true, out: string } | { ok: false, why: string }}
+ */
+export function placeOutside(root, name, { tmp = tmpdir(), env = process.env } = {}) {
+  // Windows の一時の場所は、短い名前（RUNNER~1）で渡ってくることが在る。配った先と同じ、長い名前の道にする
+  const base = realpathSync.native(tmp);
+  if (insideRepo(base, env)) {
+    return { ok: false, why: `配る形を組む一時の場所（${base}）が、git の clone の中です。配った先は clone の中ではないので、ここに組むと確かめになりません。TMPDIR（Windows は TEMP）を、clone の外にしてください` };
+  }
+  const out = join(base, `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 8)}`);
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+  return { ok: true, out };
+}
+
+/**
+ * 配る形に組んで、その中で、同梱の Node に試験を回させる。
+ *
+ * @param {string} root  作業場の根
+ * @param {readonly string[]} names  回す試験の名前（空なら全部）
+ * @param {{ quiet?: boolean }} [opts]  quiet なら、出力を画面に流さずに返す
+ * @returns {{ status: number, out: string, left?: string }} status が 0 なら通った。left は、消せずに残った、組んだ場所
+ */
+export function runInBundle(root, names, { quiet = false } = {}) {
+  const base = realpathSync.native(tmpdir());
+  if (insideRepo(base)) return { status: 1, out: `配る形を組む一時の場所（${base}）が、git の clone の中です。TMPDIR（Windows は TEMP）を、clone の外にしてください` };
+  // 回ごとの場所に組んで、終わりに消す（並べて回しても、ぶつからない）
+  const box = mkdtempSync(join(base, 'aas-bundle-tests-'));
+  /** 組んだ場所を消す。Windows では、終わった直後のファイルを、ほかのプログラムが掴んでいることが在るので、少し待ってやり直す */
+  const cleaned = (got) => {
+    try {
+      rmSync(box, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      return got;
+    } catch {
+      // 消せなくても、確かめの結果は変えない。残った場所を、呼ぶ側に言う
+      return { ...got, left: box };
+    }
+  };
+  const out = join(box, 'bundle');
+  const built = spawnSync(process.execPath, [join(root, 'scripts', 'bundle.mjs'), '--node-here', '--out', out], { cwd: root, encoding: 'utf8' });
+  if (built.status !== 0) return cleaned({ status: built.status ?? 1, out: `配る形に組めませんでした:\n${built.stdout}${built.stderr}` });
+  // 同梱した Node を使う（`scripts/check-bundle.mjs` と同じ。入れた側の Node では、配った先の形にならない）
+  const node = join(out, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
+  const app = join(out, 'app');
+  const env = withoutRepoEnv(process.env);
+  // 試験の中から呼ばれたときの合図（NODE_TEST_CONTEXT）も継がない。継ぐと、中の回は親へ報告する形になり、落ちても 0 で終わる
+  delete env.NODE_TEST_CONTEXT;
+  // 出力を受け取る形では、試験の出力が既定の上限（1MB）を超えると、途中で打ち切られて落ちたことになる。上限を広げる
+  const ran = spawnSync(node, [join(app, 'scripts', 'run-tests.mjs'), ...names],
+    { cwd: app, env, encoding: 'utf8', stdio: quiet ? 'pipe' : 'inherit', maxBuffer: 256 * 1024 * 1024 });
+  return cleaned({ status: ran.status ?? 1, out: quiet ? `${ran.stdout}${ran.stderr}` : '' });
+}
+
+/** 何を回すかを言って、回す。終わりの符号を返す。 */
+function main() {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  let names = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+  if (process.argv.includes('--all')) {
+    names = [];
+    console.log('（全部を回します）');
+  } else if (names.length === 0) {
+    if (!existsSync(join(root, '.git'))) {
+      console.log('（飛ばします: ここは git の clone ではありません。配る形の中なら、全部の試験が、もう配る形の中で回っています）');
+      return 0;
+    }
+    const changed = changedSinceMain(root);
+    const files = readdirSync(join(root, 'test')).filter((n) => n.endsWith('.ts'))
+      .map((name) => ({ name, text: readFileSync(join(root, 'test', name), 'utf8') }));
+    // 分かれ目が分からないときは、選べないので、全部を回す（確かめる側に倒す）
+    const picked = changed === undefined ? { all: true, names: [] } : pickTests(changed, files);
+    if (!picked.all && picked.names.length === 0) {
+      console.log('（回す物は在りません: main との分かれ目から、試験も、試験が読む部品・見本・scripts も変えていません）');
+      return 0;
+    }
+    names = picked.names;
+    if (changed === undefined) console.log('（main との分かれ目が分からないので、全部を回します）');
+    else if (picked.all) console.log('（配る形に入れる物の一覧か、多くの試験に関わる所を変えたので、全部を回します）');
+    else console.log(`（${names.length} 本: ${names.map((n) => n.replace(/\.test\.ts$/, '')).join(', ')}）`);
+  }
+  const got = runInBundle(root, names);
+  if (got.out) console.error(got.out);
+  if (got.left) console.error(`組んだ配る形を消せませんでした。一時の場所に残っています: ${got.left}`);
+  if (got.status !== 0) console.error('\n配る形の中で、試験が落ちました。作業場にしか無い物を開く試験は、bundle の中で飛ばす手を付けます（test/source-only.test.ts の頭の説明）');
+  return got.status;
+}
+
+if (isMain(import.meta.url)) process.exit(main());

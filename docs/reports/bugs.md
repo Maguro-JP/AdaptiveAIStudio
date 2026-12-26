@@ -1308,3 +1308,45 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-26 16:21
 - 担当: 親（B-097。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 16:12）
 - 根拠: 2026-12-26、親が実行: 待たせる所を外した写しは、利用者の書き込みを 10・20・30 ミリ秒遅らせると、CI と同じ落ち方（戻す一覧が mine.txt,note.txt）になる。直した試験は、0・10・20・30・50・70・100・400 ミリ秒の遅れで 4 本とも通り、6 本並べて 3 回回しても通る。待たせる相手が当たらない形の写しは、前提の確かめで落ちる。同じ分岐を使う試験 16 ファイル（115 本）と型の検査は通る。Windows は CI が見る
+
+## B-098 配る形の確かめ（npm run check:bundle。土曜の定期の CI の bundle / Windows）が、test/take.test.ts の「回すチェックは、このリポジトリに在る」で落ちる（配る形には .claude/skills が入らない。main の定期の回は 11-14 から 7 回続けて failure で、前の 3 回は B-048 の 17〜18 本、今日の回はこの 1 本）
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 17:00
+- 知った所: main の Actions（土曜の定期の CI の bundle / Windows。run 51902003730）
+- Issue: #354
+- 症状: 配る形の確かめ（npm run check:bundle。土曜の定期の CI の bundle / Windows）が、test/take.test.ts の「回すチェックは、このリポジトリに在る」で落ちる（配る形には .claude/skills が入らない。main の定期の回は 11-14 から 7 回続けて failure で、前の 3 回は B-048 の 17〜18 本、今日の回はこの 1 本）
+- 再現の手順: 配る形に組んで（node scripts/bundle.mjs --node-here --out <場所>）、その app の中で、同梱の node で scripts/run-tests.mjs take を回すと、.claude/skills/no-fake/scripts/fake_scan.py が無いと言って 1 本落ちる
+- 直したコミット: b9a4bd7
+- 修正版:
+- 直した日: 2026-12-26 17:21
+- 担当: 親（B-098。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:00）
+- 根拠: 2026-12-26、親が実行: 配る形に組んで、その中で take の試験を回すと、CI と同じ 1 本が同じ理由（.claude/skills/no-fake/scripts/fake_scan.py が無い）で落ちた。飛ばす手を付けたあとは、配る形の中で、その 1 本を飛ばして通る。足した段（scripts/bundle-tests.mjs）は、直した版では通り（11 ファイル・148 本）、飛ばす手を外した版では落ちる。Windows の bundle / Windows は、PR のブランチで CI を手で回して見る
+
+## B-099 配る形を git の clone の外に置くと（配った先と同じ）、test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダとファイルは、配る形（PAYLOAD）にも入れる」が、git ls-files が動かずに落ちる。配る形の確かめ（npm run check:bundle）は、リポジトリの中の dist に組むので、囲んでいるリポジトリが答えて通っていた。12-22 に入った形で、出ている版（v0.14.1 まで）には入っていない。次の版に入ると、配った先の自己診断（selftest）の「検査」が NG になる
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 17:11
+- 知った所: 親が見つけた（B-098 の直しで、配る形をリポジトリの外に組んで回した）
+- Issue: #355
+- 症状: 配る形を git の clone の外に置くと（配った先と同じ）、test/bundle-target.test.ts の「試験が読むリポジトリ直下のフォルダとファイルは、配る形（PAYLOAD）にも入れる」が、git ls-files が動かずに落ちる。配る形の確かめ（npm run check:bundle）は、リポジトリの中の dist に組むので、囲んでいるリポジトリが答えて通っていた。12-22 に入った形で、出ている版（v0.14.1 まで）には入っていない。次の版に入ると、配った先の自己診断（selftest）の「検査」が NG になる
+- 再現の手順: 配る形を、リポジトリの外の一時の場所に組んで（node scripts/bundle.mjs --node-here --out <一時の場所>）、その app の中で、同梱の node で scripts/run-tests.mjs bundle-target を回すと、Command failed: git ls-files -- .git（fatal: not a git repository）で 1 本落ちる。全部を回すと、5722 本のうち、落ちるのはこの 1 本
+- 直したコミット: b9a4bd7
+- 修正版:
+- 直した日: 2026-12-26 17:21
+- 担当: 親（B-099。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:11）
+- 根拠: 2026-12-26、親が実行: 配る形をリポジトリの外に組んで全部の試験を回すと、直す前は bundle-target の 1 本だけが、git ls-files が答えられずに落ちた（5722 本のうち 1 本）。飛ばす手を付けたあとは、リポジトリの外に組んだ配る形の中の全部の試験が通る（5734 本、落ちた物 0）。配る形の確かめ（check-bundle.mjs）は、リポジトリの外に組む形にし、一時の場所が clone の中なら止まる（試験 test/bundle-tests.test.ts）。画面を起こしたあとの smoke は、この機械にモデルを読むライブラリが無く、返ってくる の 1 件で止まるので、CI の Windows で見る
+
+## B-100 配った先（同梱の Node 24）で、自己診断（npm run selftest）の「検査」が、試験が全部通っていても NG（?件通過 — 失敗あり）と出る。Node 24 は、試験の出力の既定の形が spec（ℹ fail 0）で、読む側（src/cli/tests-verdict.ts の testsPassed と selftest.ts の件数の読み）は TAP（# fail 0）しか読まない。出ている版（v0.14.1。同梱は v24.18.0）にも入っている。試験の走らせ役（scripts/run-tests.mjs）の「落ちた試験」の一覧も、Node 24 では出ない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 17:50
+- 知った所: PR #356 の Actions（windows-latest / Node 24.x の落ち）を調べて、親が見つけた
+- Issue: #357
+- 症状: 配った先（同梱の Node 24）で、自己診断（npm run selftest）の「検査」が、試験が全部通っていても NG（?件通過 — 失敗あり）と出る。Node 24 は、試験の出力の既定の形が spec（ℹ fail 0）で、読む側（src/cli/tests-verdict.ts の testsPassed と selftest.ts の件数の読み）は TAP（# fail 0）しか読まない。出ている版（v0.14.1。同梱は v24.18.0）にも入っている。試験の走らせ役（scripts/run-tests.mjs）の「落ちた試験」の一覧も、Node 24 では出ない
+- 再現の手順: Node 24 で node scripts/run-tests.mjs node-flags を回すと、終了コード 0 で、出力は ℹ tests 2・ℹ pass 2・ℹ fail 0（# fail 0 の行は無い）。その出力を testsPassed(text, 0) に渡すと false、件数の読みは ? になる（手元の Node v24.22.3 で見た。Node 22 では # fail 0 が出て true）
+- 直したコミット: 8db6bf5
+- 修正版:
+- 直した日: 2026-12-26 17:53
+- 担当: 親（B-100。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:50）
+- 根拠: 2026-12-26、親が実行: Node v24.22.3 で node scripts/run-tests.mjs node-flags を回すと、直す前は ℹ fail 0 の形で、testsPassed が false、件数の読みが ? になった。再現の試験（test/tests-verdict.test.ts）は、直す前は Node 24 で落ち（Node 22 では通る）、走らせ役に --test-reporter=tap を足したあとは、Node 22 と 24 のどちらでも通る。関わる試験 32 本も、どちらでも通る。Windows は CI が見る。出ている版の直しは、判断待ちの 19

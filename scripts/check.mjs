@@ -204,6 +204,15 @@ if (typecheck !== 0) process.exit(typecheck);
 const tests = run('テスト', [join(root, 'scripts', 'run-tests.mjs')]);
 if (tests !== 0) process.exit(tests);
 
+/*
+ * 変えた試験を、配る形の中でも回す（`scripts/bundle-tests.mjs`）。
+ *
+ * 作業場にしか無い物を開く試験は、上の「テスト」では通り、配る形の中でだけ落ちる。週に一度の回（CI の bundle / Windows）まで
+ * 見つからず、その回は何週も赤いままだった（帳簿の B-098）。組むのは 1 秒ほどで、回すのは変えた試験だけ。
+ */
+const bundled = run('変えた試験を、配る形の中でも回す', [join(root, 'scripts', 'bundle-tests.mjs')]);
+if (bundled !== 0) process.exit(bundled);
+
 const ready = sweepReady();
 const swept = await sweep();
 if (swept !== 0) process.exit(swept);

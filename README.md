@@ -418,6 +418,7 @@ npm ci                # 型チェックにだけ要る（動かすだけなら�
 npm test              # 全部
 npm test gguf env     # 名前に含むものだけ
 npm run typecheck
+npm run test:bundle   # 変えた試験を、配る形（bundle）の中でも回す
 ```
 
 走らせ役は `scripts/run-tests.mjs`。試験の並べ方（`test/*.test.ts` の展開）を
