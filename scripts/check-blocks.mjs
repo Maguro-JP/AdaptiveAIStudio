@@ -319,6 +319,45 @@ const CHECKS = [
       }
     },
   },
+  {
+    id: 'blocks-open-list-focus',
+    what: '「開く」の一覧をキーボードで進むと、一覧が動く数のファイルが在っても、フォーカスの枠が入れ物に切られない',
+    async run() {
+      // 入れ物の高さより多く置いて、一覧が動く形にする
+      for (let i = 1; i <= 12; i += 1) writeFileSync(join(work, `ring-${String(i).padStart(2, '0')}.blocks.json`), serializeFile(emptyGraph(), undefined, 'graph'));
+      await page.click('#openOne');
+      await page.locator('#askList button', { hasText: 'ring-12.blocks.json' }).waitFor({ timeout: 15_000 });
+      try {
+        const count = await page.locator('#askList button').count();
+        let worst = 0;
+        let seen = 0;
+        for (let i = 0; i < count; i += 1) {
+          await page.keyboard.press('Tab');
+          const cut = await page.evaluate(() => {
+            const b = document.activeElement;
+            const list = document.getElementById('askList');
+            if (!b || !list.contains(b)) return -1;
+            const cs = getComputedStyle(b);
+            if (cs.outlineStyle === 'none') return 999;
+            const ring = parseFloat(cs.outlineWidth) + parseFloat(cs.outlineOffset);
+            const r = b.getBoundingClientRect();
+            const box = list.getBoundingClientRect();
+            const left = box.left + list.clientLeft;
+            const top = box.top + list.clientTop;
+            return Math.max(0, left - (r.left - ring), (r.right + ring) - (left + list.clientWidth), top - (r.top - ring), (r.bottom + ring) - (top + list.clientHeight));
+          });
+          if (cut < 0) break;
+          seen += 1;
+          worst = Math.max(worst, cut);
+        }
+        // 1px に満たない端数は、画素の丸め
+        const ok = seen === count && count >= 12 && worst < 1;
+        return { ok, why: `一覧のボタン ${count} 個のうち ${seen} 個に進んだ。フォーカスの枠が入れ物に切られる幅の最大は ${worst >= 999 ? '測れない（枠が出ていない）' : `${worst.toFixed(1)}px`}` };
+      } finally {
+        await page.keyboard.press('Escape');
+      }
+    },
+  },
 ];
 
 const results = [];

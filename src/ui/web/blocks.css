@@ -71,7 +71,9 @@ body.blocks-page { height: 100vh; overflow: hidden; }
 .bk-finder { position: fixed; z-index: 20; width: 260px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 6px 24px rgba(0, 0, 0, .4); padding: 6px; max-height: calc(100vh - 16px); overflow: auto; }
 .bk-finder input { width: 100%; }
 .bk-finder-list button, .bk-ask-list button, .bk-menu button { display: block; width: 100%; text-align: left; margin-top: 2px; }
-.bk-ask-list { max-height: 240px; overflow: auto; margin: 6px 0; }
+/* 一覧のボタンのフォーカスの枠（太さ 2px・離れ 1px）が、入れ物に切られないように、枠の分の余白を内側に持つ。
+   外へ同じだけ広げて、ボタンの端を、上の入力の欄にそろえたままにする。キーボードで進んで一覧が動くときも、枠の分を残して止める */
+.bk-ask-list { max-height: 240px; overflow: auto; margin: 3px -3px; padding: 3px; scroll-padding: 3px; }
 #ask input { width: 100%; }
 dialog .row.end { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 
