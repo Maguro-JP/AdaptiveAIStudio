@@ -96,6 +96,32 @@ describe('作業前の記録', () => {
   });
 });
 
+describe('軽い記録が取れなかった回', () => {
+  // 記録なしにすると、呼ぶ側は、テストの数を比べる確かめを黙って飛ばす（帳簿の B-075）。取れなかったことを、記録として残せる
+  test('渡された「読めなかった」の記録を残す。渡されていなければ、記録なしのまま', async () => {
+    const make = (unseen?: () => string) => new BeforeWork<string>({
+      enabled: true,
+      snapshot: async () => { throw new Error('読めない'); },
+      measure: async () => {},
+      ...(unseen ? { unseen } : {}),
+    });
+    const marked = make(() => '読めなかった');
+    await marked.atToolStart('write_file');
+    assert.equal(marked.tests, '読めなかった');
+    assert.equal(marked.measured, true, '記録が取れなかった回に、重い記録を飛ばした');
+
+    const plain = make();
+    await plain.atToolStart('write_file');
+    assert.equal(plain.tests, undefined);
+  });
+
+  test('取れた回は、取れた記録のまま（「読めなかった」に替えない）', async () => {
+    const work = new BeforeWork<string>({ enabled: true, snapshot: async () => '取れた', measure: async () => {}, unseen: () => '読めなかった' });
+    await work.atToolStart('write_file');
+    assert.equal(work.tests, '取れた');
+  });
+});
+
 describe('作業場の記録は、要る回だけ取る', () => {
   test('外のツールが先なら取る。この場所のツールが先なら取らない', async () => {
     let stamps = 0;

@@ -1988,8 +1988,9 @@ export class Session {
        */
       const before = new BeforeWork({
         enabled: verifyOn,
+        snapshot: () => snapshotTests(this.root),
         // 記録が取れなければ「読めなかった」と残す（無いままだと、下の確かめを黙って飛ばしていた）
-        snapshot: () => snapshotTests(this.root).catch(unseenTests),
+        unseen: unseenTests,
         // 記録を使うのは、確かめる命令があるときだけ（無ければ比べても走らせない）。
         ...(command ? { stamp: () => workspaceStamp(this.root) } : {}),
         measure: async () => {

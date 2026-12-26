@@ -29,6 +29,11 @@ export interface BeforeWorkOptions<S> {
   enabled: boolean;
   /** 軽い記録（テストの数）。失敗しても止めない。 */
   snapshot: () => Promise<S>;
+  /**
+   * 軽い記録が取れなかったときに、代わりに残す記録（「読めなかった」）。
+   * 無ければ、記録なしのまま（呼ぶ側は、記録が無いと、テストの数を比べる確かめを黙って飛ばす）。
+   */
+  unseen?: () => S;
   /** 重い記録（作業前の成否）。 */
   measure: () => Promise<void>;
   /**
@@ -54,7 +59,7 @@ export class BeforeWork<S> {
     if (!this.#opts.enabled) return;
     if (!this.#snapped && mayChangeFiles(name)) {
       this.#snapped = true;
-      this.#tests = await this.#opts.snapshot().catch(() => undefined);
+      this.#tests = await this.#opts.snapshot().catch(() => this.#opts.unseen?.());
       // 作業場の記録が要るのは、外のツールが先に来た回だけ。この場所のツールが
       // 先なら、すぐ下で成否を測るので使わない（git status を毎回払わない）。
       if (!changesFilesHere(name)) this.#stamp = await this.#opts.stamp?.().catch(() => undefined);
