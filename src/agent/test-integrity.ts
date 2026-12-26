@@ -154,8 +154,10 @@ export function compareTests(before: TestSnapshot, after: TestSnapshot): Integri
     };
   }
 
-  // 作業の前に読めなかったものは、比べる相手が無い（後で読めて数が在っても、元の数を知らない）
-  const unseenBefore = [...(before.unreadable ?? [])];
+  // 作業の前に読めなかったものは、比べる相手が無い（後で読めて数が在っても、元の数を知らない）。
+  // 前も後も読めないままの物は、確かめのコマンド（同じ権限で走る）も読めないので、比べる対象にしない
+  //（ずっと読めないフォルダが在る作業場で、毎回「分からない」にしない）。作業場の全体（記録が取れなかった回）は、前も後もそうでも「分からない」
+  const unseenBefore = [...(before.unreadable ?? [])].filter((f) => f === './' || !after.unreadable?.has(f));
   if (unseenBefore.length > 0) {
     return {
       ok: true,

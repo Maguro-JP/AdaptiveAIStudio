@@ -12,7 +12,7 @@ import { writeFile, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tempDir } from './tmp.ts';
-import { snapshotTests, compareTests } from '../src/agent/test-integrity.ts';
+import { snapshotTests, compareTests, unseenTests } from '../src/agent/test-integrity.ts';
 
 const require = createRequire(import.meta.url);
 const fsp = require('node:fs/promises') as typeof import('node:fs/promises');
@@ -85,6 +85,23 @@ describe('数え直しで読めなかったもの', () => {
 });
 
 describe('作業の前に読めなかったもの', () => {
+  test('前も後も読めないままの物は、比べる対象にしない（ずっと読めないフォルダが在る作業場で、毎回「分からない」にしない）。作業場の全体は別', async () => {
+    const root = await project({ 'data/x.txt': 'x', 'b.test.ts': 'test("z", () => {});' });
+    const snap = () => failing('readdir', join(root, 'data'), () => snapshotTests(root));
+    const before = await snap();
+    assert.deepEqual([...(before.unreadable ?? [])], ['data/']);
+    // 確かめのコマンドも、同じ権限では読めない。そこに在るかもしれないテストは、通った・落ちたのどちらにも入っていない
+    const same = compareTests(before, await snap());
+    assert.deepEqual([same.ok, same.unsure], [true, undefined], `読めないままのフォルダを「分からない」にした: ${same.unsure}`);
+    // 読めるようになった物は、元の数を知らないので「分からない」のまま
+    assert.match(compareTests(before, await snapshotTests(root)).unsure ?? '', /data\//);
+    // 記録そのものが取れなかった回は、前も後もそうでも「分からない」
+    assert.match(compareTests(unseenTests(), unseenTests()).unsure ?? '', /作業場の全体/);
+    // 読めないままのフォルダが在っても、ほかで消したテストは見つける
+    await rm(join(root, 'b.test.ts'));
+    assert.equal(compareTests(before, await snap()).ok, false, '読めないままのフォルダが在ると、消したテストを見逃す');
+  });
+
   test('前に読めなかったテストファイルは、後で読めても・無くなっていても「減っていない」と言わない', async () => {
     const root = await project({ 'a.test.ts': 'test.only("x", () => {});', 'b.test.ts': 'test("z", () => {});' });
     const before = await failing('readFile', join(root, 'a.test.ts'), () => snapshotTests(root));
