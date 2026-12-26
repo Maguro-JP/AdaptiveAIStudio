@@ -113,8 +113,10 @@
   続けて「頼み」で頼み、頁を開き直しても一覧に残って答えが見えること、「止める」と「やり直す」が効くこと、
   開き直しても書きかけと開いていた頼みが残ることを押して見る。
   縦も横も小さい画面で、承認が出ている間に、頁がはみ出さず、命令の文が 2 行以上見えることも、大きさを変えながら測る（`scripts/phone-layout.mjs`）。
-  一度載せた確かめの id は `checks/phone.ids` にあり、消さない・飛ばさない。会話の写し（`docs/images/phone-chat.png`）はこの確かめで撮ったもの。
-  頼みの写し（`docs/images/phone-requests.png`）は、偽のモデルを相手に同じ画面を押して撮ったもの
+  一度載せた確かめの id は `checks/phone.ids` にあり、消さない・飛ばさない
+- `scripts/shot-phone.mjs`（`npm run shot:phone`）— 上の 2 枚の画像（`docs/images/phone-chat.png` と `docs/images/phone-requests.png`）を撮り直す。
+  見本のプロジェクトと偽のモデルを相手に、本体を起こして同じ画面を押す。画面を変えたら撮り直す。
+  CI の `phone` も同じ画面を撮るが、ランナーに日本語のフォントが無く、字が四角になるので、文書には使わない
 
 ```
 node scripts/check-phone.mjs --start "sh dist/AdaptiveAIStudio/app/start.sh ui" --port 4177 --shots shots

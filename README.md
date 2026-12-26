@@ -432,6 +432,7 @@ npm run typecheck
 
 ```
 npm run shot          # docs/images/main-screen.png を撮り直す
+npm run shot:phone    # docs/images/phone-chat.png と phone-requests.png を撮り直す
 ```
 
 画面を変えたら撮り直します。古い画像は、直したはずの所を古いまま見せるためです。

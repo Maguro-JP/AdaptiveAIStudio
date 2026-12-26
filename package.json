@@ -32,7 +32,8 @@
     "pr-flow": "node scripts/pr-flow.mjs",
     "realign": "node scripts/realign.mjs",
     "take": "node scripts/take.mjs",
-    "shot": "node scripts/shot.mjs"
+    "shot": "node scripts/shot.mjs",
+    "shot:phone": "node scripts/shot-phone.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.0",
