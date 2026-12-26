@@ -106,11 +106,12 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
         if (patterns.length === 0) return allow;
         const { writes, scripts } = await (await boundary()).commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
         for (const { path, kind, place, same, link, script } of writes) {
-          // どのファイルを書き換えるか読めない形（`git stash pop`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
+          // どのファイルを書き換えるか読めない形（`git stash pop`・`git am`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
           if (path === UNKNOWN_WRITE) {
             return deny(`${script ? `${ranBy(script)}書き換える先の読めない git の命令を使います。` : ''}`
-              + 'git stash の書き換え（pop・apply・drop など）や中身を読めない git apply は、守っているファイルに触れないかを確かめられません。'
-              + '`git stash show --name-only` で中身を見て `git checkout stash@{0} -- <道>` で一つずつ戻すか、パッチをファイルにして `git apply <ファイル>` で当ててください。');
+              + '書き換える先を読めない git の命令は、守っているファイルに触れないかを確かめられません'
+              + '（git stash の pop・apply・drop、git am、中身を読めないパッチや同じ命令の中で書いたパッチの git apply、何が走るかを読めない環境変数を付けた git）。'
+              + '`git stash show --name-only` で中身を見て `git checkout stash@{0} -- <道>` で一つずつ戻すか、先に書いておいたパッチのファイルを `git apply <ファイル>` で当ててください。');
           }
           // 書いてある綴りと、実際に書かれる場所（`cd` で移った先から読んで、リンクを辿った先）の両方で照らす。
           // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）

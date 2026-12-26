@@ -199,6 +199,13 @@ describe('git am は、当てるパッチを読めないので止める（帳簿
       'git am --abort', 'git -C . am p.mbox', 'git am --resolvemsg --quit p.mbox',
     ]) assert.equal(await ask(command, { 'p.mbox': mbox }), 'deny', `通ってしまった: ${command}`);
   });
+  test('断るときは、git am が読めない命令だと分かる文を返す', async () => {
+    const root = await workspace({ 'p.mbox': mbox });
+    const said = await guarded.pre!({ id: 'c', name: 'run_command', args: { command: 'git am p.mbox' } },
+      { root, history: [], instruction: '', signal: new AbortController().signal });
+    assert.match(said.kind === 'deny' ? said.reason : '', /git am/);
+    assert.match(said.kind === 'deny' ? said.reason : '', /git apply <ファイル>/);
+  });
   test('読むだけ・やめるだけの git am は止めない（対）', async () => {
     for (const command of ['git am --show-current-patch', 'git am --show-current-patch=diff', 'git am --quit']) {
       assert.equal(await ask(command), 'allow', `止めてしまった: ${command}`);
