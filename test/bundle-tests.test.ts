@@ -269,4 +269,15 @@ describe('回す所', () => {
     assert.match(text, /placeOutside\(root, 'aas-check-bundle'\)/);
     assert.doesNotMatch(text, /join\(root, 'dist'/);
   });
+
+  test('配る形の確かめは、扱いにくい名前のフォルダの下に組み、試験の一時の場所も同じ形にして、ProgramData に見立てた場所が変わらないことを見る', () => {
+    const text = read('check-bundle.mjs');
+    assert.match(text, /const far = join\(place\.out, awkwardName\(\)\);\nconst out = join\(far, 'bundle'\);\nconst tmp = join\(far, 'tmp'\);/);
+    assert.match(text, /testEnv\.TMPDIR = tmp; testEnv\.TMP = tmp; testEnv\.TEMP = tmp;/);
+    const planted = text.indexOf('const kept = plantProgramData(programData);');
+    const ran = text.indexOf("await run(node, [join(app, 'scripts', 'run-tests.mjs')], { cwd: app, env: testEnv });");
+    const looked = text.indexOf('const touched = programDataChanges(programData, kept);');
+    assert.ok(planted > 0 && planted < ran && ran < looked, `${planted} ${ran} ${looked}`);
+    assert.match(text, /if \(touched\.length > 0\) \{\n[^\n]+\n  process\.exit\(1\);\n\}/);
+  });
 });

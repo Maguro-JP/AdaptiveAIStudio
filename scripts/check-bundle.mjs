@@ -20,7 +20,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sweepable } from './sweepable.mjs';
 import { startFakeGithub } from './fake-github.mjs';
-import { placeOutside, withoutRepoEnv } from './bundle-tests.mjs';
+import { awkwardName, placeOutside, plantProgramData, programDataChanges, withoutRepoEnv } from './bundle-tests.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 /*
@@ -33,7 +33,14 @@ if (!place.ok) {
   console.error(place.why);
   process.exit(1);
 }
-const out = place.out;
+/*
+ * その中の、扱いにくい名前のフォルダ（空白と全角。Windows は、空白だけ）の下に組む。既定の入れ先は `C:\\Program Files` で、
+ * 同梱の Node にも、作業場にも、道に空白が入る。半角だけで空白の無い所に組んでいた間は、道を引用符なしで命令に入れる試験が、
+ * 配った先でだけ落ちた（帳簿の B-103）。試験の一時の場所も、同じ形の道にする。
+ */
+const far = join(place.out, awkwardName());
+const out = join(far, 'bundle');
+const tmp = join(far, 'tmp');
 
 /** 飛ばしたもの。終わりに必ず出す（黙って飛ばさない）。 */
 const skipped = [];
@@ -62,7 +69,23 @@ if (!(await stat(node).catch(() => undefined))) {
 console.log('\n== その中で、全部のテストを回す');
 const app = join(out, 'app');
 // git がフックへ渡す、リポジトリを名指す env は継がない（継ぐと、リポジトリの外でも、そのリポジトリが答える）
-await run(node, [join(app, 'scripts', 'run-tests.mjs')], { cwd: app, env: withoutRepoEnv(process.env) });
+const testEnv = withoutRepoEnv(process.env);
+await mkdir(tmp, { recursive: true });
+testEnv.TMPDIR = tmp; testEnv.TMP = tmp; testEnv.TEMP = tmp;
+/*
+ * 使っている人の ProgramData に見立てた場所（半角の道。中に、取りかけのモデルに見立てたファイル）を立てて回す。
+ * 試験が、ここを読み書きしたら、使っている人の機械では、本物のモデルの保存先を読み書きしている（帳簿の B-104）。
+ */
+const programData = join(place.out, 'ProgramData');
+const kept = plantProgramData(programData);
+for (const key of Object.keys(testEnv)) if (key.toLowerCase() === 'programdata') delete testEnv[key];
+testEnv.ProgramData = programData;
+await run(node, [join(app, 'scripts', 'run-tests.mjs')], { cwd: app, env: testEnv });
+const touched = programDataChanges(programData, kept);
+if (touched.length > 0) {
+  console.error(`試験が、ProgramData に見立てた場所を読み書きしました（使っている人の機械では、本物のモデルの保存先です）:\n${touched.map((t) => `  ${t}`).join('\n')}`);
+  process.exit(1);
+}
 
 /*
  * ここから、**組んだものを実際に起こして触る。**
