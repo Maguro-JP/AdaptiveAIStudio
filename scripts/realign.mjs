@@ -229,10 +229,9 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
   const choose = '--keep で並びを渡すか、--squash を使ってください。';
   const theirs = quoted(`${remote}/${branch}`);
   // 普通の git merge は、手元の打ち消しを衝突もせずに消すことが在る。コミットする前に、消える物を見てもらう
-  const byHand = [
-    `渡した物がその先頭なら、git merge --no-ff --no-commit ${quoted(`${remote}/main`)} で取り込み、コミットする前に git diff HEAD を読んでください。`,
-    '手元の打ち消しは、衝突もせずに消えることが在ります。消えていたら、手で入れ直してから git commit --no-edit にします（やめるなら git merge --abort）。',
-  ];
+  const mergeByHand = `git merge --no-ff --no-commit ${quoted(`${remote}/main`)} で取り込み、コミットする前に git diff HEAD を読んでください。`;
+  const undoByHand = '手元の打ち消しは、衝突もせずに消えることが在ります。消えていたら、手で入れ直してから git commit --no-edit にします（やめるなら git merge --abort）。';
+  const byHand = [`渡した物がその先頭なら、${mergeByHand}`, undoByHand];
   const lost = fresh
     ? `${fresh} には入らず、だれも見なくなる元のブランチに取り残されます。`
     : 'このまま付け替えて push すると、リモートから消えます。';
@@ -279,6 +278,12 @@ export function stopMessage(reason, { remote = 'origin', dirty = [], branch = ''
     'merged-head-behind': [
       `${mergedHead} よりあとに ${remote}/main を取り込んでいて、そこで入った main の変更と合わせると、どれを残すかを決められません。`,
       ...byHand,
+    ].join('\n'),
+    'merged-head-aside': [
+      `${mergedHead} とは別のブランチから手元に取り込んだ ${commit} も main に入っていて、${mergedHead} だけを基にすると、結果が変わります。`,
+      'そのブランチの変更を手元で打ち消していると、打ち消しが、衝突もせずに消えます（別々の PR でマージしたブランチを、どちらも手元に取り込んである形です）。',
+      `打ち消した方のブランチの先頭を --merged-head に渡して、止まらなければ、打ち消しは残ります。止まるなら、${mergeByHand}`,
+      undoByHand,
     ].join('\n'),
     'in-progress': 'マージ・cherry-pick・revert のどれかの途中です。終えるか、取りやめて（git merge --abort など）から、やり直してください。',
     dirty: `コミットしていない変更が在ります。先にコミットしてください。\n${dirty.map((l) => `  ${l}`).join('\n')}`,
@@ -771,6 +776,35 @@ function withMain(git, { sha, head, main, joined, fork }) {
 }
 
 /**
+ * head から辿れる、main にも sha にも無いコミットのうち、中身を手元に取り込んである物。
+ *
+ * マージのツリーが、第一の親のツリーと同じなら、そのマージは、ほかの親の側の変更を足していない（`git merge -s ours` で、
+ * 載せ直す前の古いコミットに履歴だけを繋いだ形）。第一の親の側だけを辿り、ほかの親の側は数えない。
+ * 第一の親でない親と同じツリーのとき（手元の変更を全部打ち消したあとに、ブランチを取り込んだ形）は、どの親の側も辿る。
+ * 第一の親の側には、手元の打ち消しが在る。
+ *
+ * @param {Git} git @param {{ head: string, main: string, sha: string }} at
+ * @returns {string[]}
+ */
+function takenIn(git, { head, main, sha }) {
+  const commits = readCommits(git, [head, '--not', main, sha]);
+  const inside = new Map(commits.map((commit) => [commit.sha, commit]));
+  const outside = [...new Set(commits.flatMap((commit) => commit.parents).filter((parent) => !inside.has(parent)))];
+  const trees = new Map([...commits, ...(outside.length > 0 ? readCommits(git, ['--no-walk', ...outside]) : [])].map((commit) => [commit.sha, commit.tree]));
+  /** @type {Set<string>} */
+  const taken = new Set();
+  const todo = [head];
+  while (todo.length > 0) {
+    const at = inside.get(todo.pop());
+    if (!at || taken.has(at.sha)) continue;
+    taken.add(at.sha);
+    const joinedOnly = at.parents.length > 1 && trees.get(at.parents[0]) === at.tree;
+    todo.push(...(joinedOnly ? [at.parents[0]] : at.parents));
+  }
+  return [...taken];
+}
+
+/**
  * 渡された先頭が、いちばん後にマージした PR の先頭として使えるかを確かめて、その sha を返す。使えなければ止まる。
  *
  * 入っていないコミットを基にすると、その変更は「main が消した」と読まれ、衝突もせずに消える。古いコミットを基にすると、
@@ -800,12 +834,15 @@ function checkMergedHead(git, { given, head, main, remote }) {
   // （-s ours で繋いだ、載せ直す前の古いコミットを、後から入った物と取り違えない）
   const after = [...new Set([['--first-parent'], ['--ancestry-path']].flatMap((way) => shas([...way, `${sha}..${head}`, '--not', main])))];
   const before = shas([`${sha}^@`, '--not', main]);
+  // 渡された物の前にも後ろにも無い、手元のコミット（渡された物とは別のブランチから取り込んだ物）
+  const later = new Set(after);
+  const aside = takenIn(git, { head, main, sha }).filter((commit) => !later.has(commit));
   const since = new Set(shas(['--ancestry-path', `${fork}..${sha}`]));
 
   /** 組の main のコミット（at 番）に載せても、ツリーが変わらないか。base が在れば、base から commit までの変更だけを載せる */
   const inside = (pairs) => mergedTrees(git, pairs.map(({ base, at, commit }) => ({ base, ours: landed[at].sha, theirs: commit })))
     .map((tree, i) => tree === landed[pairs[i].at].tree);
-  const all = [sha, ...after, ...before];
+  const all = [sha, ...after, ...before, ...aside];
   const keyOf = mergeKeys(git, { head, main, commits: all, landed });
   const maybe = all.flatMap((commit) => every.map((at) => ({ at, commit, key: keyOf(commit, at) }))).filter(({ key }) => key !== undefined);
   const asked = [...new Map(maybe.map((pair) => [pair.key, pair])).values()];
@@ -856,6 +893,29 @@ function checkMergedHead(git, { given, head, main, remote }) {
   if (mine !== undefined && !isAncestor(git, joined, sha)) {
     const both = withMain(git, { sha, head, main, joined, fork });
     if (!both || tryMerge(git, { base: both, ours: head, theirs: main }).tree !== mine) throw stop('merged-head-behind');
+  }
+
+  // 渡された物とは別のブランチも、手元に取り込んであって、main に入っている（別々の PR でマージした）と、渡された物には、
+  // そのブランチの変更が無い。渡された物だけを基にすると、手元でそのブランチを打ち消した変更が「何も変えていない」と読まれて、
+  // 衝突もせずに消える。そのブランチの先頭も合わせた物を基にして、結果が変わらないことを見る
+  const landedAside = aside.filter((commit) => spots.get(commit).length > 0);
+  if (mine !== undefined && landedAside.length > 0) {
+    // ほかの先頭から辿れる物は、その先頭に入っているので、先頭だけを合わせる（新しい順）
+    const heads = shas(['--no-walk', ...git(['merge-base', '--independent', ...landedAside]).text.split('\n').filter(Boolean)]);
+    // 渡された物が main から分かれた所に、もう入っている物は、渡された物にも中身が在る（main から引き継いでいる）ので、合わせない。
+    // 合わせると、渡された物がその中身を書き換えているときに、ぶつかって、正しい先頭でも止まる
+    const forkTree = readCommits(git, ['--no-walk', fork])[0].tree;
+    const carried = mergedTrees(git, heads.map((tip) => ({ ours: fork, theirs: tip })));
+    const tips = heads.filter((_, i) => carried[i] !== forkTree);
+    /** 渡された物に、added の変更を合わせた物を基にしても、結果が同じか。合わせられなければ、同じとは言わない */
+    const same = (added) => {
+      const both = added.reduce((/** @type {string | undefined} */ at, tip) => {
+        const from = at && baseOf(sha, tip);
+        return from ? applied(git, at, from, tip) : undefined;
+      }, sha);
+      return both !== undefined && tryMerge(git, { base: both, ours: head, theirs: main }).tree === mine;
+    };
+    if (tips.length > 0 && !same(tips)) throw stop('merged-head-aside', tips.find((tip) => !same([tip])) ?? tips[0]);
   }
   return sha;
 }
