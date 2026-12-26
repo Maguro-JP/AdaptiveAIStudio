@@ -7,6 +7,7 @@
  */
 import { test, describe, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, readFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -44,7 +45,7 @@ const writer = (name: string, body: string): Tool => ({
 });
 
 describe('外のツールが走っている間に変わった道', () => {
-  test('**包んだツールが変えた道だけを覚える**', async () => {
+  test('**包んだツールが変えた道だけを覚える**', onlyWithGit, async () => {
     const root = await repo({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
     const windows = new ToolWindows(root);
     await windows.wrap(writer('a.txt', 'changed\n')).run({}, ctx(root));
@@ -61,7 +62,7 @@ describe('外のツールが走っている間に変わった道', () => {
   });
 });
 
-describe('Team', () => {
+describe('Team', onlyWithGit, () => {
   const state = { dir: '' };
   afterEach(() => { delete process.env.AAS_STATE_DIR; });
 
@@ -86,7 +87,7 @@ describe('Team', () => {
   });
 });
 
-describe('段取り', { timeout: 90_000 }, () => {
+describe('段取り', { ...onlyWithGit, timeout: 90_000 }, () => {
   let fake: FakeServer;
   before(async () => { fake = await startFakeServer({ kind: 'stream', text: 'はい。' }); });
   after(async () => { await fake.close(); });

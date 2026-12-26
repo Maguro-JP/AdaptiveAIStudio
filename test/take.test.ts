@@ -6,6 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -75,7 +76,7 @@ function stops(r: Awaited<ReturnType<typeof repo>>, why: RegExp, ...args: string
   assert.equal(r.snapshot(), before);
 }
 
-describe('取り込む', () => {
+describe('取り込む', onlyWithGit, () => {
   test('既定は言うだけ。--apply で、渡した順に全部入り、数を言う', async () => {
     const r = await repo();
     const before = r.snapshot();
@@ -135,7 +136,7 @@ describe('取り込む', () => {
 });
 
 describe('始める前に止まる', () => {
-  test('まとめて渡した cherry-pick の途中（sequencer だけが残る形も）なら、何も変えない', async () => {
+  test('まとめて渡した cherry-pick の途中（sequencer だけが残る形も）なら、何も変えない', onlyWithGit, async () => {
     const r = await repo();
     r.commit('a.txt', 'mine\n', '手元の変更');
     assert.notEqual(r.raw('cherry-pick', r.first, r.second).status, 0);
@@ -148,7 +149,7 @@ describe('始める前に止まる', () => {
     stops(r, /途中/, r.second);
   });
 
-  test('後ろの 1 本のメッセージにセッションの URL が在っても、1 本目から取り込まない', async () => {
+  test('後ろの 1 本のメッセージにセッションの URL が在っても、1 本目から取り込まない', onlyWithGit, async () => {
     const r = await repo();
     r.git('checkout', '-q', 'other');
     const leaky = r.commit('c.txt', 'c\n', `題\n\nhttps://claude.ai/code/${'session'}_x`);
@@ -156,7 +157,7 @@ describe('始める前に止まる', () => {
     stops(r, /セッションの URL/, r.first, leaky);
   });
 
-  test('足しただけの変更・main の上・もう入っている物・2 回渡した物・読めない物でも、何も変えない', async () => {
+  test('足しただけの変更・main の上・もう入っている物・2 回渡した物・読めない物でも、何も変えない', onlyWithGit, async () => {
     const r = await repo();
     stops(r, /もう今のブランチに入って/, r.first, 'main');
     stops(r, /2 回/, r.first, r.first);
@@ -192,7 +193,7 @@ describe('--check', () => {
     assert.match(out, /1 件が通り、1 件が落ち、2 件を飛ばしました（落ちた物: 落ちる）/);
   });
 
-  test('チェックの無いリポジトリでも取り込めて、4 つとも飛ばしたと言う', async () => {
+  test('チェックの無いリポジトリでも取り込めて、4 つとも飛ばしたと言う', onlyWithGit, async () => {
     const r = await repo();
     const got = r.run('--apply', '--check', r.first);
     assert.equal(got.status, 0, got.out);

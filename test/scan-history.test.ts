@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { execFileSync } from 'node:child_process';
 import { writeFile, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
@@ -8,7 +9,7 @@ import { tempDir } from './tmp.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
-test('履歴の走査は、消したファイルの古い中身に残った鍵も拾う', async () => {
+test('履歴の走査は、消したファイルの古い中身に残った鍵も拾う', onlyWithGit, async () => {
   const repo = await tempDir('aas-scan-history-');
   const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: repo });
   git('init', '-q');

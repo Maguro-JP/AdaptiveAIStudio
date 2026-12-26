@@ -11,6 +11,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, mkdir, symlink, readdir as listDir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -87,7 +88,7 @@ describe('戻り先のフォルダを見られないとき', () => {
   });
 });
 
-describe('作業場の記録で見られないファイル', () => {
+describe('作業場の記録で見られないファイル', onlyWithGit, () => {
   test('前後とも見られなくても、「変わらない」と数えない', async () => {
     const root = join(await tempDir('aas-stamp-unreadable-'), 'repo');
     await mkdir(root, { recursive: true });

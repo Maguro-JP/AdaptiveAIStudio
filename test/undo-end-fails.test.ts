@@ -8,6 +8,7 @@
  */
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, readFile, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -106,7 +107,7 @@ async function blockUndoDir(): Promise<void> {
   await writeFile(join(state, 'undo'), 'フォルダではない\n');
 }
 
-describe('段取り（plan）の終わりに戻り先を書けなかったとき', { timeout: 90_000 }, () => {
+describe('段取り（plan）の終わりに戻り先を書けなかったとき', { ...onlyWithGit, timeout: 90_000 }, () => {
   let fake: FakeServer;
   before(async () => {
     fake = await startFakeServer({

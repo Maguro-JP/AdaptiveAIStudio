@@ -7,6 +7,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, mkdir, appendFile, rm, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
@@ -43,7 +44,7 @@ const byPath = (r: { changes: Array<{ path: string; previous: string | Buffer | 
   Object.fromEntries(r.changes.map((c) => [c.path, c.previous]));
 
 describe('外のツールが変えたファイルの、前の中身', () => {
-  test('きれいだった・変わっていた・無かった、のそれぞれで正しい「前」を返す', async () => {
+  test('きれいだった・変わっていた・無かった、のそれぞれで正しい「前」を返す', onlyWithGit, async () => {
     const root = await repo();
     await appendFile(join(root, 'dirty.txt'), 'edited by hand\n');   // 呼ぶ前から変わっている
     const outside = new OutsideChanges(root);
@@ -65,7 +66,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(outside.paths, ['clean.txt', 'dirty.txt', 'new.txt', 'sub/gone.txt']);
   });
 
-  test('同じ道は最初の一度だけ。二度目の呼び出しでは返さない', async () => {
+  test('同じ道は最初の一度だけ。二度目の呼び出しでは返さない', onlyWithGit, async () => {
     const root = await repo();
     const outside = new OutsideChanges(root);
     await outside.before();
@@ -79,7 +80,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(two), { 'other.txt': undefined }, '二度目に「前」を取り直している（後の中身が「前」になる）');
   });
 
-  test('大きすぎるものは読まず、名前だけ返す', async () => {
+  test('大きすぎるものは読まず、名前だけ返す', onlyWithGit, async () => {
     const root = await repo();
     await writeFile(join(root, 'big.txt'), 'x'.repeat(2048));          // 呼ぶ前から変わっていて、大きい
     const outside = new OutsideChanges(root, { maxBytes: 1024 });
@@ -90,7 +91,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.unrecorded, ['big.txt']);
   });
 
-  test('HEAD に在るが大きすぎて取れないものも、名前だけ返す（「前は無い」と読まない）', async () => {
+  test('HEAD に在るが大きすぎて取れないものも、名前だけ返す（「前は無い」と読まない）', onlyWithGit, async () => {
     const root = await repo();
     await writeFile(join(root, 'big.txt'), 'x'.repeat(2048));
     commit(root);                                                      // きれい。HEAD に在る
@@ -102,7 +103,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.unrecorded, ['big.txt']);
   });
 
-  test('一回の合計にも上限がある。超えた分は名前だけ', async () => {
+  test('一回の合計にも上限がある。超えた分は名前だけ', onlyWithGit, async () => {
     const root = await repo();
     await writeFile(join(root, 'a.txt'), 'a'.repeat(600));            // どちらも呼ぶ前から変わっている
     await writeFile(join(root, 'b.txt'), 'b'.repeat(600));
@@ -125,7 +126,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.changes, []);
   });
 
-  test('作業場がリポジトリの下のフォルダでも、道は作業場からで、HEAD も引ける', async () => {
+  test('作業場がリポジトリの下のフォルダでも、道は作業場からで、HEAD も引ける', onlyWithGit, async () => {
     const root = await repo();
     const ws = join(root, 'sub');
     const outside = new OutsideChanges(ws);
@@ -136,7 +137,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(r), { 'gone.txt': 'gone\n' });
   });
 
-  test('作業場がシンボリックリンク越しでも、道は作業場からで、HEAD も引ける', async (t) => {
+  test('作業場がシンボリックリンク越しでも、道は作業場からで、HEAD も引ける', onlyWithGit, async (t) => {
     const root = await repo();
     const link = join(dirname(root), 'link');
     try { await symlink(root, link, 'dir'); } catch { t.skip('シンボリックリンクを作れない'); return; }
@@ -147,7 +148,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(r), { 'gone.txt': 'gone\n' }, `道が作業場からになっていない: ${JSON.stringify(r)}`);
   });
 
-  test('run_command が索引を動かしても（git rm / mv / add）、前の中身は HEAD から取る', async () => {
+  test('run_command が索引を動かしても（git rm / mv / add）、前の中身は HEAD から取る', onlyWithGit, async () => {
     const root = await repo();
     const outside = new OutsideChanges(root);
     await outside.before();
@@ -168,7 +169,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.unrecorded, []);
   });
 
-  test('core.autocrlf が付いていれば、前の中身も作業ツリーの形（CRLF）で返す', async () => {
+  test('core.autocrlf が付いていれば、前の中身も作業ツリーの形（CRLF）で返す', onlyWithGit, async () => {
     const root = await repo();
     git(root, 'config', 'core.autocrlf', 'true');
     const outside = new OutsideChanges(root);
@@ -178,7 +179,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(r), { 'clean.txt': 'clean\r\n' }, 'blob のまま返している（Windows で全行が差分になる）');
   });
 
-  test('`git rm --cached`（追跡をやめるが作業ツリーには残す）を「前は無い」と読まない', async () => {
+  test('`git rm --cached`（追跡をやめるが作業ツリーには残す）を「前は無い」と読まない', onlyWithGit, async () => {
     const root = await repo();
     const outside = new OutsideChanges(root);
     await outside.before();
@@ -187,7 +188,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(r), { 'clean.txt': 'clean\n' }, '在るファイルを「前は無い」にしている（戻すと消える）');
   });
 
-  test('`git mv` の後に元の名前へ書いた回は、元の名前を HEAD の中身へ戻す', async () => {
+  test('`git mv` の後に元の名前へ書いた回は、元の名前を HEAD の中身へ戻す', onlyWithGit, async () => {
     const root = await repo();
     const outside = new OutsideChanges(root);
     await outside.before();
@@ -197,7 +198,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(byPath(r), { 'clean.txt': 'clean\n', 'moved.txt': undefined });
   });
 
-  test('utf8 で往復しないもの（二進）は、呼ぶ前から変わっていても HEAD からでも、バイト列のまま返す', async () => {
+  test('utf8 で往復しないもの（二進）は、呼ぶ前から変わっていても HEAD からでも、バイト列のまま返す', onlyWithGit, async () => {
     const root = await repo();
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0x81, 0xc3]);
     await writeFile(join(root, 'logo.png'), png);
@@ -217,7 +218,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.unrecorded, []);
   });
 
-  test('呼ぶ前から在った（追跡していない）リンクを、「前は無い」とも、リンク先の中身とも読まない', async (t) => {
+  test('呼ぶ前から在った（追跡していない）リンクを、「前は無い」とも、リンク先の中身とも読まない', onlyWithGit, async (t) => {
     const root = await repo();
     await mkdir(join(root, 'target-dir'), { recursive: true });
     try {
@@ -238,7 +239,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.ok(r.unrecorded.includes('linkdir') && r.unrecorded.includes('linkfile'), JSON.stringify(r));
   });
 
-  test('HEAD ではリンクだったものを、リンク先の文字列のファイルとして戻さない', async (t) => {
+  test('HEAD ではリンクだったものを、リンク先の文字列のファイルとして戻さない', onlyWithGit, async (t) => {
     const root = await repo();
     try { await symlink('clean.txt', join(root, 'link')); } catch { t.skip('シンボリックリンクを作れない'); return; }
     commit(root);
@@ -251,7 +252,7 @@ describe('外のツールが変えたファイルの、前の中身', () => {
     assert.deepEqual(r.unrecorded, ['link']);
   });
 
-  test('作業場の上のフォルダの名前が空白で始まっても、変化が見える', async () => {
+  test('作業場の上のフォルダの名前が空白で始まっても、変化が見える', onlyWithGit, async () => {
     const home = await tempDir('aas-outside-space-');
     const root = join(home, ' repo');                                   // 先頭が空白
     await mkdir(join(root, 'sub'), { recursive: true });

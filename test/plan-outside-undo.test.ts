@@ -11,6 +11,7 @@
  */
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, readFile, mkdir, stat } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -60,7 +61,7 @@ const FAILS_ON_OVERWRITE = `node -e "process.exit(require('fs').readFileSync('no
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
 
-describe('段取りで run_command が変えた分も「戻す」に載る', { timeout: 90_000 }, () => {
+describe('段取りで run_command が変えた分も「戻す」に載る', { ...onlyWithGit, timeout: 90_000 }, () => {
   test('run_command で書き換えたファイルは元へ、作ったファイルは消える', async () => {
     const root = await workspace();
     const session = await open(root);
@@ -124,7 +125,7 @@ describe('段取りで run_command が変えた分も「戻す」に載る', { t
   });
 });
 
-describe('段取りで確かめて落ちたら、この依頼の変更を全部戻す（harness.rollbackOnGiveUp）', { timeout: 90_000 }, () => {
+describe('段取りで確かめて落ちたら、この依頼の変更を全部戻す（harness.rollbackOnGiveUp）', { ...onlyWithGit, timeout: 90_000 }, () => {
   const steps = {
     kind: 'steps' as const,
     calls: [
@@ -229,7 +230,7 @@ describe('段取りで確かめて落ちたら、この依頼の変更を全部�
   });
 });
 
-describe('段取りの受け入れの報告に、run_command が変えた分も載る', { timeout: 90_000 }, () => {
+describe('段取りの受け入れの報告に、run_command が変えた分も載る', { ...onlyWithGit, timeout: 90_000 }, () => {
   test('作業の前から手元で変えてあったファイルを run_command がさらに書き換えても、「変わったもの」に載る', async () => {
     const root = await workspace();
     // 作業の前から手元で変えてある（git の差分の名前だけで比べると、前にも後にも在るので載らない）

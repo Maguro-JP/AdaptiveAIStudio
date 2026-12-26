@@ -9,6 +9,7 @@
  */
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, mkdir, readFile, appendFile, stat } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -147,7 +148,7 @@ const settledOf = (seen: SessionEvent[]) =>
 const exists = (p: string) => stat(p).then(() => true, () => false);
 
 describe('外のツールだけで書いた回', { timeout: 60_000 }, () => {
-  test('作業場が変わったら、一度だけ確かめる', async () => {
+  test('作業場が変わったら、一度だけ確かめる', onlyWithGit, async () => {
     const { root, marker } = await workspace({ git: true });
     const seen = await turn(root, {
       kind: 'toolcall', name: 'w__write',
@@ -158,7 +159,7 @@ describe('外のツールだけで書いた回', { timeout: 60_000 }, () => {
     assert.deepEqual(verifyTypes(seen), ['running', 'passed']);
   });
 
-  test('読むだけなら、走らせない（対）', async () => {
+  test('読むだけなら、走らせない（対）', onlyWithGit, async () => {
     const { root, marker } = await workspace({ git: true });
     const seen = await turn(root, { kind: 'toolcall', name: 'w__look', args: {}, then: '見ました。' });
     assert.equal(outside(seen), undefined, '変わっていないのに変わったと言っている');
@@ -166,7 +167,7 @@ describe('外のツールだけで書いた回', { timeout: 60_000 }, () => {
     assert.deepEqual(verifyTypes(seen), []);
   });
 
-  test('落ちても直させない。落ちたとは言うが、この回のせいとは言わない', async () => {
+  test('落ちても直させない。落ちたとは言うが、この回のせいとは言わない', onlyWithGit, async () => {
     const { root, marker } = await workspace({ git: true });
     const seen = await turn(root, {
       kind: 'toolcall', name: 'w__write',
@@ -179,7 +180,7 @@ describe('外のツールだけで書いた回', { timeout: 60_000 }, () => {
     assert.equal(settled?.checked, 'unsure', `結末が「分からない」になっていない: ${settled?.checked}`);
   });
 
-  test('テストを消して通したら、通ったとは言わない', async () => {
+  test('テストを消して通したら、通ったとは言わない', onlyWithGit, async () => {
     const { root } = await workspace({ git: true });
     const seen = await turn(root, {
       kind: 'toolcall', name: 'w__remove',
@@ -219,7 +220,7 @@ describe('外のツールだけで書いた回', { timeout: 60_000 }, () => {
  * 作業前の成否は、この場所のツールで書く手前で測る。外のツールの後に測ると、
  * 外のツールが落とした分まで「作業前から落ちていた」と読み、直させなかった。
  */
-describe('外のツールが先に変えてから、この場所で書いた回', { timeout: 60_000 }, () => {
+describe('外のツールが先に変えてから、この場所で書いた回', { ...onlyWithGit, timeout: 60_000 }, () => {
   const writeHere = [
     { name: 'read_file', args: { path: 'note.txt' } },
     { name: 'write_file', args: { path: 'note.txt', content: '書き換えました\n' } },
@@ -259,7 +260,7 @@ describe('外のツールが先に変えてから、この場所で書いた回'
  * この場所で書いた分だけ戻して外のツールの分が残ると、半分だけ戻った作業場になる。
  * `rollbackOnGiveUp` を付けた Session で、本当に元の中身に戻ることを見る。
  */
-describe('打ち切ったら、外のツールが変えた分も戻す', { timeout: 60_000 }, () => {
+describe('打ち切ったら、外のツールが変えた分も戻す', { ...onlyWithGit, timeout: 60_000 }, () => {
   const writeHere = [
     { name: 'read_file', args: { path: 'note.txt' } },
     { name: 'write_file', args: { path: 'note.txt', content: '書き換えました\n' } },
@@ -326,7 +327,7 @@ describe('打ち切ったら、外のツールが変えた分も戻す', { timeo
  *
  * 覚えているものは、外のツールが触る前の姿。走らせずに「元から落ちていたか」を判じられる。
  */
-describe('覚えている作業前を使う', { timeout: 90_000 }, () => {
+describe('覚えている作業前を使う', { ...onlyWithGit, timeout: 90_000 }, () => {
   const writeHere: Behavior = {
     kind: 'steps',
     calls: [
@@ -387,7 +388,7 @@ describe('覚えている作業前を使う', { timeout: 90_000 }, () => {
  * 一回目の作業前（通っていた）を覚えたままだと、二回目の外のツールだけの回で
  * 「前は通っていたのに落ちた」と、外のツールのせいにして巻き戻す。
  */
-describe('覚えている作業前を、回の終わりに書き直す', { timeout: 90_000 }, () => {
+describe('覚えている作業前を、回の終わりに書き直す', { ...onlyWithGit, timeout: 90_000 }, () => {
   const writeHere: Behavior = {
     kind: 'steps',
     calls: [
@@ -437,7 +438,7 @@ describe('覚えている作業前を、回の終わりに書き直す', { timeo
 /*
  * 読み直しで見つかった二つ。巻き戻した後の「前」を捨てていた／時間切れの途中の出力を「前」として覚えていた。
  */
-describe('覚えている「前」の扱い（読み直しの指摘）', { timeout: 120_000 }, () => {
+describe('覚えている「前」の扱い（読み直しの指摘）', { ...onlyWithGit, timeout: 120_000 }, () => {
   const writeHere: Behavior = {
     kind: 'steps',
     calls: [

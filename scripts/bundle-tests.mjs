@@ -12,10 +12,15 @@
  *   node scripts/bundle-tests.mjs               main との分かれ目から変えた試験を、配る形の中で回す
  *   node scripts/bundle-tests.mjs take home     名前で選んで回す（`scripts/run-tests.mjs` と同じ選び方）
  *   node scripts/bundle-tests.mjs --all         全部を回す
+ *   node scripts/bundle-tests.mjs --all --no-git  全部を、git の無い機械の見立てで回す
  *
  * 組む先は、リポジトリの外の一時の場所にする（`placeOutside`）。配った先は git の clone の中ではないので、
  * リポジトリの中（`dist/`）に組むと、試験が呼ぶ git が、囲んでいるリポジトリに答えてもらって通る
  * （`test/bundle-target.test.ts` が、そうして通っていた。帳簿の B-099）。
+ *
+ * 名前も `--all` も渡さない回（push の手前の確かめ）は、選んだ試験を、2 回回す。2 回目は、git の無い機械の見立て
+ * （`deafGit`）で回す。配った先には git の無い機械も在り、一時のリポジトリを本物の git で作る試験は、飛ばす手
+ * （`test/git-here.ts` の `onlyWithGit`）が無いと、そこで落ちる（帳簿の B-101。19 ファイルの 198 本が落ちた）。
  *
  * 選ぶ物（`pickTests`）:
  *   ・変えた試験（`test/*.test.ts`）
@@ -27,9 +32,9 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 
@@ -159,14 +164,34 @@ export function placeOutside(root, name, { tmp = tmpdir(), env = process.env } =
 }
 
 /**
+ * git の無い機械の見立てに使う、答えない git を置いたフォルダを作る。Windows では作れない（undefined）。
+ *
+ * PATH の先頭に置くと、`git` は見つかるが、何もせずに終了コード 127 で終わる。本当に無い機械（起こせない）とは
+ * 少し違うが、git が答えないことは同じで、git を使う試験が、飛ばす手を持っているかは、これで分かる。
+ * Windows は、名前だけで起こせるのが .exe なので、台本を置いても git の代わりにならない。
+ *
+ * @param {string} box  今在る、一時のフォルダ
+ * @returns {string | undefined}
+ */
+export function deafGit(box) {
+  if (process.platform === 'win32') return undefined;
+  const dir = join(box, 'no-git');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'git'), '#!/bin/sh\necho "git: git の無い機械の見立てです（scripts/bundle-tests.mjs）" >&2\nexit 127\n', { mode: 0o755 });
+  return dir;
+}
+
+/**
  * 配る形に組んで、その中で、同梱の Node に試験を回させる。
  *
  * @param {string} root  作業場の根
  * @param {readonly string[]} names  回す試験の名前（空なら全部）
- * @param {{ quiet?: boolean }} [opts]  quiet なら、出力を画面に流さずに返す
- * @returns {{ status: number, out: string, left?: string }} status が 0 なら通った。left は、消せずに残った、組んだ場所
+ * @param {{ quiet?: boolean, noGit?: boolean }} [opts]  quiet なら、出力を画面に流さずに返す。noGit なら、git の無い機械の見立てで回す
+ * @returns {{ status: number, out: string, left?: string, skipped?: string }} status が 0 なら通った。left は、消せずに残った、
+ *   組んだ場所。skipped は、回さなかった訳（noGit を、見立てを作れない機械で頼まれたとき）
  */
-export function runInBundle(root, names, { quiet = false } = {}) {
+export function runInBundle(root, names, { quiet = false, noGit = false } = {}) {
+  if (noGit && process.platform === 'win32') return { status: 0, out: '', skipped: 'Windows では、git の無い機械の見立てを作れません' };
   const base = realpathSync.native(tmpdir());
   if (insideRepo(base)) return { status: 1, out: `配る形を組む一時の場所（${base}）が、git の clone の中です。TMPDIR（Windows は TEMP）を、clone の外にしてください` };
   // 回ごとの場所に組んで、終わりに消す（並べて回しても、ぶつからない）
@@ -190,6 +215,8 @@ export function runInBundle(root, names, { quiet = false } = {}) {
   const env = withoutRepoEnv(process.env);
   // 試験の中から呼ばれたときの合図（NODE_TEST_CONTEXT）も継がない。継ぐと、中の回は親へ報告する形になり、落ちても 0 で終わる
   delete env.NODE_TEST_CONTEXT;
+  const deaf = noGit ? deafGit(box) : undefined;
+  if (deaf) env.PATH = `${deaf}${delimiter}${env.PATH ?? ''}`;
   // 出力を受け取る形では、試験の出力が既定の上限（1MB）を超えると、途中で打ち切られて落ちたことになる。上限を広げる
   const ran = spawnSync(node, [join(app, 'scripts', 'run-tests.mjs'), ...names],
     { cwd: app, env, encoding: 'utf8', stdio: quiet ? 'pipe' : 'inherit', maxBuffer: 256 * 1024 * 1024 });
@@ -200,6 +227,9 @@ export function runInBundle(root, names, { quiet = false } = {}) {
 function main() {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   let names = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+  const onlyNoGit = process.argv.includes('--no-git');
+  // 名前も --all も渡さない回は、git の在る形と、無い機械の見立ての、両方で回す
+  const both = !onlyNoGit && names.length === 0 && !process.argv.includes('--all');
   if (process.argv.includes('--all')) {
     names = [];
     console.log('（全部を回します）');
@@ -222,11 +252,24 @@ function main() {
     else if (picked.all) console.log('（配る形に入れる物の一覧か、多くの試験に関わる所を変えたので、全部を回します）');
     else console.log(`（${names.length} 本: ${names.map((n) => n.replace(/\.test\.ts$/, '')).join(', ')}）`);
   }
-  const got = runInBundle(root, names);
-  if (got.out) console.error(got.out);
-  if (got.left) console.error(`組んだ配る形を消せませんでした。一時の場所に残っています: ${got.left}`);
-  if (got.status !== 0) console.error('\n配る形の中で、試験が落ちました。作業場にしか無い物を開く試験は、bundle の中で飛ばす手を付けます（test/source-only.test.ts の頭の説明）');
-  return got.status;
+  /** 回して、言うことを言う。終わりの符号を返す */
+  const pass = (noGit) => {
+    const got = runInBundle(root, names, { noGit });
+    if (got.skipped) console.log(`（飛ばします: ${got.skipped}）`);
+    if (got.out) console.error(got.out);
+    if (got.left) console.error(`組んだ配る形を消せませんでした。一時の場所に残っています: ${got.left}`);
+    if (got.status !== 0) {
+      console.error(noGit
+        ? '\ngit の無い機械の見立てで、試験が落ちました。git を使う試験（か、それを囲む describe）には、test/git-here.ts の onlyWithGit を付けます'
+        : '\n配る形の中で、試験が落ちました。作業場にしか無い物を開く試験は、bundle の中で飛ばす手を付けます（test/source-only.test.ts の頭の説明）');
+    }
+    return got.status;
+  };
+  if (onlyNoGit) return pass(true);
+  const first = pass(false);
+  if (first !== 0 || !both) return first;
+  console.log('\n== 同じ試験を、git の無い機械の見立てでも回す');
+  return pass(true);
 }
 
 if (isMain(import.meta.url)) process.exit(main());

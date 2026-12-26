@@ -6,6 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -228,7 +229,7 @@ async function withMergeBetween(): Promise<{ r: Clone; before: string; after: st
   return { r, before, after: r.commit('new.txt', 'new\nmore\n') };
 }
 
-describe('本物の git で付け替える', () => {
+describe('本物の git で付け替える', onlyWithGit, () => {
   test('squash マージのあと、元の 3 コミットが残った形は、origin/main と同じコミットになる', async () => {
     const r = await clone();
     r.squashToMain();
@@ -467,7 +468,7 @@ describe('本物の git で付け替える', () => {
  * リモートに在るブランチを書き換える push（force push）を断られる所のための道。
  * 元のブランチを手元もリモートも動かさないことを、載せ直せることと同じだけ見る。
  */
-describe('新しい名前のブランチに載せ直す（--new-branch）', () => {
+describe('新しい名前のブランチに載せ直す（--new-branch）', onlyWithGit, () => {
   /** 参照の変更に割り込む git のフックを置く */
   const hook = (r: Clone, body: string): void => {
     const hooks = join(r.cwd, '.git', 'hooks');
@@ -669,7 +670,7 @@ describe('新しい名前のブランチに載せ直す（--new-branch）', () =
   });
 });
 
-describe('マージなどの途中では載せ直さない', () => {
+describe('マージなどの途中では載せ直さない', onlyWithGit, () => {
   test('**マージ・cherry-pick・revert の途中なら、変更が無く見えても、何も変えずに止まる**', async () => {
     const r = await clone();
     r.squashToMain();
@@ -703,7 +704,7 @@ describe('マージなどの途中では載せ直さない', () => {
  * リモートを書き換える push も、新しい名前のブランチの push も断られる所のための道。
  * 出した push が通ることと、まだ main に入っていない変更を消さないことを見る。
  */
-describe('履歴を書き換えずに main を取り込む（--merge）', () => {
+describe('履歴を書き換えずに main を取り込む（--merge）', onlyWithGit, () => {
   /** push した 3 コミットを squash で main に入れ、そのあとに 1 コミット積んだ形 */
   async function merged(): Promise<{ r: Clone; old: string; added: string }> {
     const r = await clone();
@@ -1255,7 +1256,7 @@ describe('履歴を書き換えずに main を取り込む（--merge）', () => 
  * 署名の無いコミットが履歴に残る（main を取り込むマージコミットが、実際にそうなった）。
  * 署名そのものは git の仕事なので、ここでは、署名を求めたことを、署名できない所で止まることで見る。
  */
-describe('署名を付ける設定（commit.gpgsign）の所では、履歴に残すコミットにも署名を求める', () => {
+describe('署名を付ける設定（commit.gpgsign）の所では、履歴に残すコミットにも署名を求める', onlyWithGit, () => {
   /** 設定を入れ、署名のプログラムを無い物に向ける。ここからは `git commit` も失敗するので、用意のコミットのあとに呼ぶ */
   const signer = (r: Clone, gpgsign: string): void => {
     r.git('config', 'commit.gpgsign', gpgsign);
