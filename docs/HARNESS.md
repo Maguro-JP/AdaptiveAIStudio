@@ -75,6 +75,34 @@ dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、
 照らし、`cp -r` は、置く先にも在るファイルを照らす。フォルダごと消す・動かす・戻す形（`mv keys k2`・`git checkout .`）の中身と、git の命令が自分で書く `.git` の中
 （`git config a.b c`・`git remote add`）は見ない。
 
+`git apply` は、パッチの中身から、書き換える道を読む（`src/harness/git-apply.ts`。git 2.43.0 の読み方を写し、乱数で作ったパッチを本物の git に当てて突き合わせた）。
+
+- 塊（`@@ -a,b +c,d @@` の後ろ）の本文は、git と同じに行の数で追い、名前として読まない（`-- ` で始まる行を消す差分を、外への書き込みと読まない）
+- 名前は、git と同じに読む: 引用符の中の逆斜線の書き方、空白や TAB の入った名前、`---`・`+++` の後ろの日時、`rename`・`copy` の行、`-p` と `--directory`。
+  段を落とす数を書いていないときは、git が推し量りうる数（`/` の無い名前なら 0、深い所なら、その深さと、深さ + 1）でも読む
+- git の形の差分（`diff --git` の見出し）の名前は、リポジトリの根からの道。今いる場所が深い所（`cd sub`・`git -C sub`）なら、根からの道でも照らす。
+  パッチのファイルは、git が動く場所から読む
+- 選択肢も、git と同じに読む: 打ち消し（`--no-check`）、紛れない所まで縮めた綴り（`--ap`・`--dir=`）、まとめた短い選択肢（`-Rp0`）。当てない形
+  （`--check`・`--stat`・`--numstat`・`--summary`）は通し、`--build-fake-ancestor` が書くファイルは、書き込み先として照らす
+- 読めない形は、止める: 知らない選択肢、2 つ以上に読める綴り、標準入力のパッチ、読めないファイル、名前の無いパッチ、大きすぎるパッチ、名前の多すぎるパッチ
+- `git am` は、メールの形（MIME の符号化・折り返し）を戻した後の中身を読めないので、当てる形・続きを当てる形を止める（`--show-current-patch`・`--quit` だけは通す）
+- 同じ命令の中で、前に書いたファイル（リダイレクト・`cp`・`mv`・`tee`・`sed -i`・`git format-patch -o` など）をパッチとして当てる形は、読んだ中身と当たる中身が
+  違いうるので、止める（`cp b.patch a.patch && git apply a.patch`）。当てたあとで消す形（`git apply a.patch && rm a.patch`）は通す
+
+git のほかの書き込みは、次の形を読む（`src/harness/git-outputs.ts`・`git-runs.ts`。どれも、本物の git 2.43.0 で、書かれる・走るのを確かめた）。
+
+- 行き先を命令に書くサブコマンド: `merge-file`（1 つ目のファイルを上書きする。`-p` は通す）、`mailinfo`、`mailsplit`、`fast-export`・`fast-import` の `--export-marks`、
+  `interpret-trailers --in-place`、`bugreport -o`・`diagnose -o`、`credential-store`、`pack-objects`、`index-pack`
+- 書き込み先を変える環境変数: `GIT_WORK_TREE`・`GIT_DIR` は、`--work-tree`・`--git-dir` と同じに読む（`export` した後ろの git も）。`GIT_INDEX_FILE`・`GIT_CONFIG`・
+  `GIT_OBJECT_DIRECTORY`・`GIT_COMMON_DIR` と、絶対の道を入れた `GIT_TRACE…` は、書き込み先として照らす。作業ツリーを別のフォルダに向けた形
+  （`git --work-tree=.git/hooks checkout HEAD -- pre-commit`）は、道を、そのフォルダからも照らす
+- git が走らせる命令は、殻に渡した文（`sh -c`）と同じに読む: `rebase --exec`・`bisect run`・`submodule foreach`・`-c alias.x='!…'`・`filter-branch` の filter・
+  `difftool -x`・`grep -O`・`--upload-pack`・`--receive-pack`・`--exec` と、環境変数の `GIT_EDITOR`・`GIT_SEQUENCE_EDITOR`・`GIT_PAGER`・`GIT_SSH_COMMAND`・
+  `GIT_EXTERNAL_DIFF`・`EDITOR`・`VISUAL`・`PAGER`。何が走るかを読めない形（`GIT_CONFIG_COUNT`・`GIT_CONFIG_PARAMETERS`・`GIT_EXEC_PATH`・`GIT_TEMPLATE_DIR`・
+  `GIT_SSH`・`--config-env` で渡す別名）は、止める
+- 読まない形: コミットから作業ツリーへ書き戻す形（`git checkout <ブランチ>`・`git merge`・`git rebase`）の中身、`git submodule add`、ここに無いサブコマンドの行き先
+  （判断待ちの 16）
+
 `workspace-boundary` と `protected-paths` は、package.json の scripts を走らせる命令（`npm run x`・`npm test`・`npm install`・`npm pack`・`pnpm x`・`yarn x`・
 `bun run x`・`node --run x` など）では、scripts の本文も読む。前と後ろの `prex`・`postx`、本文の後ろに足される語（`npm run x -- .env`）、本文の中でまた走らせる
 scripts も読む。どの命令がどの scripts を走らせるかと、選択肢の読み方は、npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4・node 22.23.5 を走らせて合わせた

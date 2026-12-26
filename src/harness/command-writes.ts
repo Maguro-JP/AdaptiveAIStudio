@@ -2,8 +2,7 @@
  * 命令ごとの、書き込む先の読み方。作業場の外の決まりと守るファイルの決まり（`command-boundary.ts`）、清掃員
  * （`builtin-rules.ts` の `commandWriteTargets`）が、ここを使う。清掃員だけは、語の分け方が違う。
  */
-import { isAbsolute, join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { COMMAND_HOME, spelled } from './shell-words.ts';
 
 /**
@@ -15,6 +14,7 @@ import { COMMAND_HOME, spelled } from './shell-words.ts';
  * `boundary` は作業場の外の決まり）。守るファイルの決まりは、`boundary` の道も照らす（清掃員が照らす道は、変えない）。
  * `names` は、その中へ置く元の道（`<道>/<元の名前>` に書かれる）。`tree` は、元がフォルダなら中身ごと写す形（`cp -r`）。
  * `repo` は、書く道ではなく、git が動かすリポジトリの場所（`git --git-dir .git status`）。守るファイルの決まりは照らさない。
+ * `reads` は、この道を決めるために中身を読んだファイル（絶対の道。`git apply` のパッチ）。同じ命令の中で、前に書き換えられていれば、読んだ中身は古い。
  */
 export interface WriteTarget {
   path: string;
@@ -24,6 +24,7 @@ export interface WriteTarget {
   names?: string[];
   tree?: boolean;
   repo?: true;
+  reads?: string[];
 }
 
 const targets = (kind: WriteTarget['kind'], paths: readonly string[]): WriteTarget[] => paths.map((path) => ({ path, kind }));
@@ -103,14 +104,32 @@ const CMDLETS = ['set-content', 'add-content', 'out-file', 'sc', 'ac'];
 /** 書き込む先を読む命令の名前。 */
 export const WRITERS: ReadonlySet<string> = new Set(['git', 'tee', 'ln', 'sed', 'truncate', 'dd', 'touch', ...COPIES, ...MOVES, ...REMOVES, ...FOLDERS, ...AWKS, ...CMDLETS]);
 
+/**
+ * `git apply` の後ろの語と、git が動く場所・命令に書いた `--work-tree` の先から、パッチが書き換える道を読むもの（`git-apply.ts` の applyTargets）。
+ * 読めない形は undefined。起動で読む量を増やさないために、命令を殻の読み方で読む側（`command-boundary.ts`）が渡す。渡さない呼び方（清掃員）では、
+ * `git apply` は、書き換える先の分からない命令になる。
+ */
+export type PatchReader = (rest: readonly string[], cwd: string | undefined, trees: readonly string[]) => string[] | undefined;
+
+/**
+ * git の読み方のうち、命令を殻の読み方で読む側が渡すもの。`patch` は `git apply` のパッチ、`named` は、行き先を命令に書くサブコマンド
+ * （`git-outputs.ts`。そこで読まないサブコマンドは undefined）。
+ */
+export interface GitReaders {
+  patch: PatchReader;
+  /** `git apply` が当てるときに読むパッチの、絶対の道。 */
+  reads(rest: readonly string[], cwd: string | undefined): string[];
+  named(sub: string, rest: readonly string[]): WriteTarget[] | undefined;
+}
+
 /** 語の並び（命令の名前から）を受け取り、書き込む先を返す。語への分け方は問わない。 */
-export function writesOf(words: readonly string[], root?: string): WriteTarget[] {
+export function writesOf(words: readonly string[], root?: string, readers?: GitReaders): WriteTarget[] {
   const head = (words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '');
   const args = words.slice(1);
   const plain = args.filter((w) => !w.startsWith('-'));
   // git で作業ツリーのファイルを消す・動かす・戻す形（`git rm .env`・`git mv .env x`・`git checkout -- .env`）。`rm`・`mv` だけ見ていたので素通りした
   // `git stash pop`・`git apply x.patch` も書き換える。行き先が道の語に出ないので素通りした（帳簿の B-007）
-  if (head === 'git') return gitWriteTargets(args, root);
+  if (head === 'git') return gitWriteTargets(args, root, readers);
   if (head === 'tee') return split(targets('content', plain), targets('content', read(head, args).rest));
   if (COPIES.includes(head) || MOVES.includes(head) || head === 'ln') {
     const moves = MOVES.includes(head);
@@ -174,14 +193,16 @@ export const UNKNOWN_WRITE = '<書き換える先を確かめられない git �
 /**
  * git が作業ツリーのファイルを書き換える行き先。rm・mv・restore は道の全部、checkout は `--` の後ろ（無ければ全部の語。一つ目はブランチか版か道）。
  * stash は list・show・create・store だけが読むだけで、push は道を付けたときだけ道、ほか（pop・apply・drop・clear・save・branch・道の無い push）は
- * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`root` が無い・読めないときは UNKNOWN_WRITE）。
+ * 先を読めないので UNKNOWN_WRITE。apply はパッチの中身から道を読む（`git-apply.ts`。`root` が無い・読めないときは UNKNOWN_WRITE）。
+ * am は、当てるパッチを読めないので UNKNOWN_WRITE（読むだけ・やめるだけの形は除く）。
  */
 /** git の前に付く選択肢のうち、値を次の語で取るもの（git 2.43 の git.c の handle_options）。 */
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 
-function gitWriteTargets(args: readonly string[], root?: string): WriteTarget[] {
+function gitWriteTargets(args: readonly string[], root?: string, readers?: GitReaders): WriteTarget[] {
   let i = 0;
   const from: string[] = [];
+  const trees: string[] = [];
   const boundary: WriteTarget[] = [];
   // 前に付く選択肢（`-C dir`・`-c k=v`・`--git-dir=…`）を飛ばす。値を次の語で取るもの（`--git-dir .git`・`--work-tree .` など）は値も飛ばす（帳簿の B-021）
   while (i < args.length && args[i]!.startsWith('-')) {
@@ -191,13 +212,20 @@ function gitWriteTargets(args: readonly string[], root?: string): WriteTarget[] 
       const path = given ?? args[i + 1] ?? '';
       boundary.push({ path, kind: 'content', from: [...from], repo: true });
       if (name === '-C') from.push(path);
+      if (name === '--work-tree') trees.push(path);
     }
     i += GIT_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
   }
   const sub = (args[i] ?? '').toLowerCase();
-  boundary.push(...gitOutputs(sub, args.slice(i + 1)));
+  boundary.push(...(readers?.named(sub, args.slice(i + 1)) ?? gitOutputs(sub, args.slice(i + 1))));
+  // git が動く場所（`-C` で移った先）。パッチの道は、ここから読む（移る前の場所の、同じ名前の別のパッチを読んでいた。帳簿の B-085）
+  const cwd = root === undefined ? undefined : from.reduce((at, dir) => resolve(at, dir), root);
+  const tree = gitTreeWrites(sub, args.slice(i + 1), cwd, trees, readers);
   return [
-    ...gitTreeWrites(sub, args.slice(i + 1), root).map((w) => ({ ...w, from })),
+    ...tree.map((w) => ({ ...w, from })),
+    // 作業ツリーを別のフォルダに向けた形（`--work-tree=dir`）。今いる場所がその外なら、git は、道をそのフォルダから読む
+    // （`git --work-tree=.git/hooks checkout HEAD -- pre-commit` は hook を書く。帳簿の B-088）
+    ...trees.flatMap((dir) => tree.filter((w) => w.path !== UNKNOWN_WRITE).map((w) => ({ ...w, from: [...from, dir] }))),
     ...split([], boundary.map((w) => ({ ...w, from: w.from ?? from }))),
   ];
 }
@@ -249,12 +277,12 @@ function configWrites(got: Options): boolean {
 }
 
 /** 作業ツリーのファイルの書き換えと、`--output`。 */
-function gitTreeWrites(sub: string, rest: readonly string[], root?: string): WriteTarget[] {
+function gitTreeWrites(sub: string, rest: readonly string[], root?: string, trees: readonly string[] = [], readers?: GitReaders): WriteTarget[] {
   const plain = rest.filter((w, j) => !w.startsWith('-') && !['-s', '--source'].includes(rest[j - 1] ?? ''));
   // `git diff --output=.env`・`git log -p --output .env` は、出力をその道へ書く（どのサブコマンドでも書き込み。帳簿の B-012）
   const output = rest.flatMap((w, j) => (w.startsWith('--output=') ? [w.slice(9)] : w === '--output' ? [rest[j + 1] ?? ''] : []));
   if (output.length > 0) {
-    return [...targets('content', output), ...gitTreeWrites(sub, rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output'), root)];
+    return [...targets('content', output), ...gitTreeWrites(sub, rest.filter((w, j) => !w.startsWith('--output') && rest[j - 1] !== '--output'), root, trees, readers)];
   }
   if (sub === 'mv' && plain.length > 1) return [...targets('name', plain), ...split([], [{ path: plain.at(-1)!, kind: 'into', names: plain.slice(0, -1) }])];
   if (sub === 'rm' || sub === 'mv' || sub === 'restore') return targets('name', plain);
@@ -265,7 +293,14 @@ function gitTreeWrites(sub: string, rest: readonly string[], root?: string): Wri
   }
   // 旗をまとめた形（`-um 文`）の文を道と読まないのは、`boundary` の方だけ（清掃員が照らす道は、変えない）
   if (sub === 'stash') return split(targets('name', stashWriteTargets(rest)), targets('name', stashPaths(rest)));
-  if (sub === 'apply') return targets('name', applyWriteTargets(rest, root));
+  // パッチの中身から読む。git の読み方と食い違うと、止めすぎるか読み落とすので、git の読み方を写した所に任せる（帳簿の B-041・B-084・B-085）
+  if (sub === 'apply') {
+    const reads = readers?.reads(rest, root) ?? [];
+    return targets('name', readers?.patch(rest, root, trees) ?? [UNKNOWN_WRITE]).map((w) => (reads.length > 0 ? { ...w, reads } : w));
+  }
+  // メールの形のパッチを当てる・続きを当てる。MIME の符号化と折り返しを戻した後の中身は読めないので、書き換える先の分からない命令として扱う
+  // （帳簿の B-086）。読むだけ・やめるだけの形（`--show-current-patch`・`--quit` だけを書いた形）は、何も書かない
+  if (sub === 'am') return targets('name', rest.length === 1 && /^--(?:quit|show-current-patch(?:=(?:diff|raw))?)$/.test(rest[0]!) ? [] : [UNKNOWN_WRITE]);
   return [];
 }
 
@@ -288,47 +323,4 @@ function stashPaths(rest: readonly string[]): string[] {
   const paths = options(action ? rest.slice(1) : rest, 'pkuaqSm:', 'message= patch keep-index no-keep-index include-untracked all quiet staged pathspec-from-file= pathspec-file-nul').rest;
   // 道を渡さない形は、どのファイルも変える
   return paths.length > 0 ? paths : [UNKNOWN_WRITE];
-}
-
-function applyWriteTargets(rest: readonly string[], root?: string): string[] {
-  // 当てずに見るだけの形（`--check`・`--stat`・`--numstat`・`--summary`。`--apply` を足すと当てる）
-  if (rest.some((w) => ['--check', '--stat', '--numstat', '--summary'].includes(w)) && !rest.includes('--apply')) return [];
-  let strip = 1;
-  let directory = '';
-  const patches: string[] = [];
-  for (let j = 0; j < rest.length; j += 1) {
-    const w = rest[j]!;
-    if (w === '<' || w === '-') return [UNKNOWN_WRITE];
-    if (/^-p\d+$/.test(w)) strip = Number(w.slice(2));
-    else if (w === '-p') strip = Number(rest[++j] ?? '1');
-    else if (w.startsWith('--directory=')) directory = w.slice(12);
-    else if (w === '--directory') directory = rest[++j] ?? '';
-    else if (/^--(exclude|include|whitespace)$/.test(w) || w === '-C') j += 1;
-    else if (!w.startsWith('-')) patches.push(w);
-  }
-  if (patches.length === 0 || root === undefined) return [UNKNOWN_WRITE];
-  const out: string[] = [];
-  const add = (raw: string) => {
-    const p = raw.replace(/\t.*$/, '').replace(/^"|"$/g, '').trim();
-    if (p === '' || p === '/dev/null') return;
-    const parts = p.split('/').slice(strip);
-    if (parts.length === 0) return;
-    out.push(directory ? `${directory.replace(/\/+$/, '')}/${parts.join('/')}` : parts.join('/'));
-  };
-  for (const patch of patches) {
-    let text: string;
-    try { text = readFileSync(isAbsolute(patch) ? patch : join(root, patch), 'utf8'); } catch { return [UNKNOWN_WRITE]; }
-    const before = out.length;
-    for (const line of text.split(/\r?\n/)) {
-      const git = /^diff --git (\S+) (\S+)$/.exec(line); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
-      if (git) { add(git[1]!); add(git[2]!); continue; }
-      const m = /^(?:---|\+\+\+) (.+)$/.exec(line);
-      if (m) { add(m[1]!); continue; }
-      // rename・copy の行は前の段を落とさない（`rename to .env`）
-      const r = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
-      if (r) out.push(directory ? `${directory.replace(/\/+$/, '')}/${r[1]!}` : r[1]!);
-    }
-    if (out.length === before) return [UNKNOWN_WRITE];
-  }
-  return out;
 }

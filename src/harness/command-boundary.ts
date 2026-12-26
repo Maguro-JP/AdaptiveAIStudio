@@ -19,6 +19,12 @@ import { isAbsent } from './put-back.ts';
 import type { ScriptCall } from './package-calls.ts';
 import { neverNames, readPackage, workspaceFolders, workspacePatterns, type Package } from './package-manifest.ts';
 import { COPIES, UNKNOWN_WRITE, WRITERS, options, writesOf, type WriteTarget } from './command-writes.ts';
+import { applyReads, applyTargets } from './git-apply.ts';
+import { namedOutputs } from './git-outputs.ts';
+import { GIT_ENV, gitEnvOptions, gitEnvWrites, gitRuns } from './git-runs.ts';
+
+/** git の読み方のうち、ここ（最初の run_command の判定で読み込む側）から渡すもの。起動で読む量に入れない。 */
+const GIT_READERS = { patch: applyTargets, reads: applyReads, named: namedOutputs };
 
 /** 書いても何も残らない行き先（捨てる先と、標準の出力）。作業場の外の道の形をしているが、外への書き込みではない。 */
 const SINK = /^(\/dev\/(null|stdout|stderr|tty|fd\/\d+)|nul|\$null)$/i;
@@ -94,6 +100,8 @@ const MAX_COLLECTS = 1000;
 /** scripts の中でまた scripts を走らせる深さの上限。越えたら、確かめられないとして止める（黙って通さない）。 */
 const MAX_DEEP = 50;
 
+/** 変数を作る・外へ出す命令。後ろの `NAME=値` は、続く命令の環境に入りうる。 */
+const DECLARES = new Set(['export', 'declare', 'typeset', 'readonly', 'local']);
 /** 文字列を命令として走らせる殻。 */
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash']);
 /** 渡した文やファイルを、殻の命令として走らせる、殻のほかの命令。 */
@@ -247,6 +255,10 @@ class Walk {
   private functions = new Map<string, { body: Node; called: boolean }>();
   /** 引数に出た語（関数の名前と照らす）。 */
   private readonly named = new Set<string>();
+  /** ここまでの命令が入れた、git が読む環境変数（`NAME=値`。`export`・`declare`・値だけの行）。 */
+  private gitEnv: string[] = [];
+  /** ここまでの命令が書いた道（絶対の道）。同じ命令の中で書いたファイルを、後ろでパッチとして当てる形を見分ける（帳簿の B-087）。 */
+  private readonly touched = new Set<string>();
   /** `exit`・`return`・`break` で抜けた様子。 */
   private exits: World[] = [];
   private returns: World[] = [];
@@ -441,15 +453,25 @@ class Walk {
     head = head.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
     if (this.shell === 'cmd' || CMD_ONLY.has(head)) args = args.filter((a) => !CMD_FLAG.test(a));
 
-    const home = this.homeIn([...assigned, ...(head === 'export' ? args : [])], w);
-    if (head === '' || head === 'export') return [{ ...w, homeDir: home, ok: true }];
+    const declares = DECLARES.has(head) || (this.shell === 'cmd' && head === 'set');
+    const home = this.homeIn([...assigned, ...(declares ? args : [])], w);
+    if (head === '' || declares) {
+      // git が読む環境変数は、後ろの git の命令のために覚える（`export GIT_WORK_TREE=../out; git …`。帳簿の B-088）
+      this.gitEnv.push(...[...assigned, ...(declares ? args : [])].map((a) => spelled(a)).filter((a) => GIT_ENV.test(a)));
+      return [{ ...w, homeDir: home, ok: true }];
+    }
     if (['cd', 'chdir', 'pushd', 'popd'].includes(head)) return this.move(head, args, w, depth);
     if (head === 'exit' || head === 'return' || head === 'break' || head === 'continue') {
       const list = head === 'exit' ? this.exits : head === 'return' ? this.returns : this.breaks;
       list.push({ ...w, ok: !/[1-9]/.test(args[0] ?? '') || head === 'break' || head === 'continue' });
       return [];
     }
-    if (WRITERS.has(head)) await this.written(head, args, w, home, dirs);
+    // git の書き込み先を変える環境変数（`GIT_WORK_TREE=../out git …`）は、選択肢で書いたのと同じに読む
+    const gitEnv = head === 'git' ? [...this.gitEnv, ...assigned.map((a) => spelled(a)).filter((a) => GIT_ENV.test(a))] : [];
+    for (const target of gitEnvWrites(gitEnv)) await this.check(target, { ...w, homeDir: home }, dirs);
+    if (WRITERS.has(head)) await this.written(head, args, w, home, dirs, gitEnvOptions(gitEnv));
+    if (this.found !== undefined) return [];
+    if (head === 'git') await this.ranByGit(words, args, gitEnv, { ...w, homeDir: home }, dirs, depth);
     if (this.found !== undefined) return [];
     if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, homeDir: home }, dirs, depth);
     else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, homeDir: home }, dirs, depth);
@@ -461,13 +483,35 @@ class Walk {
     return outcomes(w, ASKS.has(head) ? 'either' : 'likely', depth);
   }
 
-  /** 命令ごとの、書き込む先を見る。 */
-  private async written(head: string, args: readonly string[], w: World, home: string | undefined, dirs: readonly string[]): Promise<void> {
+  /**
+   * git が走らせる命令（`git rebase --exec '…'`・`git -c alias.x='!…' x`・`GIT_EDITOR='…' git commit`）を、殻に渡した文と同じに読む
+   * （帳簿の B-090）。何が走るかを読めない形（その場で渡す設定・git のプログラムを探すフォルダを変える形）は、書き換える先の分からない命令にする。
+   */
+  private async ranByGit(words: readonly string[], args: readonly string[], env: readonly string[], w: World, dirs: readonly string[], depth: number): Promise<void> {
+    const runs = gitRuns(args.map((a) => spelled(a)), env);
+    if (runs.unknown) await this.check({ path: UNKNOWN_WRITE, kind: 'name' }, w, dirs);
+    const at = dirs.reduce((cwd: string | undefined, dir) => this.moved({ ...w, cwd }, dir), w.cwd);
+    for (const body of runs.texts) {
+      if (this.found !== undefined) return;
+      await this.runs({ via: this.reading?.via ?? spelled(words.join(' ')), dir: at, name: '', body }, w, depth, 'sh');
+    }
+    for (const command of runs.commands) {
+      if (this.found !== undefined) return;
+      await this.simple(command, w, depth);
+    }
+  }
+
+  /** 命令ごとの、書き込む先を見る。`pre` は、命令の名前のすぐ後ろに足す語（環境変数で書いた、git の前に付く選択肢）。 */
+  private async written(head: string, args: readonly string[], w: World, home: string | undefined, dirs: readonly string[], pre: readonly string[] = []): Promise<void> {
     this.wrote ||= !w.ghost;
-    const expanded: string[] = [];
+    const expanded: string[] = [...pre];
     for (const a of args) for (const name of await this.expand(a, w)) expanded.push(name);
-    for (const target of writesOf([head, ...expanded], w.cwd ?? this.root)) {
+    for (const target of writesOf([head, ...expanded], w.cwd ?? this.root, GIT_READERS)) {
       if (this.writes ? target.repo : target.only === 'protected') continue;
+      // 同じ命令の中で、前に書いたファイル（か、前に書いたフォルダの中のファイル）をパッチとして当てる形は、読んだ中身（書き換える前）では確かめられない
+      if (this.writes && target.reads?.some((file) => [...this.touched].some((path) => file === path || file.startsWith(`${path}${sep}`)))) {
+        await this.check({ path: UNKNOWN_WRITE, kind: 'name' }, w, dirs);
+      }
       // 在るフォルダを作り直す形（`mkdir -p .git/hooks`）は、何も変えない
       if (this.writes && (head === 'mkdir' || head === 'md') && await this.folderAt(target, w, dirs) !== undefined) continue;
       await this.check(target, { ...w, homeDir: target.path.startsWith(COMMAND_HOME) ? home : w.homeDir }, dirs);
@@ -793,6 +837,7 @@ class Walk {
     if (this.found !== undefined || (!this.writes && target.path === UNKNOWN_WRITE) || SINK.test(spelled(target.path))) return;
     const base = this.baseOf(target, w, dirs);
     const path = this.pathOf(target.path, w);
+    if (target.path !== UNKNOWN_WRITE) this.touched.add(resolve(base, path));
     if (this.writes) await this.collect(this.writes, target, base, path);
     else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
   }

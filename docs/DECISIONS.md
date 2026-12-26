@@ -184,6 +184,8 @@
 - ブロックの画面は、幅の狭いウィンドウでは、列の入れ物の中を横に動かす
 - 命令に書かれた正規表現は、時間の上限つきで名前に当てる
 - `git config 名前 値 --global` は、止めたままにする
+- `git apply` のパッチは、git の読み方を写して読む
+- git の書き込み先を変える環境変数と、git が走らせる命令も読む
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14741,3 +14743,26 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 理由: ほかの版の git と、`git config set` の形で、後ろの `--global` を選択肢として読むかを、確かめられていない。読む版が在れば、通すと、外へ書ける穴になる。この綴りは、書いた側の狙いどおりには動かないので、止めても困らない
 - 選ばなかった案: git 2.43.0 の読み方に合わせて通す（版で読み方が変わると、守りが抜ける）
 - 触る場所: 無い（`src/harness/` の、git の選択肢の読み方は、今のまま）（自律の回での決定。利用者は言っていない）
+
+## 2026-12-26 `git apply` のパッチは、git の読み方を写して読む
+
+- 決めたこと: 守りが `git apply` のパッチから書き換える道を読む所は、git 2.43.0 の読み方（apply.c・parse-options.c・quote.c・setup.c）を写した 1 つのファイル（`src/harness/git-apply.ts`）にする。守りが挙げる道は、git が実際に書く道を必ず含むようにし、git の読み方がパッチの外の物（今いる場所の深さ、推し量る段の数）で変わる所は、ありうる道を全部挙げる。読めない形は、断る（帳簿の B-041・B-084・B-085・B-086）
+- 理由: 自分で決めた読み方では、止めすぎ（塊の本文の「--- 」で始まる行を、ファイル名と読む）と、読み落とし（`rename new`・引用符の中の 8 進・TAB で区切った見出し・日時つきの名前・`/` の無い名前・`--check --no-check`・`--dir=`・`--build-fake-ancestor`・`git -C` の先のパッチ）の両方が出た。本物の git で、どれも守っているファイルが書かれるのを見た
+- 確かめ方: 乱数で作ったパッチと選択肢を、本物の git と読み手の両方に渡し、git が書き換えた道が、読み手の挙げた道に全部入っているかを見る（読み手が読めないと返した回は、守りが断る）。わざと壊した読み手（`rename old` を読まない・引用符を戻さない）では、読み落としが出るのを見た
+- 選ばなかった案: (1) 名前の先頭の段を 1 つずつ落とした道を全部挙げる（リポジトリの根を探さずに済むが、根だけを守る型で止めすぎ、根からの道で書かれるファイルを読み落とす）。(2) リポジトリの根を探さず、今いる場所からの道だけで読む（深い所から当てる、名前を変える差分の元を読み落とす）。(3) `git am` のメールの形を読む（MIME の符号化と折り返しを戻す所まで写すことになる。当てたいときは、`git apply` を使える）
+- 上限: 読むパッチは 64 MiB まで、1 回の `git apply` から読む名前は 20,000 個まで、`diff --git` の 1 行の中の区切りと引用符は 64 個まで。超えたら、読めない物として断る（値は、自律の回での決定。利用者は言っていない）
+- 起動で読む量: 読み手は、命令を殻の読み方で読む側（`command-boundary.ts`）から渡す。`command-writes.ts` から直に読むと、起動で読む .ts の量の上限（`test/perf-guards.test.ts`）を超えた
+- 確かめていないこと: git 2.43.0 のほかの版、Windows と macOS の git（`-p` の大きすぎる値の丸め方は、C の作りで変わる）、`.git/config` が取り込む別の設定（include）に書いた core.worktree（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/git-apply.ts`、`src/harness/command-writes.ts`（`gitTreeWrites`・`PatchReader`）、`src/harness/command-boundary.ts`、`test/git-apply-read.test.ts`、`docs/HARNESS.md`
+
+## 2026-12-26 git の書き込み先を変える環境変数と、git が走らせる命令も読む
+
+- 決めたこと: 守り（作業場の外の決まり・守っているファイルの決まり）は、git について、次も読む（帳簿の B-087〜B-090）
+  - 行き先を命令に書くサブコマンド（`merge-file`・`mailinfo`・`mailsplit`・`fast-export`/`fast-import` の `--export-marks`・`interpret-trailers --in-place`・`bugreport -o`・`diagnose -o`・`credential-store`・`pack-objects`・`index-pack`）
+  - 書き込み先を変える環境変数（`GIT_WORK_TREE`・`GIT_DIR` は選択肢と同じ。`GIT_INDEX_FILE` などは書き込み先）。作業ツリーを別のフォルダに向けた形では、道を、そのフォルダからも照らす
+  - git が殻で走らせる命令（`rebase --exec`・`bisect run`・`submodule foreach`・`-c alias.x='!…'`・`GIT_EDITOR` など）は、`sh -c` と同じに、中の命令を読む
+  - 同じ命令の中で、前に書いたファイルをパッチとして当てる形は、止める
+- 理由: `git --work-tree=../out …` と `sh -c '…'` は止めていたのに、同じことを環境変数や git の口から書くと通った。本物の git で、作業場の外に書かれる・命令が走るのを見た
+- 選ばなかった案: (1) 命令を走らせる環境変数（`GIT_EDITOR` など）を、まとめて止める（`GIT_EDITOR=true git rebase --continue` のような、普通の使い方が止まる）。(2) 当てる前に何かの命令が走っていれば、パッチを確かめられない物として止める（`git status && git apply x.patch` が止まる。分からないプログラムは、パッチを通さなくても守っているファイルを書けるので、止めても守りは増えない）。(3) 読み方を持たない git のサブコマンドを、全部止める（判断待ちの 16）
+- 確かめていないこと: git 2.43.0 のほかの版、Windows の cmd.exe での `set NAME=値`（読み方だけを足した。実機では走らせていない）、`git grep -O`・`GIT_PAGER`・`EDITOR`・`VISUAL`・`filter-branch` の filter（端末の無いここでは、git が走らせなかった。読む側に倒してある）（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/git-outputs.ts`、`src/harness/git-runs.ts`、`src/harness/command-boundary.ts`（`simple`・`ranByGit`・`written`・`touched`）、`src/harness/command-writes.ts`（`GitReaders`・`gitWriteTargets`）、`test/git-named-outputs.test.ts`、`test/git-env-and-runs.test.ts`、`test/git-apply-same-command.test.ts`
