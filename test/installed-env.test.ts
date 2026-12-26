@@ -14,6 +14,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -129,7 +130,7 @@ describe('入れた機械の env でも、テストは通る', () => {
  * 手で回すと通り、フックからだけ 21 件落ちた。**確かめの側が嘘をつくと、
  * 確かめを迂回する癖がつく**（--no-verify を覚える）。
  */
-describe('フックの env でも、テストは通る', () => {
+describe('フックの env でも、テストは通る', onlyWithGit, () => {
   test('**GIT_DIR が立っていても、渡す道のテストは通る**', async () => {
     const got = await runWith('handoff-e2e.test.ts', {
       GIT_DIR: join(installRoot(), '.git'),

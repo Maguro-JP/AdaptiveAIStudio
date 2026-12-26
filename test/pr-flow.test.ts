@@ -6,6 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -204,7 +205,7 @@ describe('owner/repo の取り方', () => {
   });
 });
 
-describe('手元と GitHub を読むところから', () => {
+describe('手元と GitHub を読むところから', onlyWithGit, () => {
   /** origin/main から分かれた作業ブランチに、渡したファイルを 1 コミットで足した仮のリポジトリ。 */
   async function repo(files: string[]): Promise<{ cwd: string; head: string; git: (...a: string[]) => string }> {
     const cwd = await tempDir('aas-pr-flow-');

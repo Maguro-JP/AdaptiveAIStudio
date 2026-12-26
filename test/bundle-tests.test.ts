@@ -9,6 +9,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -102,7 +103,7 @@ describe('回す試験を選ぶ', () => {
   });
 });
 
-describe('main との分かれ目から変えたファイル', () => {
+describe('main との分かれ目から変えたファイル', onlyWithGit, () => {
   test('コミットした分・コミットしていない分・git がまだ持っていない新しいファイルを挙げ、消したファイルと変えていないファイルは挙げない', async () => {
     const r = await repo();
     r.write('test/edited.test.ts', 'b\n');
@@ -123,7 +124,7 @@ describe('main との分かれ目から変えたファイル', () => {
   });
 });
 
-describe('配る形を組む先', () => {
+describe('配る形を組む先', onlyWithGit, () => {
   test('git の clone の中かを見分ける。リポジトリを名指す env を継いでいても、その場所のことを答える', async () => {
     const r = await repo();
     assert.equal(insideRepo(r.cwd, r.env), true);
@@ -163,6 +164,19 @@ describe('配る形に組んで回す', sourceOnly, () => {
     const got = runInBundle(root, ['node-flags.test.ts'], { quiet: true });
     assert.equal(got.status, 0, got.out.slice(-2000));
     assert.match(got.out, /^# pass [1-9]/m, got.out.slice(-2000));
+    assert.match(got.out, /^# fail 0$/m);
+    assert.deepEqual(left(), told(got));
+  });
+
+  test('git の無い機械の見立てでは、git を使う試験が、飛ばす手で飛ぶ（Windows では、見立てを作れないと言う）', { timeout: 300_000 }, () => {
+    const got = runInBundle(root, ['git-timeout.test.ts'], { quiet: true, noGit: true });
+    if (process.platform === 'win32') {
+      assert.match(got.skipped ?? '', /Windows では/);
+      return;
+    }
+    assert.equal(got.status, 0, got.out.slice(-2000));
+    // 見立てが効いていなければ、試験は飛ばずに回る
+    assert.match(got.out, /# SKIP この機械には git が無い/, got.out.slice(-2000));
     assert.match(got.out, /^# fail 0$/m);
     assert.deepEqual(left(), told(got));
   });

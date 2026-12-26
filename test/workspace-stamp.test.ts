@@ -6,6 +6,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, mkdir, appendFile, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
@@ -31,7 +32,7 @@ async function repo(): Promise<string> {
   return root;
 }
 
-describe('作業場の記録', () => {
+describe('作業場の記録', onlyWithGit, () => {
   test('作業場がリポジトリの下のフォルダでも、もともと変わっていたファイルへの追記を見逃さない', async () => {
     const root = await repo();
     const ws = join(root, 'pkg');

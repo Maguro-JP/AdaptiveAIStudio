@@ -5,6 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { runWithin, runGit } from '../src/agent/git.ts';
 import { tempDir } from './tmp.ts';
 
@@ -22,7 +23,7 @@ test('資格情報を訊かせない合図を渡す', async () => {
   assert.equal(r.out, '0');
 });
 
-test('git そのものは今までどおり答える（対）', async () => {
+test('git そのものは今までどおり答える（対）', onlyWithGit, async () => {
   const r = await runGit(['--version'], await tempDir('aas-git-version-'));
   assert.equal(r.code, 0);
   assert.match(r.out, /git version/);

@@ -7,6 +7,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
 import { sameAsMain, SKIP_EXIT } from '../scripts/same-as-main.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -78,7 +79,7 @@ describe('押す先に今在るコミットと同じツリーなら飛ばす', (
   });
 });
 
-describe('フックから起こしたとき', () => {
+describe('フックから起こしたとき', onlyWithGit, () => {
   const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'same-as-main.mjs');
   /** origin/main を自分で置いた仮のリポジトリ。走らせる場所の clone に頼らない */
   async function repo(): Promise<{ cwd: string; head: string }> {

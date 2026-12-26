@@ -10,6 +10,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { mkdir, writeFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -48,14 +49,14 @@ describe('push の手前のフック', () => {
     assert.match(other.text, /elsewhere/, '前の値を言わずに上書きしている');
   });
 
-  test('本物の clone に入る。二度目は触らない', async () => {
+  test('本物の clone に入る。二度目は触らない', onlyWithGit, async () => {
     const root = await clone();
     assert.equal((installHooks(root) as { action: string }).action, 'set');
     assert.equal(git(root, process.env, 'config', '--local', 'core.hooksPath'), HOOKS_PATH, '入っていない');
     assert.equal((installHooks(root) as { action: string }).action, 'kept');
   });
 
-  test('git がフックへ渡す env（GIT_DIR）を持ち込まない。別の repository に書かない', async () => {
+  test('git がフックへ渡す env（GIT_DIR）を持ち込まない。別の repository に書かない', onlyWithGit, async () => {
     const root = await clone();
     const other = await clone();
     const saved = process.env.GIT_DIR;

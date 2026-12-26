@@ -11,6 +11,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -29,7 +30,7 @@ async function committed(root: string): Promise<void> {
   git(root, '-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '-m', 'init');
 }
 
-describe('作業場の記録', () => {
+describe('作業場の記録', onlyWithGit, () => {
   test('**中の別のリポジトリのファイルを書き換えたら、変わったと読む**', async () => {
     const home = await tempDir('aas-stamp-nested-');
     const root = join(home, 'repo');

@@ -9,6 +9,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, readFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
@@ -49,7 +50,7 @@ describe('.env を読めないとき', () => {
   });
 });
 
-describe('git から前の中身を取れないとき', () => {
+describe('git から前の中身を取れないとき', onlyWithGit, () => {
   test('git が落ちたら「無い」ではなく「取れない」と言う。HEAD に無いだけなら「無い」', async () => {
     const root = join(await tempDir('aas-unreadable-head-'), 'repo');
     await mkdir(root, { recursive: true });
@@ -94,7 +95,7 @@ describe('git から前の中身を取れないとき', () => {
   });
 });
 
-describe('外のツールの前に、変わっていたファイルを stat できないとき', () => {
+describe('外のツールの前に、変わっていたファイルを stat できないとき', onlyWithGit, () => {
   test('「前は無い」と記録せず、記録できなかった道にする', async () => {
     const root = join(await tempDir('aas-unreadable-outside-'), 'repo');
     await mkdir(root, { recursive: true });

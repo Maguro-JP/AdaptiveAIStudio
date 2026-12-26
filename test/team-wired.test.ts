@@ -11,6 +11,7 @@
  */
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { onlyWithGit } from './git-here.ts';
 import { writeFile, readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
@@ -175,7 +176,7 @@ async function repo(files: Record<string, string>): Promise<string> {
 }
 
 describe('team は、run_command が変えた分も戻り先に載せる', () => {
-  test('**書くツールを通らない書き換え（run_command）も、終わりの前後比べで戻せる**', async () => {
+  test('**書くツールを通らない書き換え（run_command）も、終わりの前後比べで戻せる**', onlyWithGit, async () => {
     const root = await repo({ 'a.txt': 'もと\n' });
     const wired = await wireTeam(DEFAULT_CONFIG, root);
     // run_command で書き換える（書くツールを通らないので、書く手前の記録は取られない）。
@@ -190,7 +191,7 @@ describe('team は、run_command が変えた分も戻り先に載せる', () =>
     assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'もと\n');
   });
 
-  test('run_command の後に書くツールで書いても、依頼の前の姿へ戻す（途中の姿に戻さない）', async () => {
+  test('run_command の後に書くツールで書いても、依頼の前の姿へ戻す（途中の姿に戻さない）', onlyWithGit, async () => {
     const root = await repo({ 'a.txt': 'もと\n' });
     const wired = await wireTeam(DEFAULT_CONFIG, root);
     await writeFile(join(root, 'a.txt'), '途中\n');
@@ -204,7 +205,7 @@ describe('team は、run_command が変えた分も戻り先に載せる', () =>
     assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'もと\n', '途中の姿に戻した');
   });
 
-  test('**始めから変わっていて前の中身を記録できなかった道は、途中の姿に戻さず「戻せない」と返す**', async () => {
+  test('**始めから変わっていて前の中身を記録できなかった道は、途中の姿に戻さず「戻せない」と返す**', onlyWithGit, async () => {
     const root = await repo({ 'big.txt': 'もと\n' });
     // 始めの時点で変わっていて、記録の上限（ここでは 16 バイト）より大きい。中身は固定する。
     await writeFile(join(root, 'big.txt'), 'x'.repeat(100));
@@ -219,7 +220,7 @@ describe('team は、run_command が変えた分も戻り先に載せる', () =>
     assert.ok(!point?.paths.includes('big.txt'), `途中の姿を戻り先に残した: ${JSON.stringify(point)}`);
   });
 
-  test('前後比べそのものが落ちたら、run_command の分は戻せないと返す（書くツールの分は閉じる）', async () => {
+  test('前後比べそのものが落ちたら、run_command の分は戻せないと返す（書くツールの分は閉じる）', onlyWithGit, async () => {
     const root = await repo({ 'a.txt': 'もと\n' });
     const wired = await wireTeam(DEFAULT_CONFIG, root);
     const tools = wired.toolsFor(item('t1'));
@@ -253,7 +254,7 @@ describe('team は、run_command が変えた分も戻り先に載せる', () =>
     }
   });
 
-  test('何も変えなければ、戻り先は作らない（対）', async () => {
+  test('何も変えなければ、戻り先は作らない（対）', onlyWithGit, async () => {
     const root = await repo({ 'a.txt': 'もと\n' });
     const wired = await wireTeam(DEFAULT_CONFIG, root);
     const { point } = await wired.finish();
