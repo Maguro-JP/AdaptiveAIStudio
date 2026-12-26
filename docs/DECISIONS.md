@@ -199,6 +199,7 @@
 - 変えた試験は、push の手前で、配る形の中でも回す。配る形は、リポジトリの外に組む
 - 試験の出し方は、走らせ役が TAP に決める（Node の版の既定に任せない）
 - git を使う試験は、git の無い機械では飛ばす。push の手前の確かめは、その見立てでも回す
+- 試験には、本物の ProgramData を渡さない（走らせ役が、回ごとの場所へ向ける）
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14917,3 +14918,15 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 見立ての限界: 答えない git（終了コード 127）は、起こせない（本当に無い）のとは少し違う。本当に無い PATH での全部の回は、手で回した（`node scripts/bundle-tests.mjs --all --no-git` は、見立ての方で全部を回す）
 - 触る場所: `test/git-here.ts`、`scripts/bundle-tests.mjs`（`deafGit`・`--no-git`）、手を付けた試験の頭
 - 確かめていないこと: git の入っていない Windows の実機（自律の回での決定。利用者は言っていない）
+
+## 2026-12-26 試験には、本物の ProgramData を渡さない（走らせ役が、回ごとの場所へ向ける）
+
+- 決めたこと（帳簿の B-104）: 試験の走らせ役（`scripts/run-tests.mjs`）は、試験に渡す env から ProgramData を外す（綴りの大文字と小文字に関わらず）。Windows では、回ごとの一時の場所の下の `ProgramData` を立て直す。ほかの OS では、外すだけにする
+- 理由: 根に全角が混ざると、製品は、モデルだけを `%ProgramData%\AdaptiveAIStudio\models` へ逃がす（`src/core/home.ts` の `asciiModelsDir`）。利用者の名前が全角の機械では、一時の場所も全角なので、試験が作る仮の根がみな全角になり、試験の中の既定のモデルの保存先が、使っている人の本物の保存先になる。自己診断（selftest）は、配る形の中の全部の試験を回すので、`test/placement-history.test.ts` の起こす片付け（`clean --yes`）が、そこの 1 時間より古い取りかけ（`.gguf.part` と `.part.tag`）を消し、`test/doctor-inproc.test.ts` が、そこへ見本のファイル（`page.gguf`）を書いた
+- 見つけ方: 配る形を、利用者の名前が全角の Windows に見立てた環境（一時の場所は全角、ProgramData は半角の別の場所）に置いて、全部の試験を回し、見立ての ProgramData の下の、前と後を比べた
+- 確かめ: 再現の試験（`test/run-tests-scratch.test.ts`。走らせ役と同じ手で作った env で、本物の片付けを `--yes` で起こす）は、直す前は、見立ての下の取りかけが消えて落ち、直したあとは通る。最初の再現の手順（全部の試験）でも、直したあとは、見立ての下が変わらない
+- 選ばなかった案: 製品の側で、試験の中（`AAS_TESTING=1`）では逃がさない（逃がす決まりそのものを、試験で確かめられなくなる）。試験の 1 本ずつに、保存先を名指しさせる（次に書いた試験で戻る。走らせ役の側で外すのが、`AAS_HOME` や `LLM_HOME` と同じ形）
+- 変わること: Windows で回す試験から見える ProgramData が、本物でなく、回ごとの一時の場所の下になる
+- 版: 0.14.2（修正版）
+- 触る場所: `scripts/run-tests.mjs`（`hideProgramData`）、`test/run-tests-scratch.test.ts`
+- 確かめていないこと: Windows の実機（Linux の上の見立てで確かめた）。走らせ役を通さずに `node --test` を直に起こす回は、守らない。出ている版（v0.14.1 まで）の自己診断には、この不具合が在る（自律の回での決定。利用者は言っていない）
