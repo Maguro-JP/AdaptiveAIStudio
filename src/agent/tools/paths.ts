@@ -145,5 +145,14 @@ export async function landing(base: string, path: string, follow: boolean): Prom
   };
   // Windows は、開く前に `..` を綴りの上で畳む
   const whole = sep === '/' ? (isAbsolute(path) ? path : `${base}/${path}`) : resolve(base, path) + (/[\\/]$/.test(path) ? sep : '');
+  // 最後の名前まで辿る形で、道の全部が在るなら、1 回で実体に直す（区切りごとに辿っても、同じ場所に着く）。
+  // 区切りごとに訊くと、深い所のフォルダが数千個在るときに、判定が秒の単位になる（帳簿の B-064）
+  if (follow) {
+    try {
+      return await realpath(whole);
+    } catch {
+      // 無い名前・行き先の無いリンク・回っているリンク・見られない所の入った道。下で、区切りごとに辿って決める
+    }
+  }
   return walk(parse(whole).root, parts(whole), follow);
 }

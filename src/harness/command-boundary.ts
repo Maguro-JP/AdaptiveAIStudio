@@ -871,6 +871,8 @@ class Walk {
 
     let root = near;
     let folders: string[] | { unread: string } = [];
+    /** 中に package.json の名前が 1 つも無かったフォルダ（探すときに、中を読んで分かった物） */
+    const bare = new Set<string>();
     let listed = false;
     // 渡された命令を走らせる場所を選べなければ、在るパッケージの全部で走ると見る
     let every = false;
@@ -882,7 +884,7 @@ class Walk {
       if ('unread' in patterns && !every) { this.unreadable(patterns, dir, via); break; }
       const wanted = 'unread' in patterns ? ['**'] : patterns;
       const pkg = await this.packageAt(dir, call, via);
-      folders = await workspaceFolders(dir, wanted, call.tool);
+      folders = await workspaceFolders(dir, wanted, call.tool, bare);
       if (!Array.isArray(folders)) break;
       listed = !near || near.dir === dir || folders.includes(near.dir);
       if (listed) root = pkg ?? { dir, name: undefined, scripts: {}, deps: [], workspaces: wanted };
@@ -890,11 +892,16 @@ class Walk {
       break;
     }
     // bun は、命令が走るフォルダから下だけを見る
-    if (Array.isArray(folders) && !listed && call.loose) folders = await workspaceFolders(call.tool === 'bun' ? start : near?.dir ?? start, ['**']);
+    if (Array.isArray(folders) && !listed && call.loose) folders = await workspaceFolders(call.tool === 'bun' ? start : near?.dir ?? start, ['**'], '', bare);
     if (!Array.isArray(folders)) { this.giveUp(folders.unread, { via, name: '', dir: '', body: '', ...this.reading }); return []; }
     root ??= { dir: start, name: undefined, scripts: {}, deps: [], workspaces: undefined };
+    // 同じ命令の前の方が、package.json を書いたフォルダ。今は中に無くても、走るときには在る
+    const written = new Set<string>();
+    for (const path of this.touched) if (MANIFEST.test(basename(path))) written.add(await landing(dirname(path), '.', true) ?? dirname(path));
     const members: Package[] = [];
     for (const dir of folders) {
+      // 中に package.json の名前が無いフォルダは、パッケージではない。1 つずつ読みに行かない（数千個で、判定が秒の単位になる。帳簿の B-064）
+      if (bare.has(dir) && !written.has(dir) && !this.replaced.has(dir) && !this.added.has(dir)) continue;
       const pkg = await this.packageAt(dir, call, via);
       if (pkg && pkg.dir !== root.dir) members.push(pkg);
     }

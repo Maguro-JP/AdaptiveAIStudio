@@ -432,6 +432,7 @@ npm run typecheck
 
 ```
 npm run shot          # docs/images/main-screen.png を撮り直す
+npm run shot:phone    # docs/images/phone-chat.png と phone-requests.png を撮り直す
 ```
 
 画面を変えたら撮り直します。古い画像は、直したはずの所を古いまま見せるためです。
@@ -615,6 +616,7 @@ playwright-core と Chromium が要ります（配る物には入りません）
 | [`session-watch`](.claude/skills/session-watch/SKILL.md) | セッションの見張り |
 | [`shared-models`](.claude/skills/shared-models/SKILL.md) | 模型は C:\LLM で共有する |
 | [`skill-audit`](.claude/skills/skill-audit/SKILL.md) | Skill Audit |
+| [`skill-master`](.claude/skills/skill-master/SKILL.md) | スキルを知って、呼んで、忘れない |
 | [`skill-request`](.claude/skills/skill-request/SKILL.md) | スキルの要請 |
 | [`skill-sync`](.claude/skills/skill-sync/SKILL.md) | Skill Sync |
 | [`skill-upkeep`](.claude/skills/skill-upkeep/SKILL.md) | スキルの手入れ |

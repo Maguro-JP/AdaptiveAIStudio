@@ -133,6 +133,8 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
 - 作業場の並び（workspaces・pnpm-workspace.yaml の packages）は、ツールと同じに「並び + /package.json」で照らす（`docs/**` は、docs そのものも選ぶ）。
   並びに当たるフォルダがリンクなら、辿って読む。除外（`!型`）は、ツールが確かに外す形だけを使う（yarn は除外を読まない。bun は、道で書いたフォルダを
   外さない。名前の途中の `**` と、`.` で始まる名前のフォルダは外さない）。並びに書いていなくても、bun の `run --filter` と pnpm の `-r` は、下のフォルダを見る
+- 並びに当たるフォルダでも、中に package.json の名前（pnpm の package.json5・package.yaml も。名前の大小は区別しない）が 1 つも無い物は、パッケージでは
+  ないので、1 つずつ読みに行かない（フォルダが数千個の作業場で、判定を秒の単位にしないため）。同じ命令が、そこに package.json を書くときは、読みに行く
 - 同じフォルダに package.json・package.json5・package.yaml のうち 2 つが在ると、pnpm は、`-r`・`--filter`・install では、1 つを読む時と違う方の scripts を
   走らせる。どちらかを決めずに、訳を言って止める（`cd p/a && pnpm run x` のように 1 つを読む形は、package.json を読む）
 - 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む。
