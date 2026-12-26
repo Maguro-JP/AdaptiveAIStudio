@@ -132,6 +132,39 @@ describe('片方で書いて、もう片方で受け取る', () => {
     assert.deepEqual(await readdir(tmp), [], '一時的な index のフォルダが残った');
   });
 
+  test('**署名を付ける設定（commit.gpgsign）の所では、渡すコミットにも署名を求める。付けられなければ、送らずに止まる**', onlyWithGit, async () => {
+    // `git commit` は設定を読むが、`git commit-tree` は読まない。読まずに作ると、署名の無いコミットを送ってしまう。
+    // 署名そのものは git の仕事なので、署名を求めたことを、署名のプログラムを無い物に向けた所で止まることで見る
+    const { origin, cloud } = await twoMachines();
+    await writeFile(join(cloud, 'z.txt'), 'z\n', 'utf8');
+    const wip = (): string => spawnSync('git', ['for-each-ref', 'refs/heads/wip'], { cwd: origin, encoding: 'utf8', env: withoutGitEnv() }).stdout.trim();
+    git(['config', 'gpg.format', 'openpgp'], cloud);
+    git(['config', 'gpg.program', join(cloud, '..', 'no-such-signer')], cloud);
+
+    git(['config', 'commit.gpgsign', 'true'], cloud);
+    const tmp = await tempDir('aas-handoff-tmp-');
+    const stopped = run(cloud, 'cloud', [], tmp);
+    assert.equal(stopped.code, 1, stopped.out);
+    assert.match(stopped.out, /渡すコミットに署名を付けられませんでした[^]*何も送っていません/);
+    assert.doesNotMatch(stopped.out, /Command failed|node:internal/, 'Node のスタックを見せている');
+    assert.equal(wip(), '', '署名の無いコミットを送った');
+    assert.deepEqual(await readdir(tmp), [], '止まったときに、一時的な index のフォルダが残った');
+
+    // 真偽として読めない値では、git commit と同じく止まる
+    git(['config', 'commit.gpgsign', 'maybe'], cloud);
+    const unreadable = run(cloud, 'cloud', [], tmp);
+    assert.equal(unreadable.code, 1, unreadable.out);
+    assert.match(unreadable.out, /commit\.gpgsign を読めませんでした[^]*何も送っていません/);
+    assert.equal(wip(), '');
+    assert.deepEqual(await readdir(tmp), []);
+
+    // 署名を付けない設定なら、署名を求めずに送る
+    git(['config', 'commit.gpgsign', 'false'], cloud);
+    const sent = run(cloud, 'cloud', [], tmp);
+    assert.equal(sent.code, 0, sent.out);
+    assert.match(wip(), /refs\/heads\/wip\/cloud/);
+  });
+
   test('**ブランチの名前を、二重にしない**', onlyWithGit, async () => {
     // `wip/wip/cloud` になっていた。取り込みがその名前で落ちる。
     const { cloud, local } = await twoMachines();
