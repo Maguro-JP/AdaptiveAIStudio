@@ -60,13 +60,17 @@ describe('命令を通した、作業場の外への書き込み（帳簿の B-0
     await each('sh', await workspace(), false, [
       'python3 -c "print(\\"<b></b>\\")"', 'node -e "require(\'fs\').writeFileSync(\'in.html\', \\"<ul><li>a</li></ul>\\")"',
       'git commit --allow-empty -qm "rename \\"a -> /b\\""', 'node -e "console.log(\\"a > /b\\")"',
-      'echo "it\'s a -> /b"', 'echo \'say "x > /y"\'', 'echo "a > ../b"', 'echo a \\> /b', '[ "$a" \\> "$b" ]', '[[ "$a" > "/b" ]] && echo y',
-      'if [[ a > /b ]]; then echo y; fi', 'echo $(( 3 > /2 ))',
+      'echo "it\'s a -> /b"', 'echo \'say "x > /y"\'', 'echo "a > ../b"', 'echo a \\> /b', '[ "$a" \\> "$b" ]', '[[ "$a" > "$b" ]] && echo y',
+      'if [[ a > b ]]; then echo y; fi', '[[ a < /b ]]', 'echo $(( 3 > /2 ))',
       'awk \'$1 > 5 {print}\' data.txt', 'jq \'.a > 1\' x.json', 'sed -n \'s/<[^>]*>//gp\' in.html', 'grep -r "a>b" src',
       'git log --format="%h -> /x %s"', 'git commit -m "a -> /b (../c)"', 'git commit -m \'"a" > "/b"\'',
       'echo x # > /etc/passwd', 'tee <<< "> /b"',
       "cat > in.md <<'EOF'\n> /etc/hosts を書き換える\na -> ../b\nEOF", 'cat <<-EOF > in.md\n\t> /etc/hosts\n\tEOF\necho y',
     ]);
+    // `[[ a > /b ]]` は、bash では比べ方で、dash（Debian・Ubuntu の /bin/sh）では、/b へのリダイレクトになる（`[[` は、ただの命令の名前）。
+    // 書かれる方に倒して、止める（比べ方としか読まずに、通す物としていた。本物の dash で、ファイルが出来るのを見た。帳簿の B-050）
+    await each('sh', await workspace(), true, ['[[ "$a" > "/b" ]] && echo y', 'if [[ a > /b ]]; then echo y; fi', '[[ a >/b ]]']);
+    assert.equal(await outsideWriteTarget('[[ a > /b ]]', await workspace(), 'sh'), '/b');
   });
 
   test('sh: 中への書き込み・捨てる先・向け先・読むだけの命令は止めない', async () => {
@@ -459,7 +463,8 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     const pnpm = 'preinstall / install / postinstall / prepare / postprepare';
     const rebuilt = 'preinstall / install / postinstall';
     await ran(root, {
-      'npm install ./': npm, 'npm rebuild': rebuilt, 'npm rebuild left-pad': '', 'npm link': 'preinstall / prepare / install / postinstall', 'npm install left-pad': 'dependencies',
+      // 自分を指して入れる形も、node_modules の中が変われば、dependencies の scripts が走る（帳簿の B-092）
+      'npm install ./': `dependencies / ${npm}`, 'npm rebuild': rebuilt, 'npm rebuild left-pad': '', 'npm link': 'preinstall / prepare / install / postinstall', 'npm install left-pad': 'dependencies',
       'npm uninstall left-pad': 'dependencies', 'npm install left-pad --dry-run': '', 'npm install left-pad --ignore-scripts': '', 'npm audit': '',
       'npm pack ./': 'prepack / prepare / postpack', 'npm publish ./ --dry-run': 'prepublishOnly / prepack / prepare / postpack', 'npm pack --ignore-scripts=false': 'prepack / prepare / postpack',
       'pnpm rebuild': 'preinstall / install / postinstall / prepublish / prepare', 'pnpm prune': pnpm, 'pnpm update --offline': pnpm, 'pnpm dedupe --offline': pnpm, 'pnpm install --offline': pnpm,
@@ -570,9 +575,11 @@ describe('package.json の scripts を通した書き込み（帳簿の B-034）
     await writeFile(join(real, 'packages', 'b', 'package.json'), JSON.stringify({ name: 'b', scripts: echoes('x', 'b:') }));
     await scripts(real, echoes('x preinstall install postinstall prepublish prepare postprepare dependencies'));
     await ran(root, {
-      'npm install ./': 'preinstall / install / postinstall / prepublish / prepare / postprepare',
+      // 同じ場所と読めなければ、prepublish と postprepare は走らない（フォルダを指して入れた物の scripts になる）
+      'npm install ./': 'dependencies / preinstall / install / postinstall / prepublish / prepare / postprepare',
       'pnpm --filter ./packages/b x': 'b:x',
     });
+    assert.equal((await scriptRuns('npm install ./', root)).some((r) => r.name === 'postprepare'), true, '`./` を、作業場の根と同じ場所と読めていない');
   });
 
   test('同じ命令の前の方で書き換えた package.json を読む', async () => {

@@ -189,6 +189,9 @@
 - 同じ命令の中で作ったリンクは、後ろの書き込みを、リンクの先でも照らす
 - フォルダに無い名前は、辿らずに、その名前のまま読む
 - 決まりに命令を訊く試験は、殻を名指す
+- npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
+- ループは場所が変わらなくなるまで読み直し、波括弧は広げて照らす
+- 守っているファイルの入ったフォルダごとの操作と、確かめられない形は、止める
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14797,3 +14800,32 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: 試験のときだけ、OS の殻の決め方を環境変数で替える（製品のコードに、読み方を替える入口が増える。入れた環境で、決まりが命令を違う殻で読む）。前から在る試験を全部書き直す（数が多い。増やさない形にして、触るときに直す）
 - 確かめていないこと: Windows の実機での cmd.exe の動き（`set` の値の終わりの空白、`mklink` の権限）。読み方は、cmd.exe の文書と、名指した試験で確かめた（自律の回での決定。利用者は言っていない）
 - 触る場所: `test/shell-named.test.ts`（`KNOWN`）、`src/harness/command-boundary.ts`（`simple` の `set`・`linked` の `mklink`）、`src/harness/command-writes.ts`（`mklinkCall`・`RENAMES`）
+
+## 2026-12-26 npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
+
+- 決めたこと: 守りは、npm が node_modules を組み直す命令（install・ci・uninstall・update・dedupe・prune・link・`audit fix`・`init -w`）を、predependencies・dependencies・postdependencies を走らせる物として読む（帳簿の B-092）。`--ignore-scripts`・`--dry-run`・`--package-lock-only`・`-g` のときだけ、走らないと読む。`npm explore 包み -- 命令` は、渡した命令を、node_modules/包み で走る物として読む（帳簿の B-093）
+- 理由: 今までは、依存も workspaces も書いていない package.json なら走らないと読んでいた。本物の npm 10.9.9 は、node_modules の中が変われば走らせる（arborist の reify.js。組み直した差分が空でないとき）。依存を書いていなくても、node_modules に余計な物（包み、package.json の無いフォルダ、ただのファイル）が在るときの install・prune・update・dedupe、作業場のほかのパッケージを繋ぐ `npm init -w`、依存に無い包みを lock が挙げているときの `npm ci` で走った。scripts.dependencies に `echo BAD=1 > .env` を書いて `npm prune` を渡すと、どの決まりも止めなかった
+- 帳簿の B-044（消す物が無くて scripts を走らせないときも、`npm uninstall` と `bun remove` を止める）は、直さない物にした: 走るかどうかは、判定の時の node_modules・lock・package.json の中身で決まり、同じ命令の前の方（`mkdir node_modules/x`・`npm install ./sub --no-save --ignore-scripts`・`bun add ./sub --ignore-scripts`）で変えられる。走らないと読める条件を足すと、その条件を同じ命令の中で崩す形が読み落としになる。止めすぎになるのは、本文が守っているファイルか作業場の外に書く scripts を持っていて、しかも消す物の無い命令（何もしない命令）を渡したときだけで、作業は止まらない。bun は、依存の欄が 1 つも無いときだけ何も走らせず、ほかの依存が在れば、名指した物が無くても入れ直して走らせる（bun 1.4.4 で見た）
+- 選ばなかった案: node_modules の中身を判定の時に読んで、変わらないと分かるときだけ通す（同じ命令の前の方で作れる。lock が挙げていれば入る。読む物が増えるほど、崩し方も増える）
+- 読まない物（文書に書いた）: 殻でない物に本文を渡す `--script-shell`、命令を書かない `npm explore`、包みのツールそのものが書く先（今いるフォルダ、pack の行き先、`--cache`・`--logs-dir`、`-g --prefix`）。作業場の外へ移ってから入れる形（`cd .. && npm install`）は、今は通る。読むようにするかは、次の開発の候補（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/package-calls.ts`（`npmCalls` の `changes`・`installs`・`init`・`explore`）、`src/harness/command-boundary.ts`（`packageScripts`・`npmRoots`）、`test/npm-reify-and-explore.test.ts`
+
+## 2026-12-26 ループは場所が変わらなくなるまで読み直し、波括弧は広げて照らす
+
+- 決めたこと（帳簿の B-045）: 守りが命令を読むとき、(1) ループの本体は、次の回が前と違う場所で始まるなら、読み直す。回る数が書いてあれば（`for i in a b` の 2）その数まで、分からなければ 8 回まで。(2) bash の波括弧の並び（`{a,../q}`）は、広げた名前でも照らす。(3) フォルダを作らない git のサブコマンド（status・log・diff・add・commit・fetch など）の後ろの、無いフォルダへの `cd` は、失敗する物として読む。(4) cmd の `if "%1"=="" 命令` は、右が空の文字列の比べ方として読む
+- 理由: どれも、外へ書けるのに通っていた。本物の sh と bash で、`git status; cd none; echo x > ../o` と `for i in 1 2; do touch q; cd ..; done` が、作業場の外に書くのを見た。`touch {a,../q}` は、dash では広がらず、bash では外に q を作った（/bin/sh が bash の機械と、scripts の本文を bash で走らせる形で起きる）
+- 止めすぎになる形: 引用符の中の波括弧（`touch "{a,../q}"`。殻の読み手は、引用符の中かどうかを、語に残さない）、リダイレクトの先の波括弧（bash は、あいまいなリダイレクトとして断る）、回る数の分からないループが、上のフォルダへ 1 つずつ上がる形。どれも、外を指す名前を書いた命令なので、止める側に倒した
+- 選ばなかった案: ループを 2 回だけ読む（深い所から始めて、3 回目で外へ出る形を読み落とす）。無いフォルダへの `cd` を、どの命令の後ろでも失敗する物として読む（フォルダを作る命令（`npm run build; cd dist; cp ../a .`）の後ろで止めすぎになる。前からの決まりのまま、作らないと分かる命令だけを足した）
+- 確かめていないこと: Windows の実機の cmd.exe での `if "%1"==""`（cmd の読み方を名指した試験で確かめた）、zsh と ksh の波括弧（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/command-boundary.ts`（`node` の loop・`braced`・`GIT_MAKES_NO_FOLDER`・`MAX_LOOP_PASSES`）、`src/harness/shell-words.ts`（for の `times`・cmd の `branch`）、`test/command-unread-forms.test.ts`
+
+## 2026-12-26 守っているファイルの入ったフォルダごとの操作と、確かめられない形は、止める
+
+- 決めたこと（帳簿の B-050）: 守っているファイルの決まりは、(1) 守っているファイルの入ったフォルダごと、消す・名前を変える命令（`rm -r keys`・`mv keys k2`・`rmdir`・`git rm -r`・cmd の `ren`・`rd`）を、中のファイルを数えて止める。(2) dash の `[[ a > .env ]]` を、リダイレクトとしても読む。(3) bash の `$'\x2eenv'` の逃がしを戻す。(4) `cmd /c "命令"` の中を読む。(5) awk の文字列の中の `;` で、式を切らない。(6) `cp -rT`・`$PWD`・まだ無いフォルダへ移ってから写す形を読む。(7) git の道の魔法（`:(top)x` など）と、同じ命令の前の方で書き換えた package.json の scripts は、確かめられないので止める。(8) 書いた本文を、ほかの名前に写してから走らせる形は、本文も読む
+- 理由: どれも、守っているファイルが変わるのに通っていた。本物の dash・bash・awk・cp・git で、.env が空になる・書き換わる・消える・戻るのを見た
+- フォルダごとの操作の線引き: 依存の包みの入る node_modules の中は、数えない（中の包みが持つ lock や証明書の見本で、`rm -rf node_modules` が止まるのを避ける）。中の物が 10 万を超えるフォルダと、読めないフォルダは、確かめられないので止める。ビルドの出力に .env の写しが在れば、`rm -rf dist` も止まる（守る型に当たるファイルを消す命令なので、型のとおりに止める。困るときは、利用者が型を変える）
+- 直さない物: `git config 名前 値` が .git/config を書く形（帳簿の B-050 の 1 つ）。git が .git の中の自分の持ち物を書くのは、`git add` や `git commit` と同じ普通の動きで、止めると git の命令が使えない。危ない設定の鍵（hooksPath・alias・sshCommand・editor・pager・fsmonitor）は、dangerous-commands が止めるのを確かめた
+- 止めすぎになる形: 1 つの命令で package.json を書いてから入れる形（`cat > package.json <<E … E` のあとの `npm install`）。書いたあとの scripts を読み切れないので、2 つの命令に分けてもらう（断る文に書いた）。`[[ "$a" > "/b" ]]` のような、bash の比べ方の右に、外の道や守っている名前を書いた形（dash では、そこへ書く）
+- 選ばなかった案: フォルダごとの操作で、名前が変わっても守る型に当たり続けるファイルは見逃す（道で書いた型（`secrets/**`）は、フォルダの名前を変えると外れる。`mv .env x` も、今は止めている）。ヒアドキュメントで書いた package.json の中身を読んで、scripts を取り出す（`sed -i` や `tee` で書いた物は読めず、読める形と読めない形が混ざる）
+- 確かめていないこと: Windows の実機の cmd.exe（`cmd /c`・`ren`・`rd /s`）、PowerShell の `-Command`（読まない）、zsh の `$'…'`（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/command-boundary.ts`（`filesIn`・`collect`・`placed`・`rewrote`・`whole`）、`src/harness/command-writes.ts`（`gone`・awk・cp の `laid`・git の道の魔法）、`src/harness/shell-words.ts`（`ansiC`・`[[`）、`src/harness/builtin-rules.ts`（`inside`・`crowded`）、`test/protected-unread-forms.test.ts`

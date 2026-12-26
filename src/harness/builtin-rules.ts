@@ -105,7 +105,7 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
       if (call.name === 'run_command') {
         if (patterns.length === 0) return allow;
         const { writes, scripts } = await (await boundary()).commandWrites(argString(call, 'command') ?? '', ctx.root, shell);
-        for (const { path, kind, place, same, link, script } of writes) {
+        for (const { path, kind, place, same, link, script, inside, crowded } of writes) {
           // どのファイルを書き換えるか読めない形（`git stash pop`・`git am`・中身を読めないパッチの `git apply`）は、確かめられないので断る側に倒す
           if (path === UNKNOWN_WRITE) {
             return deny(`${script ? `${ranBy(script)}書き換える先の読めない git の命令を使います。` : ''}`
@@ -115,6 +115,12 @@ export function protectedPaths(given: string[], { shell, ...opts }: { nocase?: b
           }
           // 書いてある綴りと、実際に書かれる場所（`cd` で移った先から読んで、リンクを辿った先）の両方で照らす。
           // フォルダへ写す形（`cp x .git/`・`cp -r x .git`）は、その中に書くものとして照らす（`.git/**` はフォルダの名前そのものに当たらない）
+          // 守っているファイルの入ったフォルダごと、消す・名前を変える形（`rm -r keys`・`mv keys k2`）は、中のファイルを変える（帳簿の B-050）
+          for (const file of inside ?? []) {
+            const held = patterns.find((p) => minimatch(name(file), p, opts));
+            if (held) return deny(`${script ? ranBy(script) : ''}守っているファイル（${file}。${held}）の入ったフォルダを、消すか、名前を変える命令です: ${place ?? path}。命令を通しても書き換えられません。`);
+          }
+          if (crowded) return deny(`${script ? ranBy(script) : ''}消すか、名前を変えるフォルダ（${place ?? path}）の中の物が多すぎて、守っているファイルが無いかを、確かめられません。中のフォルダを分けて指してください。`);
           const into = (p: string): string => (kind === 'into' ? `${p.replace(/[\\/]+$/, '')}/_` : p);
           const said = into(path);
           const at = place === undefined || place === normalize(ctx.root, path) ? undefined : into(place);

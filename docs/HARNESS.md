@@ -66,8 +66,27 @@
 読み、リンクを辿って実際に書かれる場所で見る。`&&`・`||`・`if` は殻と同じに進み、失敗した `cd` は移ったことにしない。成否の分からない命令は成功と見て、
 `grep` のように調べる命令は、成功と失敗のどちらで外へ書いても止める。ほかの命令の引数（`curl -o`・`tar -C`・`node -e`）と、`$HOME` のほかの変数は読まない。
 同じ命令の中で作ったリンク（`ln -s ../out l && echo x > l/f`。ハードリンクと、リンクの名前を変える・リンクのまま写す形、cmd の `mklink /J l ..\out & echo x > l\f` も）は、後ろの書き込みを、リンクの先でも照らす
-（フォルダごと動かした中のリンクは読まない）。`"$(…)"` の中の命令は、その場で走るので、引用符の外と同じに読む。実行の前の承認で見る。フォルダを作らない命令の後ろの、無いフォルダへの `cd`、ループの 2 回目からの移動、
-dash の `(( ))` の中、bash の波括弧の展開（`touch {a,../q}`）も、まだ読まない（帳簿の B-045）。
+（フォルダごと動かした中のリンクは読まない）。`"$(…)"` の中の命令は、その場で走るので、引用符の外と同じに読む。実行の前の承認で見る。
+フォルダを作らない命令（`ls`・`git status` のような、読むだけの git のサブコマンドも）の後ろの、無いフォルダへの `cd` は、失敗する物として読む
+（`git status; cd none; echo x > ../o` は、元の場所から外へ書く）。ほかの命令（`npm test`・`git checkout`）の後ろでは、その命令が作ったものと見る。
+ループの本体が場所を変えるなら（`for i in 1 2; do touch q; cd ..; done`）、2 回目からは、変わった場所で読む（回る数が書いてあれば、その数まで。
+分からなければ、8 回まで）。bash の波括弧の並び（`touch {a,../q}`）は、広げた名前でも照らす（/bin/sh が bash の機械では、広がる。引用符の中の
+波括弧も広げて読むので、その形は止めすぎになる）。cmd の `if "%1"=="" 命令` は、右が空の文字列の比べ方として読む。
+`[[ a > x ]]` は、bash では比べ方で、dash では x へのリダイレクトなので、書き込み先としても読む。bash の `$'\x2eenv'` は、逃がしを戻して読む。
+`$PWD` は、今いる場所の道として読む。`cmd /c "命令"` は、渡した文を、cmd.exe の読み方で読む。
+
+`protected-paths` は、同じ読み方で、守っているファイルに当たる書き込み先を探す。加えて、
+
+- 守っているファイルの入ったフォルダごと、消す・名前を変える形（`rm -r keys`・`mv keys k2`・`git rm -r keys`・cmd の `rd /s keys`）は、中のファイルを数えて止める。
+  依存の包みの入る node_modules の中は、数えない（`rm -rf node_modules` は通す）。中の物が 10 万を超えるフォルダと、読めないフォルダは、確かめられないので、訳を言って止める
+- awk の `print > "名前"` は、文字列の中の `;`・`}`・`>` を、式の区切りと読まない
+- `cp -rT 元 先` は、元の中身を、先にそのまま重ねる物として読む。まだ無いフォルダへ移ってから写す形（`npm test; cd out; cp ../backup/.env .`）は、移った先に置く物として読む
+- git の道の魔法（`:(top)x`・`:/x`・`:(glob)型`・`:!x`）は、どのファイルかを決められないので、書き換える先の分からない命令として止める
+- 同じ命令の前の方で書き換えた package.json（`cat > package.json <<E`・`sed -i`）の scripts は、走るときの中身を確かめられないので、訳を言って止める
+  （`cp e.json package.json`・`npm pkg set scripts.x=…` は、書き換えた後の物を読む）
+- 書いた本文を、ほかの名前に写してから走らせる形（`cat t.md > r; chmod +x r; ./r`）は、本文も命令として読む
+- git が .git の中の自分の持ち物を書く命令（`git add`・`git commit`・`git config 名前 値`）は、止めない。危ない設定の鍵（hooksPath・alias・sshCommand など）は、
+  `dangerous-commands` が止める
 
 `protected-paths` も、同じ読み方で、作業場の中の書き込みも全部読む。道は、書いてある綴りと、実際に書かれる場所の両方で照らす。走らないと分かっている所
 （`false &&` の後ろ・`exit` の後ろ・呼ばれない関数の中）に書いてある書き込みも止める。ヒアドキュメントの本文は、殻のように、渡した文を走らせうる命令が
@@ -116,7 +135,12 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
   外さない。名前の途中の `**` と、`.` で始まる名前のフォルダは外さない）。並びに書いていなくても、bun の `run --filter` と pnpm の `-r` は、下のフォルダを見る
 - 同じフォルダに package.json・package.json5・package.yaml のうち 2 つが在ると、pnpm は、`-r`・`--filter`・install では、1 つを読む時と違う方の scripts を
   走らせる。どちらかを決めずに、訳を言って止める（`cd p/a && pnpm run x` のように 1 つを読む形は、package.json を読む）
-- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む
+- 命令を渡して走らせる形（`npx -c '命令'`・`npm exec npm run x`・`yarn exec 命令`・`sh -c '命令'`・`eval`）は、渡した命令を読む。
+  `npm explore 包み -- 命令` は、npm の根（`--prefix` の先か、package.json か node_modules の在る親）の node_modules/包み で走る物として読む
+  （全体の `-g` は、作業場の外で走る物として読む）
+- npm が node_modules を組み直す命令（install・ci・uninstall・update・dedupe・prune・link・`audit fix`・作業場のパッケージを作る `init -w`）は、
+  predependencies・dependencies・postdependencies を走らせる物として読む。npm は、node_modules の中が変わったときだけ走らせるが、変わるかどうかは、
+  判定の時の node_modules と lock の中身で決まり、同じ命令の前の方でも変えられる。`--ignore-scripts`・`--dry-run`・`--package-lock-only`・`-g` では走らない
 - 同じ命令の前の方の `npm pkg set scripts.x=…` と `cp a.json package.json`（`mv` も）は、書き換えた後の物を読む
 - bun の package.json（注釈つき）、pnpm の package.json5・package.yaml・pnpm-workspace.yaml は、知っている形だけを読む。行をまたぐ `packages: [ … ]`、
   語だけの `scripts: { … }`（値は、`echo -p .` のように、語を空白で並べてよい）と `dependencies: {}`、次の行に在る値と続く値（空白 1 つで繋ぐ。`name` の値も同じ）、終わりの `...`、全部が JSON の形の pnpm-workspace.yaml は読む。
@@ -131,8 +155,11 @@ scripts も読む。どの命令がどの scripts を走らせるかと、選択
 - 本文を読み切れないとき（package.json などが 20 MB を超える、scripts が 50 段を超えて繋がる、走らせる命令が 5,000 を超える、作業場の並びが長すぎるか、
   フォルダが多すぎて照らし切れない）は、訳を言って止める。規則が判定の途中で内部の誤りを起こしたときも、ツールを走らせずに、訳を言って断る
 
-読まない物は、ほかの書き換え方（`sed -i`・`echo … > package.json`）の後の package.json、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
+読まない物は、依存に入れた包みの scripts、環境変数と設定のファイル（`npm_config_…`・`.npmrc`・
 `.yarnrc`・`bunfig.toml`）が変える動き、scripts を並べて走らせるツール（npm-run-all・concurrently・turbo）、本文が走らせるファイル（`node x.mjs`）の中。
+殻でない物に本文を渡す `--script-shell`（`npm run x --script-shell=python3`）と、命令を書かない `npm explore 包み`（殻が、標準入力から命令を読む）も読まない。
+包みのツールそのものが書く先（今いるフォルダの node_modules と lock、`npm pack --pack-destination`・`yarn pack --filename`・`pnpm pack --out` の行き先、
+`--cache`・`--logs-dir`、`-g --prefix`）も読まないので、作業場の外へ移ってから入れる形（`cd .. && npm install`）は通る。
 
 ### 実際の挙動
 

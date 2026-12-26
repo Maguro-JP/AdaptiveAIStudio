@@ -575,7 +575,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-044 npm uninstall と bun remove を、消す物が無くて scripts を走らせないときも止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 対象外
 - 見つけた日: 2026-12-23 12:07
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #290
@@ -584,18 +584,20 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 根拠: 2026-12-26、親が実行: 本物の npm 10.9.9 と bun 1.4.4 で調べた。npm は、node_modules の中が変わったときだけ dependencies の scripts を走らせる（依存に無い物を指しても、node_modules に余計な物が在る・ほかの依存が入っていない・lock が包みを挙げている、のどれかで走る）。bun は、依存の欄が 1 つも無いときだけ何も走らせない。走らないと読める条件は、同じ命令の前の方（mkdir node_modules/x、npm install ./sub --no-save --ignore-scripts、bun add ./sub --ignore-scripts）で崩せるので、通す側に倒すと読み落としになる。止めすぎになるのは、何もしない命令だけで、作業は止まらない。訳は docs/DECISIONS.md の「npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む」
 
 ## B-045 作業場の外の決まりが読まない形が残っている（cd の成否・ループの 2 回目・dash の (( ))・bash の波括弧・cmd の if）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 12:07
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #291
 - 症状: 作業場の外の決まりが読まない形が残っている（cd の成否・ループの 2 回目・dash の (( ))・bash の波括弧・cmd の if）
 - 再現の手順: どれも外へ書けるのに通る（確かめ役が再現）: git status; cd none; echo x > ../o（フォルダを作らない命令の後ろの、無いフォルダへの cd を成功と見る）／ for i in 1 2; do touch q; cd ..; done（ループの本体を 1 回分しか追わない）／ ((touch ../q))（dash では計算でなく入れ子の括弧）／ touch {a,../q}（bash の波括弧の展開）／ cmd の if "%1"=="" del ..\x0 ／ pnpm-workspace.yaml の packages: ["sub"]（1 行の並び）を読まない。cd・touch・if・del は既定の許可リストに無い
-- 直したコミット:
+- 直したコミット: 87d69fe
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 13:33
+- 根拠: 2026-12-26、親が実行: 本物の sh（dash）と bash で、git status; cd none; echo x > ../o と for i in 1 2; do touch q; cd ..; done が、作業場の外に書くのを見た（touch {a,../q} は、bash だけが外に作る）。直したあとは、cd の形 7 個・ループの形 7 個・波括弧の形 7 個・cmd の if の形 6 個を止め、対の 23 個は通す。足した試験 4 本は、直す前のコードで全部落ちる。関係する試験 615 本は、落ちた物 0。dash の (( )) と、pnpm-workspace.yaml の 1 行の並びは、前の直しで、もう読んでいた。Windows の実機の cmd.exe では走らせていない
 
 ## B-046 pnpm run "/正規表現/" の照合をアプリの中で行うので、重い正規表現と長い名前の scripts で、判定が固まる
 - 重さ: 軽い
@@ -654,15 +656,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-050 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 13:36
 - 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
 - Issue: #297
 - 症状: 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
 - 再現の手順: どれも守っているファイルが変わるのに通る（確かめ役が実際の dash と bash で再現）: /bin/sh が dash のときの [[ a > .env ]] && echo y ／ npm test; cd nope; cp backup/.env .（無いフォルダへの cd が失敗して、元の場所で写す）／ cat > t.md <<E（本文 rm .env）のあとに cat t.md > r; chmod +x r; ./r ／ awk '{ print "a;b" > ".env" }' a ／ cp -rT backup . ・ cp backup/.env "$PWD" ・ git checkout -- ':(top).env' ／ mv keys k2 ・ rm -r keys（守っているファイルの入ったフォルダごと）／ git config a.b c（.git/config）／ 同じコマンドの cat > package.json <<E で書いた scripts ／ bash の rm .{env,zz} と $'\x2eenv' ／ cmd の ren .env z ・ cmd /c "echo x > .env"
-- 直したコミット:
+- 直したコミット: 889b971
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 13:51
+- 根拠: 2026-12-26、親が実行: 本物の dash・bash・awk・cp・git で、[[ a > .env ]]（dash）・awk の print・cp -rT・cp の先の $PWD・rm $'\x2eenv'（bash）・git checkout -- ':(top).env' が、.env を変えるのを見た。直したあとは、足した試験 9 本（フォルダごとの操作、[[ ]]、$'…'、cmd /c、awk、cp -rT と $PWD と git の道の魔法、移った先へ写す形、同じ命令の中で書き換えた package.json、写してから走らせる本文）が通り、直す前は落ちる。関係する試験 624 本は、落ちた物 0。git config 名前 値（.git/config）は、直さない物にした（危ない鍵は dangerous-commands が止めるのを見た）。Windows の実機の cmd.exe と PowerShell では走らせていない
 
 ## B-051 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
 - 重さ: 軽い
@@ -1218,29 +1221,31 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-092 npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-26 12:53
 - 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
 - Issue: #344
 - 症状: npm が node_modules を組み直す命令（install・prune・update・dedupe・ci・init -w）の dependencies の scripts を、依存を書いていない package.json では読まない（読み落とし）
 - 再現の手順: package.json に scripts.dependencies（本文は echo BAD=1 > .env）だけを書き（依存は書かない）、node_modules/extra/package.json を置いて、npm prune を渡すと、どの決まりも止めない（npm install・npm update・npm dedupe も同じ）。本物の npm 10.9.9 は、余計な包みを消して、predependencies・dependencies・postdependencies を走らせる。npm init -y -w packages/a も、作業場のほかのパッケージを繋いで走らせる。手で書いた lock が依存に無い包みを挙げていれば、npm ci も走らせる。同じ命令の前の方で依存を足す形（npm pkg set dependencies.sub=file:./sub && npm install）も通る
-- 直したコミット:
+- 直したコミット: 8656bdf
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 13:22
 - 担当: 親（B-092。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+- 根拠: 2026-12-26、親が実行: 本物の npm 10.9.9 で、依存を書いていない package.json でも、node_modules に余計な物が在れば npm install・prune・update・dedupe が dependencies の scripts を走らせ、npm init -y -w packages/a と、lock が依存に無い包みを挙げているときの npm ci も走らせるのを見た。直したあとは、その形を 16 個、守っているファイルの決まりが止め、--ignore-scripts・--dry-run・--package-lock-only・-g と、npm ls など 19 個は通す。足した試験は、直す前のコードで落ちる。関係する試験 611 本は、落ちた物 0
 
 ## B-093 npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-26 12:53
 - 知った所: long-dev 2026-12-26（B-044 の調べ。親が、本物の npm 10.9.9 と今の決まりで再現）
 - Issue: #345
 - 症状: npm explore 包み -- コマンド が走らせるコマンドを読まない（読み落とし）
 - 再現の手順: node_modules/extra/package.json を置いて、npm explore extra -- sh -c 'echo BAD=1 > ../../.env' を渡すと、どの決まりも止めない（本文を 1 語で渡す形、語を並べた形、コマンドを書かずに標準入力から渡す形も同じ）。本物の npm 10.9.9 は、node_modules/extra に移って、そのコマンドを殻に渡して走らせる（--prefix の先と、親のフォルダの node_modules も使う）
-- 直したコミット:
+- 直したコミット: 8656bdf
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 13:22
 - 担当: 親（B-093。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 12:53）
+- 根拠: 2026-12-26、親が実行: 本物の npm 10.9.9 で、npm explore extra -- 命令 が、node_modules/extra で命令を走らせるのを見た（sh -c に包んだ形、1 語の本文、語を並べた形、--prefix の先、親のフォルダの node_modules、@scope の名前）。直したあとは、守っているファイルに書く形 12 個と、作業場の外に書く形 5 個を止め、書かない命令と、包みのフォルダの中に書く命令 9 個は通す。足した試験は、直す前のコードで落ちる。命令を書かない形（殻が標準入力から読む）は、読まない
 
 ## B-094 cmd の mklink で作ったリンクを通した書き込みを読まない（同じ命令の中のリンクの、cmd の側の読み落とし）
 - 重さ: 重い
