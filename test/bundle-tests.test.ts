@@ -4,19 +4,22 @@
  * 作業場にしか無い物を開く試験は、作業場では通り、配る形の中でだけ落ちる。週に一度の回まで見つからなかった（帳簿の B-098）。
  * 配る形を、リポジトリの中に組んでいた間は、試験が呼ぶ git に、囲んでいるリポジトリが答えて通っていた（帳簿の B-099）。
  *
+ * 半角だけで空白の無い所に組んでいた間は、道を引用符なしで命令に入れる試験が、配った先（既定の入れ先は `C:\\Program Files`）で
+ * だけ落ちた（帳簿の B-103）。
+ *
  * どの試験を選ぶかは、渡した並びで見る。変えたファイルの取り方と、組む先の見分けは、一時のリポジトリの本物の git で見る。
- * 組んで回す所は、本物の配る形を、リポジトリの外に組んで見る。
+ * 組んで回す所は、本物の配る形を、リポジトリの外に組んで見る。組んだ道の形は、中で回る試験の側からも見る。
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { onlyWithGit } from './git-here.ts';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 // @ts-expect-error 型定義を置かない開発用の script。ここだけ読む。
-import { MAX_PICKED, changedSinceMain, insideRepo, pickTests, placeOutside, runInBundle } from '../scripts/bundle-tests.mjs';
+import { MAX_PICKED, awkwardName, changedSinceMain, insideRepo, pickTests, placeOutside, plantProgramData, programDataChanges, runInBundle } from '../scripts/bundle-tests.mjs';
 
 const root = join(import.meta.dirname, '..');
 
@@ -26,6 +29,9 @@ const root = join(import.meta.dirname, '..');
  */
 const inBundle = existsSync(join(root, '..', '.portable')) || !existsSync(join(root, '.git'));
 const sourceOnly = inBundle ? { skip: '配る形に組むのは作業場からだけなので、bundle では確かめられません' } : {};
+
+/** 組んだ配る形の中で回る試験の題。外の試験が、中の出力から、この題の行を探す。 */
+const PROBE = 'この回の配る形と一時の場所は、扱いにくい名前のフォルダの下に在る';
 
 /**
  * 一時のリポジトリ（main と、そこから分かれた work）と、その隣の、リポジトリの外のフォルダ。
@@ -168,6 +174,19 @@ describe('配る形に組んで回す', sourceOnly, () => {
     assert.deepEqual(left(), told(got));
   });
 
+  test('**配る形と、試験の一時の場所を、空白（Windows のほかでは、全角も）の入った道に置く。中で回る試験も、その道を見ている**', { timeout: 300_000 }, () => {
+    // この試験のファイルを、中で回す。下の「組んだ配る形の道」が、飛ばずに回って通ることを見る
+    const got = runInBundle(root, ['bundle-tests.test.ts'], { quiet: true });
+    assert.equal(got.status, 0, got.out.slice(-2000));
+    for (const place of [got.at?.bundle, got.at?.tmp]) assert.ok(place?.split(/[\\/]/).includes(awkwardName()), `扱いにくい名前のフォルダの下に無い: ${place}`);
+    // 結果の行（`ok` か `not ok`）だけを見る。題は、その前の `# Subtest:` の行にも出る
+    const probe = got.out.split('\n').filter((line: string) => /^\s*(?:not )?ok \d+ - /.test(line) && line.includes(PROBE));
+    assert.equal(probe.length, 1, got.out.slice(-2000));
+    assert.match(probe[0]!, /^\s*ok \d+ - /, probe[0]);
+    assert.doesNotMatch(probe[0]!, /# SKIP/, '中の試験が、道の形を見ずに飛ばした');
+    assert.deepEqual(left(), told(got));
+  });
+
   test('git の無い機械の見立てでは、git を使う試験が、飛ばす手で飛ぶ（Windows では、見立てを作れないと言う）', { timeout: 300_000 }, () => {
     const got = runInBundle(root, ['git-timeout.test.ts'], { quiet: true, noGit: true });
     if (process.platform === 'win32') {
@@ -186,6 +205,50 @@ describe('配る形に組んで回す', sourceOnly, () => {
     assert.notEqual(got.status, 0);
     assert.match(got.out, /該当する試験がありません/);
     assert.deepEqual(left(), told(got));
+  });
+});
+
+describe('組んだ配る形の道', () => {
+  test('扱いにくい名前には、空白が入る。Windows のほかでは、全角も入る。Windows では、既定の入れ先と同じ名前', () => {
+    for (const platform of ['linux', 'darwin', 'win32'] as const) assert.match(awkwardName(platform), / /, platform);
+    assert.match(awkwardName('linux'), /[^\x20-\x7e]/);
+    assert.match(awkwardName('darwin'), /[^\x20-\x7e]/);
+    assert.equal(awkwardName('win32'), 'Program Files');
+  });
+
+  // push の手前の確かめ（scripts/bundle-tests.mjs）が起こした回でだけ見る。入れた先の本物の道の形は、ここでは決められない
+  test(PROBE, { skip: process.env.AAS_AWKWARD_PLACE !== '1' && 'push の手前の確かめが組んだ配る形の中でだけ見る' }, () => {
+    const name = awkwardName();
+    for (const [what, place] of [['この試験のファイル', import.meta.dirname], ['同梱の Node', process.execPath], ['一時の場所', tmpdir()]] as const) {
+      assert.ok(place.split(/[\\/]/).includes(name), `${what} の道に、扱いにくい名前のフォルダが無い: ${place}`);
+    }
+  });
+});
+
+describe('ProgramData に見立てた場所（帳簿の B-104）', () => {
+  test('置いた物は、取りかけのモデルの形で、片付けが消す古さ（1 時間より古い）にしてある', async () => {
+    const dir = join(await tempDir('aas-bt-pd-'), 'ProgramData');
+    const kept = plantProgramData(dir);
+    assert.deepEqual(Object.keys(kept).sort(), ['AdaptiveAIStudio/models/kept-big.gguf.part', 'AdaptiveAIStudio/models/kept-big.gguf.part.tag', 'AdaptiveAIStudio/models/kept-model.gguf']);
+    for (const rel of Object.keys(kept)) assert.ok(Date.now() - statSync(join(dir, rel)).mtimeMs > 60 * 60 * 1000, rel);
+    assert.deepEqual(programDataChanges(dir, kept), []);
+  });
+
+  test('**消えた・変わった・増えた、のどれも挙げる。読めなければ、読めないと言う**', async () => {
+    const dir = join(await tempDir('aas-bt-pd-'), 'ProgramData');
+    const kept = plantProgramData(dir);
+    const models = join(dir, 'AdaptiveAIStudio', 'models');
+    rmSync(join(models, 'kept-big.gguf.part'));
+    writeFileSync(join(models, 'kept-model.gguf'), '<!doctype html>');
+    writeFileSync(join(models, 'page.gguf'), 'x');
+    mkdirSync(join(dir, 'Other'));
+    writeFileSync(join(dir, 'Other', 'a.txt'), 'x');
+    assert.deepEqual(programDataChanges(dir, kept), [
+      '消えた: AdaptiveAIStudio/models/kept-big.gguf.part', '変わった: AdaptiveAIStudio/models/kept-model.gguf',
+      '増えた: AdaptiveAIStudio/models/page.gguf', '増えた: Other/a.txt',
+    ]);
+    rmSync(dir, { recursive: true });
+    assert.deepEqual(programDataChanges(dir, kept), [`読めない: ${dir}`]);
   });
 });
 

@@ -10,12 +10,14 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { mkdir, writeFile, rm, readdir } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
-import { findRemovable } from '../src/runtime/cleanup.ts';
+import { findRemovable, runningBinTags, binTagPattern } from '../src/runtime/cleanup.ts';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 
-/** 置き場を作って、その中に一式を並べる。 */
-async function scratch(): Promise<{ home: string; models: string; bin: string }> {
-  const home = await tempDir('aas-clean-');
+/** 置き場を作って、その中に一式を並べる。`name` を渡すと、その名前のフォルダを根にする（全角や空白の入った道を作る）。 */
+async function scratch(name?: string): Promise<{ home: string; models: string; bin: string }> {
+  const made = await tempDir('aas-clean-');
+  const home = name ? join(made, name) : made;
   const models = join(home, 'models');
   const bin = join(home, 'bin');
   await mkdir(models, { recursive: true });
@@ -327,11 +329,75 @@ describe('動いている llama-server の版は挙げない（DECISIONS 10-11�
     }
   });
 
+  test('**保存先の道に全角と空白が入っていて、ps が字を置き換えても行を切っても、動いている版を見つける**（帳簿の B-102）', { skip: process.platform === 'win32' && 'Windows は動いている実行ファイルを OS が消させない' }, async () => {
+    const { bin } = await scratch('全角 の保存先');
+    for (const tag of ['b100', 'b200', 'b300']) await mkdir(join(bin, tag), { recursive: true });
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', join(bin, 'b100', 'llama-server')], { stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      // ロケールが UTF-8 でないと、ps は ASCII でない字を別の字に置き換える（procps は 1 バイトごとに `?`）。
+      // COLUMNS が在ると、パイプへの出力でも、行をその幅で切る。どちらも、起こした側の環境で決まる
+      const envs = [['ロケールが C', { LC_ALL: 'C' }], ['COLUMNS が 40', { COLUMNS: '40' }], ['ロケールが C で COLUMNS が 40', { LC_ALL: 'C', COLUMNS: '40' }]] as const;
+      for (const [what, extra] of envs) {
+        const tags = await runningBinTags(process.platform, { ...process.env, ...extra });
+        assert.deepEqual(tags && [...tags], ['b100'], `${what} のとき、動いている版を見つけていない`);
+      }
+      const paths = (await findRemovable({ keepTag: 'b300', runningTags: () => runningBinTags(process.platform, { ...process.env, LC_ALL: 'C', COLUMNS: '40' }) })).map((f) => f.path);
+      assert.ok(!paths.includes(join(bin, 'b100')), '動いている版を消す一覧に挙げた');
+      assert.ok(paths.includes(join(bin, 'b200')), '動いていない古い版を挙げなくなった');
+    } finally {
+      child.kill();
+    }
+  });
+
   test('何が動いているか分からなければ、古い版は挙げない', async () => {
     const { bin } = await scratch();
     await mkdir(join(bin, 'b200'), { recursive: true });
     const paths = (await findRemovable({ keepTag: 'b300', runningTags: async () => undefined })).map((f) => f.path);
     assert.ok(!paths.includes(join(bin, 'b200')));
+  });
+});
+
+describe('ps の行から、動いている版を拾う形（帳簿の B-102）', () => {
+  const tagsIn = (base: string, line: string): string[] => [...line.matchAll(binTagPattern(base))].map((m) => m[1]!);
+  /** ASCII でない字を、1 バイトごとに `each` で置き換えた見え方。 */
+  const shown = (path: string, each: (byte: number) => string): string =>
+    path.replace(/[\u0080-\uffff]+/g, (run) => [...Buffer.from(run)].map(each).join(''));
+
+  test('ASCII だけの道は、文字どおりに当てる（道の中の記号を、正規表現の記号として読まない）', () => {
+    const base = '/opt/a.b (x)+[1]/bin/';
+    assert.deepEqual(tagsIn(base, 'node /opt/a.b (x)+[1]/bin/b100/llama-server --port 1'), ['b100']);
+    assert.deepEqual(tagsIn(base, '/opt/a.b (x)+[1]/bin/b100/llama-server /opt/a.b (x)+[1]/bin/b200/llama-server'), ['b100', 'b200'], '1 行に 2 つ在れば、どちらも拾う');
+    assert.deepEqual(tagsIn(base, '/opt/aXb (x)+[1]/bin/b100/llama-server'), [], '`.` を「どの 1 字でも」と読んでいる');
+    assert.deepEqual(tagsIn(base, '/opt/a.b (x)+[1]/bin/llama-server'), [], '版の形でないものを拾っている');
+    assert.deepEqual(tagsIn(base, '/srv/a.b (x)+[1]/bin/b100/llama-server'), [], 'ほかの保存先の版を拾っている');
+  });
+
+  test('**ASCII でない所は、ps がどう置き換えて出しても当てる**', () => {
+    const base = '/data/全角 のは保存先/bin/';
+    const line = `node -e 0 ${base}b100/llama-server`;
+    const forms: Array<[string, string]> = [
+      ['そのまま（UTF-8 のロケール）', line],
+      ['1 バイトごとに ?（procps、ロケールが C）', shown(line, () => '?')],
+      ['1 バイトごとに \\ と 8 進の 3 桁', shown(line, (b) => `\\${b.toString(8)}`)],
+      // `は` の 3 バイト目（0xAF）は、この書き方だと `\M-/` になり、区切りと同じ字が入る
+      ['1 バイトごとに \\M- か \\M^ と 1 字', shown(line, (b) => ((b & 0x7f) < 0x20 ? `\\M^${String.fromCharCode((b & 0x7f) + 0x40)}` : `\\M-${String.fromCharCode(b & 0x7f)}`))],
+      ['読めないバイトの代わりの字（U+FFFD）', shown(line, () => '\ufffd')],
+    ];
+    for (const [what, text] of forms) assert.deepEqual(tagsIn(base, text), ['b100'], `${what} の見え方を当てていない: ${text}`);
+    assert.match(forms[3]![1], /\\M-\//, '区切りと同じ字の入る見え方を、確かめていない');
+  });
+
+  test('ASCII の所が違う道は、当てない。ASCII でない所は、字の並びを見ない（当てすぎる側に倒す。動いていない版を 1 つ残すだけ）', () => {
+    const base = '/data/全角 の保存先/bin/';
+    assert.deepEqual(tagsIn(base, '/home/?????? ????????????/bin/b100/llama-server'), [], '頭の違う道を拾っている');
+    assert.deepEqual(tagsIn(base, '/data/?????? ????????????/bin2/b100/llama-server'), [], '終わりの違う道を拾っている');
+    assert.deepEqual(tagsIn(base, '/data/??????_????????????/bin/b100/llama-server'), [], '間の空白の無い道を拾っている');
+    // ここから下は、当てすぎ。ASCII でない所は、長さの上限しか見ない（置き換えた字に、区切りと同じ字の混ざる書き方が在るので、区切りでも止めない）
+    assert.deepEqual(tagsIn(base, '/data/別の名前 のフォルダ/bin/b100/llama-server'), ['b100']);
+    assert.deepEqual(tagsIn(base, '/data/?????? ????????????/other/bin/b100/llama-server'), ['b100']);
+    // 上限（1 バイトにつき 4 字）より長く離れていれば、当てない
+    assert.deepEqual(tagsIn(base, `/data/${'?'.repeat(25)} ????????????/bin/b100/llama-server`), [], '上限を超えて離れた所を拾っている');
   });
 });
 
