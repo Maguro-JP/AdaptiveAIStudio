@@ -32,7 +32,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -182,13 +182,78 @@ export function deafGit(box) {
 }
 
 /**
- * 配る形に組んで、その中で、同梱の Node に試験を回させる。
+ * ProgramData に見立てた場所に、取りかけのモデルに見立てたファイルを置く。置いた物の、名前と中身の一覧を返す。
+ *
+ * 取りかけ（`.gguf.part` と `.part.tag`）は、3 時間前の時刻にする。片付けは、1 時間より古い取りかけを消す。
+ *
+ * @param {string} dir  まだ無いフォルダ
+ * @returns {Record<string, string>} 道（`dir` からの相対。区切りは `/`）から、中身へ
+ */
+export function plantProgramData(dir) {
+  const models = join(dir, 'AdaptiveAIStudio', 'models');
+  mkdirSync(models, { recursive: true });
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const kept = {};
+  for (const [name, text] of [['kept-model.gguf', 'GGUF'], ['kept-big.gguf.part', 'part'], ['kept-big.gguf.part.tag', 'tag']]) {
+    writeFileSync(join(models, name), text);
+    utimesSync(join(models, name), old, old);
+    kept[`AdaptiveAIStudio/models/${name}`] = text;
+  }
+  return kept;
+}
+
+/**
+ * ProgramData に見立てた場所が、置いたときから変わった所。変わっていなければ、空。
+ *
+ * @param {string} dir
+ * @param {Record<string, string>} kept  `plantProgramData` が返した一覧
+ * @returns {string[]} 「消えた: 道」「変わった: 道」「増えた: 道」の並び
+ */
+export function programDataChanges(dir, kept) {
+  const found = [];
+  const walk = (at, rel) => {
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      const next = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(join(at, entry.name), next);
+      else found.push(next);
+    }
+  };
+  try { walk(dir, ''); } catch { return [`読めない: ${dir}`]; }
+  // 並びは、名前の順に決める（フォルダの読める順は、ファイルシステムで変わる）
+  found.sort();
+  const out = [];
+  for (const rel of Object.keys(kept).sort()) {
+    if (!found.includes(rel)) out.push(`消えた: ${rel}`);
+    else if (readFileSync(join(dir, rel), 'utf8') !== kept[rel]) out.push(`変わった: ${rel}`);
+  }
+  for (const rel of found) if (!(rel in kept)) out.push(`増えた: ${rel}`);
+  return out;
+}
+
+/**
+ * 配った先の機械に近い、扱いにくい道の名前。配る形と、試験の一時の場所を、この名前のフォルダの下に置く。
+ *
+ * 既定の入れ先は `C:\\Program Files`（空白が入る）で、利用者の名前に空白や全角が入る機械では、一時の場所の道にも入る。
+ * 半角だけで空白の無い所に組んで回していた間は、道を引用符なしで命令に入れる試験と、一時の場所が半角だと決めている試験が、
+ * push の手前を通って、配った先でだけ落ちた（帳簿の B-103）。
+ *
+ * Windows は、空白だけにする（既定の入れ先と同じ形）。全角の道を Windows で回すのは、まだ確かめていない。
+ *
+ * @param {NodeJS.Platform} [platform]
+ */
+export function awkwardName(platform = process.platform) {
+  return platform === 'win32' ? 'Program Files' : '空白 と全角';
+}
+
+/**
+ * 配る形に組んで、その中で、同梱の Node に試験を回させる。配る形も、試験の一時の場所も、`awkwardName` の道に置く。
  *
  * @param {string} root  作業場の根
  * @param {readonly string[]} names  回す試験の名前（空なら全部）
  * @param {{ quiet?: boolean, noGit?: boolean }} [opts]  quiet なら、出力を画面に流さずに返す。noGit なら、git の無い機械の見立てで回す
- * @returns {{ status: number, out: string, left?: string, skipped?: string }} status が 0 なら通った。left は、消せずに残った、
- *   組んだ場所。skipped は、回さなかった訳（noGit を、見立てを作れない機械で頼まれたとき）
+ * @returns {{ status: number, out: string, left?: string, skipped?: string, at?: { bundle: string, tmp: string } }} status が 0 なら通った。
+ *   left は、消せずに残った、組んだ場所。skipped は、回さなかった訳（noGit を、見立てを作れない機械で頼まれたとき）。
+ *   at は、配る形を組んだ場所と、試験に渡した一時の場所（どちらも、終わりに消してある）
  */
 export function runInBundle(root, names, { quiet = false, noGit = false } = {}) {
   if (noGit && process.platform === 'win32') return { status: 0, out: '', skipped: 'Windows では、git の無い機械の見立てを作れません' };
@@ -206,21 +271,43 @@ export function runInBundle(root, names, { quiet = false, noGit = false } = {}) 
       return { ...got, left: box };
     }
   };
-  const out = join(box, 'bundle');
+  const far = join(box, awkwardName());
+  const out = join(far, 'bundle');
+  const tmp = join(far, 'tmp');
+  mkdirSync(tmp, { recursive: true });
+  const at = { bundle: out, tmp };
   const built = spawnSync(process.execPath, [join(root, 'scripts', 'bundle.mjs'), '--node-here', '--out', out], { cwd: root, encoding: 'utf8' });
-  if (built.status !== 0) return cleaned({ status: built.status ?? 1, out: `配る形に組めませんでした:\n${built.stdout}${built.stderr}` });
+  if (built.status !== 0) return cleaned({ status: built.status ?? 1, out: `配る形に組めませんでした:\n${built.stdout}${built.stderr}`, at });
   // 同梱した Node を使う（`scripts/check-bundle.mjs` と同じ。入れた側の Node では、配った先の形にならない）
   const node = join(out, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
   const app = join(out, 'app');
   const env = withoutRepoEnv(process.env);
   // 試験の中から呼ばれたときの合図（NODE_TEST_CONTEXT）も継がない。継ぐと、中の回は親へ報告する形になり、落ちても 0 で終わる
   delete env.NODE_TEST_CONTEXT;
+  // 試験の一時の場所も、同じ形の道にする（走らせ役は、ここの下に、回ごとの場所を作る）
+  env.TMPDIR = tmp; env.TMP = tmp; env.TEMP = tmp;
+  /*
+   * 使っている人の ProgramData に見立てた場所。半角の道に置いて、中に、取りかけのモデルに見立てたファイルを置く。
+   * 根に全角が混ざると、製品は、モデルだけを ProgramData の下へ逃がす。試験が、ここを読み書きしたら、使っている人の機械では、
+   * 本物のモデルの保存先を読み書きしている（帳簿の B-104。走らせ役が、試験には渡さない）。回のあとに、変わっていないことを見る
+   */
+  const programData = join(box, 'ProgramData');
+  const kept = plantProgramData(programData);
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'programdata') delete env[key];
+  env.ProgramData = programData;
+  // 中の試験が、ここから起こされたと分かる合図（`test/bundle-tests.test.ts` が、道の形を中から確かめる）
+  env.AAS_AWKWARD_PLACE = '1';
   const deaf = noGit ? deafGit(box) : undefined;
   if (deaf) env.PATH = `${deaf}${delimiter}${env.PATH ?? ''}`;
   // 出力を受け取る形では、試験の出力が既定の上限（1MB）を超えると、途中で打ち切られて落ちたことになる。上限を広げる
   const ran = spawnSync(node, [join(app, 'scripts', 'run-tests.mjs'), ...names],
     { cwd: app, env, encoding: 'utf8', stdio: quiet ? 'pipe' : 'inherit', maxBuffer: 256 * 1024 * 1024 });
-  return cleaned({ status: ran.status ?? 1, out: quiet ? `${ran.stdout}${ran.stderr}` : '' });
+  const touched = programDataChanges(programData, kept);
+  if (touched.length > 0) {
+    const why = `\n試験が、ProgramData に見立てた場所を読み書きしました（使っている人の機械では、本物のモデルの保存先です）:\n${touched.map((t) => `  ${t}`).join('\n')}\n`;
+    return cleaned({ status: ran.status || 1, out: `${quiet ? `${ran.stdout}${ran.stderr}` : ''}${why}`, at });
+  }
+  return cleaned({ status: ran.status ?? 1, out: quiet ? `${ran.stdout}${ran.stderr}` : '', at });
 }
 
 /** 何を回すかを言って、回す。終わりの符号を返す。 */
@@ -261,7 +348,8 @@ function main() {
     if (got.status !== 0) {
       console.error(noGit
         ? '\ngit の無い機械の見立てで、試験が落ちました。git を使う試験（か、それを囲む describe）には、test/git-here.ts の onlyWithGit を付けます'
-        : '\n配る形の中で、試験が落ちました。作業場にしか無い物を開く試験は、bundle の中で飛ばす手を付けます（test/source-only.test.ts の頭の説明）');
+        : '\n配る形の中で、試験が落ちました。作業場にしか無い物を開く試験は、bundle の中で飛ばす手を付けます（test/source-only.test.ts の頭の説明）。\n'
+          + `配る形と、試験の一時の場所は、「${awkwardName()}」のフォルダの下に在ります。道を命令の文字列に入れる試験は、引用符で囲むか、空白を \\ で外します`);
     }
     return got.status;
   };
