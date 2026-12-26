@@ -75,7 +75,7 @@ async function scriptedServer(script: Scripted[], opts: { repeat?: number } = {}
 
 async function runAgent(
   script: Scripted[],
-  opts: { approve?: () => Promise<boolean>; repeat?: number } = {},
+  opts: { approve?: () => Promise<boolean>; repeat?: number; deniedCommands?: Set<string> } = {},
 ) {
   const server = await scriptedServer(script, opts.repeat ? { repeat: opts.repeat } : {});
   const root = await tempDir('aas-agent-');
@@ -92,6 +92,7 @@ async function runAgent(
       root,
       maxTurns: 10,
       approve: opts.approve ?? (async () => true),
+      ...(opts.deniedCommands ? { deniedCommands: opts.deniedCommands } : {}),
     });
     const history: ProviderMessage[] = [{ role: 'user', content: '42に直して' }];
     const events: AgentEvent[] = [];
@@ -183,6 +184,30 @@ describe('エージェントループ', () => {
     // 呼ぶ側が、続きを自分から始めないための合図（続きの回は断った覚えを持たず、同じ命令をまた聞く）
     assert.equal(last.denied, true);
     assert.match(last.detail ?? '', /断った命令/);
+  });
+
+  // 確かめが落ちて直させる回は、作る回とは別の run になる。覚えを run ごとに作り直していたので、断った命令の許可をまた聞いていた（B-077）
+  test('断った命令の覚えを渡せば、次の run でも聞き直さずに終える。渡さない run は、今までどおり 1 回は聞く', async () => {
+    let asked = 0;
+    const deniedCommands = new Set<string>();
+    const approve = async (): Promise<boolean> => { asked += 1; return false; };
+    const first = await runAgent([
+      { tool: 'run_command', args: { command: 'node glob.js' } },
+      { text: '断られたので、ここまでにします。' },
+    ], { approve, deniedCommands });
+    assert.equal(first.events.at(-1)?.type, 'finished');
+    assert.equal(asked, 1);
+    assert.deepEqual([...deniedCommands], ['node glob.js']);
+
+    const second = await runAgent([{ tool: 'run_command', args: { command: 'node glob.js' } }], { approve, deniedCommands });
+    assert.equal(asked, 1, `次の run で、断った命令をもう一度聞いた: ${asked} 回`);
+    const last = second.events.at(-1);
+    assert.equal(last?.type, 'finished');
+    assert.equal(last.reason, 'noProgress');
+    assert.equal(last.denied, true);
+
+    await runAgent([{ tool: 'run_command', args: { command: 'node glob.js' } }], { approve });
+    assert.equal(asked, 2, '覚えを渡していない run が、聞かずに終えた');
   });
 
   test('未知のツールはエラーとして返し、ループは止まらない', async () => {

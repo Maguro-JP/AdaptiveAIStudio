@@ -34,7 +34,14 @@ export interface LoopOptions {
   stallLimit?: number;
 }
 
-export type LoopStopReason = 'passed' | 'maxRounds' | 'noProgress' | 'timeBudget' | 'aborted';
+export type LoopStopReason = 'passed' | 'maxRounds' | 'noProgress' | 'timeBudget' | 'aborted' | 'halted';
+
+/**
+ * 試す側が「もう試しても同じ」と返す合図。訳を添える。
+ *
+ * 返したあとも、確かめは 1 回だけ回す（その試行の中で直っていれば、通ったと言う）。落ちたままなら、次を試さずに `halted` で終える。
+ */
+export interface LoopHalt { halt: string }
 
 export type LoopEvent<C extends LoopCheck> =
   | { type: 'round'; round: number }
@@ -60,7 +67,7 @@ export interface LoopResult<C extends LoopCheck> {
 export async function* runLoop<C extends LoopCheck>(
   opts: LoopOptions,
   check: (round: number, signal: AbortSignal) => Promise<C>,
-  attempt: (feedback: string, round: number, signal: AbortSignal) => Promise<void>,
+  attempt: (feedback: string, round: number, signal: AbortSignal) => Promise<void | LoopHalt>,
   signal: AbortSignal,
 ): AsyncGenerator<LoopEvent<C>, LoopResult<C>> {
   const maxRounds = opts.maxRounds ?? 5;
@@ -70,6 +77,8 @@ export async function* runLoop<C extends LoopCheck>(
 
   const digests: string[] = [];
   let last: C | undefined;
+  /** 試す側が「もう試しても同じ」と返した訳。 */
+  let halt: string | undefined;
 
   for (let round = 1; round <= maxRounds; round += 1) {
     if (signal.aborted) {
@@ -100,6 +109,12 @@ export async function* runLoop<C extends LoopCheck>(
       return { passed: true, rounds: round, reason: 'passed', detail, last };
     }
 
+    // 試す側が「もう試しても同じ」と返していて、確かめ直しても落ちたまま。次を試さずに終える
+    if (halt !== undefined) {
+      yield { type: 'stopped', reason: 'halted', round, detail: halt };
+      return { passed: false, rounds: round, reason: 'halted', detail: halt, last };
+    }
+
     digests.push(result.digest);
     if (digests.length >= stallLimit
         && new Set(digests.slice(-stallLimit)).size === 1) {
@@ -112,7 +127,8 @@ export async function* runLoop<C extends LoopCheck>(
 
     const feedback = result.feedback ?? '前回の試行では目標に到達しませんでした。';
     yield { type: 'retrying', round, feedback };
-    await attempt(feedback, round, signal);
+    const asked = await attempt(feedback, round, signal);
+    if (asked) halt = asked.halt;
   }
 
   const detail = `${maxRounds}回試しても到達しませんでした。`;
