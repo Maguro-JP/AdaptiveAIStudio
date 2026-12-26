@@ -1,6 +1,8 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
 
 // スマホから使う（docs/PHONE.md）。LAN の口は 127.0.0.1 の別の番号に開けて試す（ネットワークの形に頼らない）
@@ -10,6 +12,47 @@ process.env.AAS_STATE_DIR = dir;
 const { UiServer } = await import('../src/ui/server.ts');
 const { DEFAULT_CONFIG } = await import('../src/config.ts');
 const { PhoneAccess, isPrivateAddress, isLoopback, canListenOn, lanAddresses, readCookie, FAILS_PER_ADDRESS, FAIL_WINDOW_MS, openWithoutToken } = await import('../src/ui/phone.ts');
+
+describe('スマホの画面の押す所', () => {
+  // 決まりは phone.css の 1 行目の注釈（指で押す物は 48px 以上）。詳しいセレクタが、下地の button の 48px を小さく上書きしていた
+  test('押す物の高さと幅に、48px に足りない指定が無い', async () => {
+    const LEAST = 48;
+    const web = (name: string) => readFile(fileURLToPath(new URL(`../src/ui/web/${name}`, import.meta.url)), 'utf8');
+    const [css, html, js] = await Promise.all([web('phone.css'), web('phone.html'), web('phone.js')]);
+    // 押す物の名前: 要素の名前と、頁と台本が押す物に付ける class・id
+    const TAGS = ['button', 'summary', 'input', 'textarea', 'select', 'a'];
+    const names = new Set(TAGS);
+    for (const [, attrs] of html.matchAll(new RegExp(`<(?:${TAGS.join('|')})\\s([^>]*)>`, 'g'))) {
+      for (const c of /\bclass="([^"]*)"/.exec(attrs!)?.[1]?.split(/\s+/) ?? []) names.add(`.${c}`); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      const id = /\bid="([^"]*)"/.exec(attrs!)?.[1]; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+      if (id) names.add(`#${id}`);
+    }
+    for (const [, cls] of js.matchAll(new RegExp(`el\\('(?:${TAGS.join('|')})', '([^']+)'`, 'g'))) {
+      for (const c of cls!.split(/\s+/)) names.add(`.${c}`);
+    }
+    assert.ok(names.has('.head') && names.has('.big') && names.has('#tabChat'), '頁と台本から押す物の名前を拾えていない');
+
+    const small: string[] = [];
+    const tall = new Set<string>();
+    for (const [, selectors, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const sizes = [...body!.matchAll(/(?:^|[;\s])((?:min-|max-)?(?:height|width)):\s*([\d.]+)(px|rem)/g)]
+        .map(([, prop, n, unit]) => ({ prop: prop!, px: Number(n) * (unit === 'rem' ? 17 : 1) }));
+      for (const selector of selectors!.split(',').map((x) => x.trim())) {
+        if (selector.includes('::')) continue;
+        // 効く相手は、セレクタのいちばん後ろの部分。[aria-selected] や :disabled は外して名前だけを見る
+        const last = selector.split(/[\s>+~]+/).at(-1)!.replace(/\[[^\]]*\]|:[\w-]+(?:\([^)]*\))?/g, '');
+        if (!(last.match(/[.#]?[\w-]+/g) ?? []).some((n) => names.has(n))) continue;
+        for (const { prop, px } of sizes) {
+          if (px < LEAST) small.push(`${selector} { ${prop}: ${px}px }`);
+          else if (prop === 'min-height') tall.add(last);
+        }
+      }
+    }
+    assert.deepEqual(small, []);
+    // 高さの指定ごと消しても足りなくなる（summary と欄は、指定が無いと字の高さになる）
+    for (const tag of ['button', 'summary', 'input', 'textarea']) assert.ok(tall.has(tag), `${tag} に ${LEAST}px 以上の min-height が無い`);
+  });
+});
 
 describe('住所の見分け', () => {
   test('私用の範囲だけを LAN と見る', () => {

@@ -178,7 +178,10 @@ describe('エージェントループ', () => {
     assert.equal(asked, 1, `断った命令をもう一度聞いた: ${asked} 回`);
     const last = events.at(-1);
     assert.equal(last?.type, 'finished');
-    assert.equal(last.reason, 'completed');
+    // 断られて打ち切っただけで、モデルは終わったと言っていない。済んだ（completed）と返すと、呼ぶ側が片づいたと扱う（B-039）
+    assert.equal(last.reason, 'noProgress');
+    // 呼ぶ側が、続きを自分から始めないための合図（続きの回は断った覚えを持たず、同じ命令をまた聞く）
+    assert.equal(last.denied, true);
     assert.match(last.detail ?? '', /断った命令/);
   });
 

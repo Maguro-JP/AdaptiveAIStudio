@@ -118,6 +118,122 @@ describe('やり残しを、こちらから拾う', () => {
     } finally { await s.stop(); await fake.close(); }
   });
 
+  /*
+   * 断った命令をもう一度求めて打ち切った回を completed で返していたので、頼んだことが終わっていないのに「完了」と出て、
+   * 打ち切った理由も画面に出なかった（B-039）。やり残しには入れない。入れると、見回りが自分から続け、続きの回は断った覚えを
+   * 持たないので、同じ命令の許可を、利用者にまた聞く（諦めるまでに 3 回）
+   */
+  /** 承認の問いを、来るたびに断る。`stop()` で止める。`size` は、断った問いの数。 */
+  function denyAll(base: string): { asked: Set<string>; stop: () => Promise<void> } {
+    const asked = new Set<string>();
+    let open = true;
+    const loop = (async () => {
+      while (open) {
+        const { approvals } = await (await fetch(`${base}/api/approvals`)).json() as { approvals: { id: string }[] };
+        for (const a of approvals) {
+          asked.add(a.id);
+          await fetch(`${base}/api/approve`, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: a.id, approved: false }),
+          });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    return { asked, stop: async () => { open = false; await loop; } };
+  }
+  /** 走っている会話が無くなるまで待つ。 */
+  async function settledDown(base: string): Promise<void> {
+    for (let i = 0; i < 300; i += 1) {
+      const c = await (await fetch(`${base}/api/conversations`)).json() as { running: string | null; runningAll: string[] };
+      if (c.running === null && c.runningAll.length === 0) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.fail('終わらない');
+  }
+  const DENIED_CALL = { name: 'run_command', args: { command: 'node a.js' } };
+
+  test('断った命令をもう一度求めて打ち切った依頼は、済んだとせず、理由を出す。やり残しには入れず、見回りが続けて同じ命令をまた聞くことも無い', async () => {
+    await ownState('denied');
+    const root = await tempDir('aas-resume-root-denied-');
+    const fake = await startFakeServer({ kind: 'steps', calls: [DENIED_CALL, DENIED_CALL], then: '終わりました。' });
+    const c = config(fake, root);
+    const s = new UiServer({ config: { ...c, agent: { ...c.agent, approval: 'ask' } }, port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const ends: { type?: string; reason?: string; detail?: string; denied?: boolean; checked?: string }[] = [];
+    const cast = s.broadcast.bind(s);
+    s.broadcast = (ev, at) => {
+      const e = ev.type === 'session' ? ev.event as typeof ends[number] : {};
+      if (e.type === 'finished' || e.type === 'settled') ends.push(e);
+      cast(ev, at);
+    };
+    const deny = denyAll(base);
+    try {
+      const sent = await fetch(`${base}/api/send`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'a.js を動かして結果を教えて' }),
+      });
+      assert.equal(sent.status, 202, await sent.text());
+      for (let i = 0; i < 300 && !ends.some((e) => e.type === 'settled'); i += 1) await new Promise((r) => setTimeout(r, 50));
+      await settledDown(base);
+      assert.equal(deny.asked.size, 1, `断った命令をもう一度聞いた: ${deny.asked.size} 回`);
+      // 画面は、completed でない finished の detail だけを会話に出す（panels.js）。済んだ回ではないので、確かめ（npm test）も回さない
+      assert.deepEqual(ends.map((e) => [e.type, e.reason, e.denied]), [['finished', 'noProgress', true], ['settled', 'noProgress', true]]);
+      assert.match(ends[0]!.detail ?? '', /断った命令（node a\.js）/);
+      assert.equal(ends[1]!.checked, 'notRun');
+      const { list } = await (await fetch(`${base}/api/unfinished`)).json() as { list: { id: string }[] };
+      assert.deepEqual(list, [], 'やり残しに入れた（見回りが自分から続けて、断った命令をまた聞く）');
+      // 時を進めても、見回りは続きを始めない
+      const session = await s.session();
+      const clock = Date.now;
+      try {
+        for (let i = 1; i <= 5; i += 1) {
+          const at = clock() + i * 16 * 60_000;
+          Date.now = () => at;
+          assert.notEqual(await s.idleTick(session), 'RESUMED', `${i} 回目の見回りが、続きを始めた`);
+        }
+      } finally { Date.now = clock; }
+      await settledDown(base);
+      assert.equal(deny.asked.size, 1, `見回りのあとに、断った命令をまた聞いた: ${deny.asked.size} 回`);
+    } finally { await deny.stop(); await s.stop(); await fake.close(); }
+  });
+
+  test('続きの回が、断った命令をもう一度求めて打ち切られたら、そのやり残しはやめる（後へ回して、同じ命令をまた聞かない）', async () => {
+    const state = await ownState('denied-again');
+    const root = await tempDir('aas-resume-root-denied-again-');
+    // 1 回目は、ツールを使ってから、合図なしで止まる（やり残しに入る）
+    const fake = await startFakeServer({ kind: 'stalls', name: 'list_files', args: { path: '.' }, then: 'このあと動かします。' });
+    const c = config(fake, root);
+    const s = new UiServer({ config: { ...c, agent: { ...c.agent, approval: 'ask' } }, port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const logs: string[] = [];
+    const cast = s.broadcast.bind(s);
+    s.broadcast = (ev, at) => {
+      if (ev.type === 'log') logs.push(ev.text);
+      cast(ev, at);
+    };
+    const deny = denyAll(base);
+    try {
+      const mine = await ask(base, 'a.js を動かして結果を教えて');
+      await settledDown(base);
+      const store = new UnfinishedWork(join(state, 'unfinished.jsonl'));
+      await store.bump(mine.id, Date.now() - 60 * 60_000);
+      // 続きの回は、同じ命令を求め続ける（段取りを立てる問い合わせに 1 つ使われても、2 つは続く）
+      fake.setBehavior({ kind: 'steps', calls: [DENIED_CALL, DENIED_CALL, DENIED_CALL], then: '終わりました。' });
+      assert.equal(await s.idleTick(await s.session()), 'RESUMED');
+      let left = true;
+      for (let i = 0; i < 300 && left; i += 1) {
+        const now = await (await fetch(`${base}/api/unfinished`)).json() as { list: { id: string }[] };
+        left = now.list.some((u) => u.id === mine.id);
+        if (left) await new Promise((r) => setTimeout(r, 50));
+      }
+      await settledDown(base);
+      assert.equal(left, false, 'やり残しを残した（後へ回すと、見回りがまた始めて、断った命令をまた聞く）');
+      assert.equal(deny.asked.size, 1, `断った命令をもう一度聞いた: ${deny.asked.size} 回`);
+      assert.ok(logs.some((l) => /断った命令をもう一度求めたので、やり残しの続きはやめました/.test(l)), logs.join(' / '));
+      // 利用者がやめた物と同じに、PC の画面の「戻す」から戻せる
+      assert.ok((await store.canceledSince(0)).some((u) => u.id === mine.id), '「戻す」に出ない');
+    } finally { await deny.stop(); await s.stop(); await fake.close(); }
+  });
+
   test('**続きのやりとりは、元の会話のファイルへ書く**（いま本体に載っている別の会話へ書かない）', async () => {
     const state = await ownState('conv');
     const root = await tempDir('aas-resume-root-conv-');

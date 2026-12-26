@@ -15,7 +15,12 @@ import { loadConfig, ConfigBroken, DEFAULT_CONFIG } from '../src/config.ts';
 import { Scheduler } from '../src/core/scheduler.ts';
 import { RoleRegistry } from '../src/roles/registry.ts';
 import { wireTeam } from '../src/core/team-setup.ts';
-import type { WorkItem } from '../src/agent/team.ts';
+import { Team, type WorkItem } from '../src/agent/team.ts';
+import { ProviderRegistry } from '../src/core/registry.ts';
+import { ChatOrchestrator } from '../src/core/orchestrator.ts';
+import { OpenAiCompatibleProvider } from '../src/providers/openai-compatible.ts';
+import { createRunCommandTool } from '../src/agent/tools/shell.ts';
+import { startFakeServer } from './fake-server.ts';
 
 async function configWith(agent: Record<string, unknown>): Promise<string> {
   const dir = await tempDir('aas-team-cfg-');
@@ -70,6 +75,32 @@ describe('端末の team の書ける数の上限', () => {
       if (before === undefined) delete process.env.AAS_STATE_DIR;
       else process.env.AAS_STATE_DIR = before;
     }
+  });
+});
+
+describe('断った命令で打ち切った担当', () => {
+  test('済んだと数えず、次の担当へ進まない（B-039）', async () => {
+    const call = { name: 'run_command', args: { command: 'node a.js' } };
+    const fake = await startFakeServer({ kind: 'steps', calls: [call, call], then: '終わりました。' });
+    try {
+      const registry = new ProviderRegistry();
+      registry.register(new OpenAiCompatibleProvider({ id: 'local', baseUrl: fake.baseUrl, locality: 'local' }));
+      const team = new Team(new ChatOrchestrator(registry), {
+        lanes: [{ id: 'coder', candidates: ['local:m'], parallel: 1 }],
+        system: 'test', tools: [createRunCommandTool({})], root: await tempDir('aas-team-denied-'), maxTurns: 4,
+        approve: async () => false,
+      });
+      const gen = team.run([
+        { id: 't1', laneId: 'coder', instruction: 'a.js を動かす' },
+        { id: 't2', laneId: 'coder', instruction: '結果をまとめる', deps: ['t1'] },
+      ], new AbortController().signal);
+      let n = await gen.next();
+      while (!n.done) n = await gen.next();
+      const t1 = n.value.get('t1');
+      assert.equal(t1?.state, 'failed', JSON.stringify(t1));
+      assert.match(t1?.error ?? '', /断った命令/);
+      assert.equal(n.value.get('t2')?.state, 'skipped');
+    } finally { await fake.close(); }
   });
 });
 

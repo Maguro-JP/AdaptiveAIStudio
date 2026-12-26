@@ -541,7 +541,7 @@ playwright-core と Chromium が要ります（配る物には入りません）
 
 ## ドキュメント
 
-- [引き継ぎ](docs/HANDOFF.md) — いまの状態・残っている本題（並列）・確かめられない環境（続きから入るならまずこちら）
+- [引き継ぎ](docs/HANDOFF.md) — いまの状態を知る所・手元で確かめられないこと・手順の要点（続きから入るならまずこちら）
 - [実現計画](docs/ROADMAP.md) — 到達目標と改訂フェーズ
 - [組織設計](docs/ORGANIZATION.md) — 職能・部署・人材配置・並列実行の設計
 - [画面](docs/UI.md) — 配置をデータで持つ。AIに頼んで模様替えできる（重要）
@@ -597,6 +597,7 @@ playwright-core と Chromium が要ります（配る物には入りません）
 | [`feedback-session`](.claude/skills/feedback-session/SKILL.md) | フィードバックのセッション |
 | [`finish-first`](.claude/skills/finish-first/SKILL.md) | 1つを完成させてから次へ |
 | [`follow-instructions`](.claude/skills/follow-instructions/SKILL.md) | 指示に従う |
+| [`handoff-talk`](.claude/skills/handoff-talk/SKILL.md) | AI どうしの引き継ぎと会話 |
 | [`ja-proofread`](.claude/skills/ja-proofread/SKILL.md) | 日本語の精度 |
 | [`lessons`](.claude/skills/lessons/SKILL.md) | 失敗の記録 |
 | [`long-dev`](.claude/skills/long-dev/SKILL.md) | 長期開発 |
@@ -626,6 +627,7 @@ playwright-core と Chromium が要ります（配る物には入りません）
 | [`verify-before-done`](.claude/skills/verify-before-done/SKILL.md) | 完了前の検証 |
 | [`vuln-watch`](.claude/skills/vuln-watch/SKILL.md) | 脆弱性の見張り |
 | [`work-style`](.claude/skills/work-style/SKILL.md) | 仕事の進め方 |
+| [`work-together`](.claude/skills/work-together/SKILL.md) | 同時に作業しても壊さない |
 | [`workspace-policy`](.claude/skills/workspace-policy/SKILL.md) | Workspace Policy |
 
 ## 同梱しているデータのライセンス

@@ -16,6 +16,9 @@ body.blocks-page { height: 100vh; overflow: hidden; }
 .bk-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .bk-seg button { border: 0; border-radius: 0; background: transparent; color: var(--dim); }
 .bk-seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+/* キーボードの枠。入れ物（overflow: hidden）に切り落とされるので内側に出し、選んだ物は地と同じ色を避ける */
+.bk-seg button:focus-visible { outline-offset: -4px; }
+.bk-seg button[aria-pressed="true"]:focus-visible { outline-color: var(--accent-text); }
 .bk-run { margin-left: auto; font-weight: 600; }
 .bk-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 170px 1fr 330px; }
 .bk-palette { border-right: 1px solid var(--line); overflow: auto; padding: var(--s2); background: var(--surface); }
@@ -25,6 +28,8 @@ body.blocks-page { height: 100vh; overflow: hidden; }
 .bk-center { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .bk-stage { position: relative; flex: 1; overflow: hidden; background-color: var(--bg);
   background-image: radial-gradient(circle, var(--line) 1px, transparent 1px); background-size: 22px 22px; outline: none; touch-action: none; }
+/* キーボードで来たときだけ出す。置いたブロックと線に重ならないよう、外側に付ける */
+.bk-stage:focus-visible { outline: 2px solid var(--accent); }
 .bk-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .bk-wires { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .bk-wires path { fill: none; stroke-width: 2.5; }
