@@ -70,6 +70,26 @@ export function failedNames(text) {
   return inner.length > 0 ? inner : outer;
 }
 
+/**
+ * 本物の ProgramData を、試験に見せない。`env` を書き換える。
+ *
+ * 根に全角が混ざると、製品は、モデルだけを `%ProgramData%\\AdaptiveAIStudio\\models` へ逃がす（`src/core/home.ts` の `asciiModelsDir`）。
+ * 利用者の名前が全角の機械では、一時の場所も全角なので、試験が作る仮の根がみな全角になる。ProgramData を本物のまま渡していた間は、
+ * 試験の中の既定のモデルの保存先が、使っている人の本物の保存先になり、自己診断を回すと、試験が起こす片付け（`clean --yes`）が
+ * そこの取りかけのモデルを消し、試験の見本のファイルがそこに残った（帳簿の B-104）。
+ *
+ * 綴りの大文字と小文字に関わらず外す（Windows の env は区別しないが、写した物は、ただの連想配列）。Windows では、回ごとの場所を
+ * 立て直す（ProgramData が在る前提の物を、困らせない）。ほかの OS には、もともと無い変数なので、外すだけ。
+ *
+ * @param {NodeJS.ProcessEnv} env  試験に渡す env
+ * @param {string} scratch  回ごとの一時の場所
+ * @param {NodeJS.Platform} [platform]
+ */
+export function hideProgramData(env, scratch, platform = process.platform) {
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'programdata') delete env[key];
+  if (platform === 'win32') env.ProgramData = join(scratch, 'ProgramData');
+}
+
 /** 走らせる。落ちたら、そのまま終わりの符号にする。 */
 function main() {
   const filters = process.argv.slice(2).filter((a) => !a.startsWith('-'));
@@ -159,6 +179,9 @@ function main() {
   // 共有のモデルの保存先（C:\\LLM、LLM_HOME）もテストからは見ない（src/core/home.ts の sharedModelsDir）
   env.AAS_TESTING = '1';
   delete env.LLM_HOME;
+  // 逃がした先のモデルの保存先（本物の ProgramData の下）も、試験からは見ない
+  hideProgramData(env, scratch);
+  if (env.ProgramData) mkdirSync(env.ProgramData, { recursive: true });
   if (!env.GIT_CONFIG_GLOBAL && existsSync(join(realHome, '.gitconfig'))) env.GIT_CONFIG_GLOBAL = join(realHome, '.gitconfig');
 
   const child = spawn(process.execPath, args, { cwd: root, env, stdio: ['inherit', 'pipe', 'inherit'] });
