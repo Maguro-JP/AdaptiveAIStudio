@@ -419,7 +419,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
-- 担当: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
+- 担当: B-032（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）、前: 担当 B-032（Workflow、opus）（2026-12-23 09:15）
 - 根拠: 2026-12-23: open の PR #256（head aca890d。4 ファイル: src/ui/web/blocks.js、blocks-core.js、blocks-core.d.ts、test/blocks-core.test.ts）が、同じ所（fitView の倍率の下限 0.3 と、ホイールの下限）を直している。gh api の pulls/256 は state=open、mergeable=false、mergeable_state=dirty（main と衝突）。担当の報告では、衝突は blocks.js と test/blocks-core.test.ts の import の一覧の 2 か所。人の PR なので触っていない
 
 ## B-033 run_command のリダイレクトの書き先を検査せず、作業場の外や、守っていない普通のファイルへ書ける
@@ -743,15 +743,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-057 package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 14:58
 - 知った所: long-dev 2026-12-23（npm prune を掛けたら package-lock.json が書き換わった）
 - Issue: #305
 - 症状: package-lock.json が package.json と合っていない（版が 0.13.0 のまま、@anthropic-ai/sdk が dependencies のまま）
 - 再現の手順: npm prune --no-audit --no-fund のあと git diff -- package-lock.json を見ると、version が 0.13.0 から 0.14.1 に、@anthropic-ai/sdk が dependencies から optionalDependencies に変わる
-- 直したコミット:
+- 直したコミット: c5751d5
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 09:06
+- 根拠: 2026-12-23、親が実行: npm install --package-lock-only --ignore-scripts で作り直した lock は、版が 0.14.1、@anthropic-ai/sdk が optionalDependencies。npm ci --dry-run は終了コード 0。足した試験（test/lockfile.test.ts）は、直す前の lock で落ち、直したあとは通る（lockfile・source-only・wording は tests 8・pass 8・fail 0）。配る形の中での飛ばし方は、ほかの試験と同じ形で、check:bundle では回していない
 
 ## B-058 作業場の並びが「docs/**」の形のとき、ツールは docs そのものもパッケージに選ぶのに、規則は docs の下だけを見て、docs の scripts を通す
 - 重さ: 重い
@@ -912,27 +913,31 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-070 ブロックの画面で、探す窓を画面の下の方で開くと、候補が画面の外にはみ出し、Tab で進んでも見えない
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 17:13
 - 知った所: long-dev 2026-12-23（B-037 の担当と確かめ役の報告）
 - Issue: #319
 - 症状: ブロックの画面で、探す窓を画面の下の方で開くと、候補が画面の外にはみ出し、Tab で進んでも見えない
 - 再現の手順: 高さ 940 の画面で、置く所の y=600 をダブルクリックして探す窓を開く。窓の下の候補が画面の外に出る（担当が見た報告の写し）
-- 直したコミット:
+- 直したコミット: e4796a2
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 09:08
+- 担当: B-070（Workflow wf_a081cb3e-595 の Agent、opus）（2026-12-23 17:37）
+- 根拠: 2026-12-23、担当と確かめ役の報告の写し: 実際のブラウザ（Chromium）で、探す窓のはみ出しは最大 338px から 0px、Tab で見えない候補は 13 個中 10 個から 0 個。最初の直し（9aa9b80）は、「＋」のメニューが押したボタンに重なり、ダブルクリックで頼んでいない手順が入った（確かめ役が見つけた。35 個）。やり直し（e4796a2）で、ボタンの上側に開く形にして、中身が変わる数は 0、重なり 0、はみ出し 0。下に入るメニューの位置は、直す前と同じ。親が実行: 取り込んだあとの型検査は終了コード 0、関係する試験は tests 135・pass 135・fail 0
 
 ## B-071 スマホの会話の画面で、承認が 2 件同時に出ると、画面が縦にはみ出す
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 17:13
 - 知った所: long-dev 2026-12-23（B-036 の確かめ役の報告）
 - Issue: #320
 - 症状: スマホの会話の画面で、承認が 2 件同時に出ると、画面が縦にはみ出す
 - 再現の手順: 360×640 で、承認が 2 件同時に出た形の会話の画面を出すと、縦に 53px はみ出す（直す前は 49px）。640×360 では 1 件でも 110px（確かめ役が測った報告の写し）
-- 直したコミット:
+- 直したコミット: 05b9944
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 09:08
+- 担当: B-071（Workflow wf_a081cb3e-595 の Agent、opus）（2026-12-23 17:37）
+- 根拠: 2026-12-23、担当と確かめ役の報告の写し: 実際のブラウザ（Chromium）で、会話の画面は 20 の大きさ、承認 0〜3 件を測り、頁の縦横のはみ出しは 0（直す前は、360×640 の長い命令 2 件で 222px）。最初の直し（12575d4）は、高さ 320px 以下の横向きで命令の文が 0px まで縮んだ（確かめ役が見つけた）。やり直し（05b9944）で、文は 2 行ぶん（45px）以上、許可・拒否は 48px が切れずに見える。残り（別の件として帳簿に足した）: 横向きの低い画面で、長いパスの見出しが 2 行ちょうどで切れる。本物のスマホでは確かめていない
 
 ## B-072 README と docs の画面の画像が古い（blocks-editor.png は、見方のボタンが 2 つの頃の画面。phone-chat.png と phone-requests.png は、押す所の高さを直す前）
 - 重さ: 軽い
@@ -945,3 +950,42 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+
+## B-073 スマホの横向きの低い画面で、書き換えるファイルのパスが長いと、承認の見出しが 2 行ちょうどで切れ、ファイル名が隠れたまま「許可」を押せる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 09:08
+- 知った所: long-dev 2026-12-23（B-071 のやり直しの確かめ役の報告）
+- Issue: #324
+- 症状: スマホの横向きの低い画面で、書き換えるファイルのパスが長いと、承認の見出しが 2 行ちょうどで切れ、ファイル名が隠れたまま「許可」を押せる
+- 再現の手順: 568×320 で、74 字のパス（packages/server/src/features/approvals/components/ApprovalListItem.test.ts）の書き換えの承認を出すと、見出しは中身 79px のうち 53px だけが見え、最後の 1 行が隠れる（行の切れ目ちょうどで切れるので、続きが在ると分からない。見出しの中を指で動かせば読める）。98 字のパスは 640×360・667×331 でも同じ。src/ui/web/phone.css の @media (max-height: 480px) の .approval strong { max-height: 3.1em } が原因（確かめ役が測った報告の写し）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-073（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）
+
+## B-074 スマホのトークンを持っていれば、LAN の口から、PC の設定の口（PUT /api/config など）まで呼べる（スマホの画面が使わない口も通す）
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 09:12
+- 知った所: Issue #261 の 2026-12-23 11:30 ほか（詳しい説明は 2026-12-08 16:20 の回）
+- Issue:
+- 症状: docs/PHONE.md の「守り」が約束しているのは、スマホの設定を変えられないことまでで、約束には反していない。ただ、LAN の口は平文の HTTP なので、トークンを知った物が届く範囲は、スマホの画面が使う口だけに絞る方が安全。重さは、迷ったので重い側にした
+- 再現の手順: 「スマホから使う」を入れ、POST /api/phone/pair でトークンを取り、LAN の口に、その Cookie を付けて PUT /api/config {"workRoot":"別のフォルダ"} を送ると、200 が返り、作業場が変わる（トークンなしは 401。スマホの設定の POST /api/phone は 403）。src/ui/server.ts の #phoneGate は、トークンが通ると /api/phone 以下だけを断り、ほかは全部通す。/api/config の PUT と /api/mcp/github に、スマホから来たかの見分けは無い（読み手が動かした報告の写し。/api/mcp/github・/api/update・/api/quit は、コードを読んだだけ）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-074（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）
+
+## B-075 テストの数の比べ方（compareTests）が、作業の前に読めなかったテストのファイルを見ないので、比べられないのに ok と返す（分からないと言わない）
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-26 09:12
+- 知った所: Issue #261 の 2026-12-23 11:30 ほか（詳しい説明は 2026-12-06 の回）
+- Issue:
+- 症状: テストの数の比べ方（compareTests）が、作業の前に読めなかったテストのファイルを見ないので、比べられないのに ok と返す（分からないと言わない）
+- 再現の手順: compareTests({files:new Map(),totalCases:0,totalFiles:0,unreadable:new Set(['test/a.test.ts'])}, {files:new Map(),totalCases:0,totalFiles:0}) が { ok: true } を返し、unsure が付かない（読み手が動かした報告の写し）。src/agent/test-integrity.ts の compareTests は、after.unreadable だけを見て、before.unreadable を見ない。src/core/session.ts の 1067 行と 2307 行の辺りは、作業の前の記録が無いと { ok: true } にする
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: B-075（Agent、opus。2026-12-26 の回）（2026-12-26 09:17）

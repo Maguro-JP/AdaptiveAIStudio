@@ -1,5 +1,5 @@
 /**
- * 作業場にしか無いもの（`.github/`・`.githooks/`・`.gitattributes`・`installer/`）を開く試験は、bundle の中では飛ばす。
+ * 作業場にしか無いもの（`.github/`・`.githooks/`・`.gitattributes`・`installer/`・`package-lock.json`）を開く試験は、bundle の中では飛ばす。
  *
  * bundle には CI の設定もフックも setup.exe の台本も入れない。そこを開く試験を飛ばさずに置くと、bundle の中で
  * `ENOENT` で落ちる（何も壊れていないのに赤い）。二日続けて同じ形を作った（`test/hooks.test.ts`
