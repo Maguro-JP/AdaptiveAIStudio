@@ -656,15 +656,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-050 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-23 13:36
 - 知った所: long-dev 2026-12-23（B-040 の確かめ役の報告）
 - Issue: #297
 - 症状: 守っているファイルの決まりが、まだ読まない形が残っている（dash の [[ ]]・失敗した cd のあとに写す形・名前を変えて走らせる形・awk の文字列・cp -rT・フォルダごとの操作）
 - 再現の手順: どれも守っているファイルが変わるのに通る（確かめ役が実際の dash と bash で再現）: /bin/sh が dash のときの [[ a > .env ]] && echo y ／ npm test; cd nope; cp backup/.env .（無いフォルダへの cd が失敗して、元の場所で写す）／ cat > t.md <<E（本文 rm .env）のあとに cat t.md > r; chmod +x r; ./r ／ awk '{ print "a;b" > ".env" }' a ／ cp -rT backup . ・ cp backup/.env "$PWD" ・ git checkout -- ':(top).env' ／ mv keys k2 ・ rm -r keys（守っているファイルの入ったフォルダごと）／ git config a.b c（.git/config）／ 同じコマンドの cat > package.json <<E で書いた scripts ／ bash の rm .{env,zz} と $'\x2eenv' ／ cmd の ren .env z ・ cmd /c "echo x > .env"
-- 直したコミット:
+- 直したコミット: 889b971
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-26 13:51
+- 根拠: 2026-12-26、親が実行: 本物の dash・bash・awk・cp・git で、[[ a > .env ]]（dash）・awk の print・cp -rT・cp の先の $PWD・rm $'\x2eenv'（bash）・git checkout -- ':(top).env' が、.env を変えるのを見た。直したあとは、足した試験 9 本（フォルダごとの操作、[[ ]]、$'…'、cmd /c、awk、cp -rT と $PWD と git の道の魔法、移った先へ写す形、同じ命令の中で書き換えた package.json、写してから走らせる本文）が通り、直す前は落ちる。関係する試験 624 本は、落ちた物 0。git config 名前 値（.git/config）は、直さない物にした（危ない鍵は dangerous-commands が止めるのを見た）。Windows の実機の cmd.exe と PowerShell では走らせていない
 
 ## B-051 名前の多い cp の判定が遅い（在るフォルダへ 3,000 個を写す形で、守っているファイルの決まりが約 1.5 秒）
 - 重さ: 軽い
