@@ -20,7 +20,8 @@ body.blocks-page { height: 100vh; overflow: hidden; }
 .bk-seg button:focus-visible { outline-offset: -4px; }
 .bk-seg button[aria-pressed="true"]:focus-visible { outline-color: var(--accent-text); }
 .bk-run { margin-left: auto; font-weight: 600; }
-.bk-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 170px 1fr 330px; }
+/* 幅の狭いウィンドウでも、置く所の幅を 0 にしない。3 つの列が入り切らない幅では、この中を横に動かして、全部の列に届くようにする */
+.bk-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 170px minmax(280px, 1fr) 330px; overflow-x: auto; }
 .bk-palette { border-right: 1px solid var(--line); overflow: auto; padding: var(--s2); background: var(--surface); }
 .bk-palette h4 { margin: var(--s3) 0 var(--s1); font-size: 12px; color: var(--dim); font-weight: 500; }
 .bk-pal-item { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 6px 8px; border-radius: 8px; background: var(--surface2); border: 1px solid var(--line); cursor: grab; user-select: none; touch-action: none; }

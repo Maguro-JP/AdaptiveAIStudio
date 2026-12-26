@@ -358,6 +358,43 @@ const CHECKS = [
       }
     },
   },
+  {
+    id: 'blocks-narrow-stage',
+    what: '幅の狭いウィンドウ（700×600・412×915・360×640）でも、置く所の幅が 0 にならず、見本のブロックが見え、頁は横にはみ出さない（入り切らない列には、中を横に動かして届く）',
+    async run() {
+      const before = page.viewportSize();
+      const bad = [];
+      const seen = [];
+      try {
+        for (const [width, height] of [[700, 600], [412, 915], [360, 640]]) {
+          await page.setViewportSize({ width, height });
+          await page.selectOption('#sample', 'hello');
+          await page.waitForFunction(() => document.querySelectorAll('.bk-node').length === 3, null, { timeout: 15_000 });
+          const got = await page.evaluate(() => {
+            const main = document.querySelector('.bk-main');
+            const stage = document.getElementById('stage').getBoundingClientRect();
+            const nodes = [...document.querySelectorAll('.bk-node')].map((e) => e.getBoundingClientRect());
+            const right = Math.min(stage.right, window.innerWidth);
+            const bottom = Math.min(stage.bottom, window.innerHeight);
+            // 置く所の、画面に見えている所に、真ん中が入っているブロックの数
+            const shown = nodes.filter((b) => b.left + b.width / 2 > stage.left && b.left + b.width / 2 < right && b.top + b.height / 2 > stage.top && b.top + b.height / 2 < bottom).length;
+            // 右の列（JavaScript）の右の端まで、中を横に動かして届くか
+            main.scrollLeft = main.scrollWidth;
+            const reach = document.querySelector('.bk-code').getBoundingClientRect().right <= window.innerWidth + 0.5;
+            main.scrollLeft = 0;
+            return { stage: Math.round(stage.width), shown, page: document.documentElement.scrollWidth - window.innerWidth, reach };
+          });
+          seen.push(`${width}×${height} は 置く所 ${got.stage}px・見えるブロック ${got.shown} 個`);
+          if (got.stage < 280 || got.shown < 1 || got.page > 0 || !got.reach) {
+            bad.push(`${width}×${height}: 置く所の幅 ${got.stage}px、見えるブロック ${got.shown} 個、頁の横のはみ出し ${got.page}px、右の列に${got.reach ? '届く' : '届かない'}`);
+          }
+        }
+      } finally {
+        await page.setViewportSize(before);
+      }
+      return bad.length === 0 ? { ok: true, why: `${seen.join('、')}。頁の横のはみ出しは無く、右の列に届く` } : { ok: false, why: bad.join(' / ') };
+    },
+  },
 ];
 
 const results = [];
