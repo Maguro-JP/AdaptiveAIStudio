@@ -602,8 +602,12 @@ const manifestIn = (folder: string): string => `${folder}/package.json`;
  * ツールが選ぶ物を、落とさない側に倒す。フォルダを指すリンクは辿る（ツールも辿る。帳簿の B-060）。除外（`!型`）は、ツールが確かに外す形だけを
  * 使う。yarn は除外を読まない。bun は、型でなく道で書いたフォルダを外さない。名前の途中の `**`（ツールは `*` と読む）、ほかの記号の入った型、
  * `.` で始まる名前のフォルダは、外さない（npm 10.9.9・pnpm 10.28.0・yarn 1.22.22・bun 1.4.4 で見た動き）。
+ *
+ * `bare` を渡すと、中を読めて、package.json の名前（pnpm の package.json5・package.yaml も）が 1 つも無かったフォルダを足す。
+ * 呼ぶ側は、そのフォルダの package.json を読みに行かずに済む（フォルダが数千個の作業場で、1 つずつ訊かないため。帳簿の B-064）。
+ * 中を読んでいないフォルダ（並びのいちばん深い段と、読めないフォルダ）は、足さない。
  */
-export async function workspaceFolders(root: string, patterns: readonly string[], tool = ''): Promise<string[] | { unread: string }> {
+export async function workspaceFolders(root: string, patterns: readonly string[], tool = '', bare?: Set<string>): Promise<string[] | { unread: string }> {
   // 作業場の外を回って戻る道（`../w/p/*`）は、根からの道に直す
   const base = `/${root.split(sep).filter((part) => part !== '').join('/')}`;
   const inside = (path: string): string => {
@@ -634,6 +638,8 @@ export async function workspaceFolders(root: string, patterns: readonly string[]
     for (const dir of level) {
       let entries;
       try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; } // 読めないフォルダは、ツールも読めない
+      // 名前の大小を区別しない所では、ツールは PACKAGE.JSON も読む。大小を揃えて探す
+      if (bare && !entries.some((e) => PNPM_FILES.includes(e.name.toLowerCase()))) bare.add(dir);
       for (const e of entries) {
         if (e.name === 'node_modules' || e.name === '.git') continue;
         const at = join(dir, e.name);
