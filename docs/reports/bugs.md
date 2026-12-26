@@ -1393,13 +1393,14 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-104 利用者の名前が全角の Windows で自己診断を回すと、中の試験が、本物の ProgramData の下のモデルの保存先を読み書きする（取りかけのモデルを消し、見本のファイルを置く）
 - 重さ: 致命的
-- 状態: 修正中
+- 状態: 修正済み
 - 見つけた日: 2026-12-26 21:05
 - 知った所: auto-dev のバグ探し（配る形を、利用者の名前が全角の Windows に見立てた環境で、全部の試験を回した）
 - Issue: #362
 - 症状: 根に全角が混ざると、製品は、モデルだけを ProgramData の下の AdaptiveAIStudio/models へ逃がす（src/core/home.ts の asciiModelsDir）。利用者の名前が全角の機械では、一時の場所も全角なので、試験が作る仮の根がみな全角になり、試験の中の既定のモデルの保存先が、本物の ProgramData の下になる。走らせ役（scripts/run-tests.mjs）は、HOME と LLM_HOME は回ごとの場所へ向けるが、ProgramData は本物のまま渡していた。test/placement-history.test.ts の「clean: …--yes で消す」は、片付けを --yes で起こすので、そこに在る 1 時間より古い取りかけ（.gguf.part と .part.tag）を消す。test/doctor-inproc.test.ts の「既定の置き場の GGUF でも、締めまで出る」は、そこへ page.gguf を書く。Linux の上の見立てで確かめた。Windows の実機では確かめていない
 - 再現の手順: 一時の場所を全角の入った所にし、ProgramData を半角の別の場所（中に AdaptiveAIStudio/models/real-big.gguf.part と .part.tag を、3 時間前の時刻で置く）にして、配る形の中で ../runtime/node scripts/run-tests.mjs を回す。終わると、置いた 2 つが消えていて、page.gguf が増えている。試験は 29 本落ちる
-- 直したコミット:
-- 修正版:
-- 直した日:
+- 直したコミット: c7cbc5b
+- 修正版: v0.14.2（版は上げた。公開は、まだ）
+- 直した日: 2026-12-26 21:16
 - 担当: 親（B-104。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 21:07）
+- 根拠: node scripts/run-tests.mjs run-tests-scratch.test.ts: 直す前は tests 6・pass 3・fail 3（「本物の ProgramData の下を、片付けが変えた」）、直したあとは tests 6・pass 6・fail 0（ProgramData を立てた環境でも、立てない環境でも）。全角の一時の場所と、半角の ProgramData の見立てで、配る形の中の全部の試験: 直す前は、見立ての下の real-big.gguf.part と .part.tag が消えて page.gguf が増え、fail 29。直したあとは、見立ての下が変わらず、fail 7（B-102 と B-103 の分）。Windows の実機では確かめていない
