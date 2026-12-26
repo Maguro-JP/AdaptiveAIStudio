@@ -69,7 +69,7 @@ import { catalogFamilies } from '../runtime/model-catalog.ts';
 import { Team } from '../agent/team.ts';
 import { accept, changedBetween, dropCoveredDirs, type AcceptanceReport, type MemberReport } from '../agent/acceptance.ts';
 import { runVerification, verifyLoop, digestFailure, type VerifyEvent, type VerifyResult } from '../agent/verify.ts';
-import { snapshotTests, compareTests } from '../agent/test-integrity.ts';
+import { snapshotTests, compareTests, unseenTests } from '../agent/test-integrity.ts';
 import { redactSecrets } from './redact.ts';
 import { workspaceStamp, stampChanges } from '../agent/workspace-stamp.ts';
 import { BaselineProbe, type BaselineOutcome } from '../agent/baseline.ts';
@@ -995,7 +995,7 @@ export class Session {
        * テストの数を担当が始まる前に記録する。`run_command` でテストを消して・skip して通した形を、
        * 「通過」と言わない（送り口は比べていた。書くツールの分は規則が止めるが、コマンドの分は通る）。
        */
-      const testsBefore = command ? await snapshotTests(root).catch(() => undefined) : undefined;
+      const testsBefore = command ? await snapshotTests(root).catch(unseenTests) : undefined;
       /** 実際に書き換えられたファイル。宣言ではなく、起きたことを見る。 */
       const written = new Set<string>();
       /*
@@ -1985,7 +1985,8 @@ export class Session {
        */
       const before = new BeforeWork({
         enabled: verifyOn,
-        snapshot: () => snapshotTests(this.root),
+        // 記録が取れなければ「読めなかった」と残す（無いままだと、下の確かめを黙って飛ばしていた）
+        snapshot: () => snapshotTests(this.root).catch(unseenTests),
         // 記録を使うのは、確かめる命令があるときだけ（無ければ比べても走らせない）。
         ...(command ? { stamp: () => workspaceStamp(this.root) } : {}),
         measure: async () => {

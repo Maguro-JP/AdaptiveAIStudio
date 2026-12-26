@@ -84,6 +84,32 @@ describe('数え直しで読めなかったもの', () => {
   });
 });
 
+describe('作業の前に読めなかったもの', () => {
+  test('前に読めなかったテストファイルは、後で読めても・無くなっていても「減っていない」と言わない', async () => {
+    const root = await project({ 'a.test.ts': 'test.only("x", () => {});', 'b.test.ts': 'test("z", () => {});' });
+    const before = await failing('readFile', join(root, 'a.test.ts'), () => snapshotTests(root));
+    const later = compareTests(before, await snapshotTests(root));
+    // 前から在ったかもしれない .only を、足されたとも言わない（巻き戻す理由にしない）
+    assert.equal(later.ok, true, `前を知らないのに、変えたと言った: ${later.reason}`);
+    assert.match(later.unsure ?? '', /作業の前.*a\.test\.ts/, '前に読めなかったテストを素通しにした');
+    assert.doesNotMatch(later.unsure!, /b\.test\.ts/, '読めたファイルまで挙げている');
+    await rm(join(root, 'a.test.ts'));
+    const gone = compareTests(before, await snapshotTests(root));
+    assert.equal(gone.ok, true);
+    assert.match(gone.unsure ?? '', /a\.test\.ts/, '前に読めず、後で無くなったテストを素通しにした');
+  });
+
+  test('前に中を見られなかったフォルダも「減っていない」と言わない。ほかで消したテストは今までどおり見つける', async () => {
+    const root = await project({ 'tests/a.test.ts': 'test("x", () => {});', 'b.test.ts': 'test("z", () => {});' });
+    const before = await failing('readdir', join(root, 'tests'), () => snapshotTests(root));
+    assert.match(compareTests(before, await snapshotTests(root)).unsure ?? '', /tests\//);
+    await rm(join(root, 'b.test.ts'));
+    const verdict = compareTests(before, await snapshotTests(root));
+    assert.equal(verdict.ok, false, '前に読めなかったものがあると、消したテストを見逃す');
+    assert.match(verdict.reason!, /b\.test\.ts/);
+  });
+});
+
 describe('確かめのループで、テストを読めなかったとき', () => {
   /*
    * 試験は通ったが、テストを読めなかった。前は「テストを読めませんでした」をモデルに直させに戻し、
