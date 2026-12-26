@@ -1350,3 +1350,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-26 17:53
 - 担当: 親（B-100。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:50）
 - 根拠: 2026-12-26、親が実行: Node v24.22.3 で node scripts/run-tests.mjs node-flags を回すと、直す前は ℹ fail 0 の形で、testsPassed が false、件数の読みが ? になった。再現の試験（test/tests-verdict.test.ts）は、直す前は Node 24 で落ち（Node 22 では通る）、走らせ役に --test-reporter=tap を足したあとは、Node 22 と 24 のどちらでも通る。関わる試験 32 本も、どちらでも通る。Windows は CI が見る。出ている版の直しは、判断待ちの 19
+
+## B-101 配った先に git が入っていない機械で、自己診断（npm run selftest）が回す試験が 198 本落ちる（19 ファイル）。一時のリポジトリを本物の git で作る試験に、git の無い機械で飛ばす手（前からの決まり: skip の訳「この機械には git が無い」）が付いていない。製品のコードは、git の無い環境も在る前提で書いてある
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 18:40
+- 知った所: 親が見つけた（B-099 の教訓の見方: 試験が呼ぶ外のコマンドが、答えない場所でどうなるか）
+- Issue: #358
+- 症状: 配った先に git が入っていない機械で、自己診断（npm run selftest）が回す試験が 198 本落ちる（19 ファイル）。一時のリポジトリを本物の git で作る試験に、git の無い機械で飛ばす手（前からの決まり: skip の訳「この機械には git が無い」）が付いていない。製品のコードは、git の無い環境も在る前提で書いてある
+- 再現の手順: 配る形をリポジトリの外に組み、git の見えない PATH（PATH の各フォルダの中身を、git 以外だけ繋いだフォルダ）で、その app の中の全部の試験を、同梱の node で回す。tests 5732・pass 5428・fail 198・skipped 106。落ちるのは realign 62・pr-flow 50・outside-changed 17・outside-changes 15・workspace-stamp 11・take 8・plan-outside-undo 7・team-wired 5・bundle-tests 4・unreadable-prior 4・elsewhere-edits 3・hooks 2・same-as-main 2・undo-end-fails 2・unreadable-dirs 2・git-timeout 1・installed-env 1・scan-history 1・stamp-tests-gaps 1
+- 直したコミット: 7a3e8fa
+- 修正版:
+- 直した日: 2026-12-26 18:58
+- 担当: 親（B-101。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 18:40）
+- 根拠: 2026-12-26、親が実行: 配る形をリポジトリの外に組み、git の見えない PATH で全部の試験を回すと、直す前は tests 5732・pass 5428・fail 198、直したあとは tests 5566・pass 5428・fail 0（通る数は同じ）。git の在る機械では、手を付けた 19 ファイルの 408 本が、飛ばずに全部回る。足した段（scripts/bundle-tests.mjs の git の無い機械の見立て）は、手を 1 つ外した版で落ち、直す前の木では、git の見えない PATH と同じ 198 本を挙げる。git の入っていない Windows の実機では回していない
