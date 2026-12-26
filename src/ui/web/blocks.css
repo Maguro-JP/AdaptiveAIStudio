@@ -44,6 +44,9 @@ body.blocks-page { height: 100vh; overflow: hidden; }
 .bk-node-body { padding: 6px 10px 8px; display: grid; gap: 4px; }
 .bk-row { display: flex; align-items: center; gap: 6px; min-height: 24px; font-size: 13px; }
 .bk-row.out { justify-content: flex-end; color: var(--dim); }
+/* 欄の名前（「そうなら」「比べ方」）は、語の途中で折り返さない。名前と入力の欄の幅が、ブロックの幅ちょうどなので、
+   字の幅が少し違う書体だと 2 行になっていた。入り切らなければ、ブロックの方が広がる */
+.bk-row > span:first-child { white-space: nowrap; }
 .bk-row input, .bk-row select { width: 90px; padding: 2px 6px; font-size: 13px; }
 .bk-row .bk-linked { color: var(--dim); font-size: 12px; }
 .bk-port { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid var(--surface); cursor: crosshair; touch-action: none; }
