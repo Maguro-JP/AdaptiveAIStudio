@@ -207,8 +207,19 @@ import { execFileSync as execFileSyncForPayload } from 'node:child_process';
 import { PAYLOAD as PAYLOAD_LIST } from '../scripts/bundle.mjs';
 import { SOURCE_ONLY, TestSource } from './source-only.ts';
 
-test('**試験が読むリポジトリ直下のフォルダとファイルは、配る形（PAYLOAD）にも入れる（帳簿の B-022、CI #564 の ENOENT）**', () => {
-  const root = pathForPayload.join(import.meta.dirname, '..');
+/**
+ * git が持っているかを訊くので、git の clone（作業場）でしか確かめられない。配る形の中では飛ばす。
+ * リポジトリの中（`dist/`）に組んだ配る形では、囲んでいるリポジトリが答えて通っていて、リポジトリの外（配った先と同じ）に
+ * 置くと、git が答えられずに落ちた（帳簿の B-099）。在るかで決めず、bundle であること（一つ上に `.portable`）か、
+ * git の clone でないことで決める。
+ */
+const rootForPayload = pathForPayload.join(import.meta.dirname, '..');
+const inBundleForPayload = fsForPayload.existsSync(pathForPayload.join(rootForPayload, '..', '.portable'))
+  || !fsForPayload.existsSync(pathForPayload.join(rootForPayload, '.git'));
+const sourceOnlyForPayload = inBundleForPayload ? { skip: 'git が持っているかを訊くので、bundle では確かめられません' } : {};
+
+test('**試験が読むリポジトリ直下のフォルダとファイルは、配る形（PAYLOAD）にも入れる（帳簿の B-022、CI #564 の ENOENT）**', sourceOnlyForPayload, () => {
+  const root = rootForPayload;
   // 作業場にしか無い物（SOURCE_ONLY）は入れない。読む試験は bundle の中で飛ばす（source-only.test.ts が見る）。
   // launcher.cmd は、一つ上に AdaptiveAIStudio.cmd の名前で置く
   const elsewhere = new Set([...SOURCE_ONLY, 'launcher.cmd']);

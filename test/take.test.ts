@@ -17,6 +17,13 @@ import { CHECKS, parseArgs, runChecks } from '../scripts/take.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const script = join(root, 'scripts', 'take.mjs');
 
+/**
+ * 回すチェックの台本（`.claude/skills` の下）は bundle に入らない（作業場にしか無い）。在るかで決めず、bundle であること
+ * （一つ上に `.portable`）か、git の clone でないことで決める（在るかで決めると、消したとき黙って飛ぶ）。
+ */
+const inBundle = existsSync(join(root, '..', '.portable')) || !existsSync(join(root, '.git'));
+const sourceOnly = inBundle ? { skip: '.claude/skills は作業場にしか無いので、bundle では確かめられません' } : {};
+
 /** 作業ブランチ work と、取り込む元の other。利用者の git の設定と、フックから継ぐ GIT_* には頼らない。 */
 async function repo() {
   const box = await tempDir('aas-take-');
@@ -193,7 +200,8 @@ describe('--check', () => {
     assert.deepEqual(r.titles(), ['1 本目の直し']);
   });
 
-  test('回すチェックは、このリポジトリに在る（名前が変わって、黙って飛ばすようにならない）', () => {
+  // 配る形の中では、台本が無くて落ちた（週に一度の回の bundle / Windows。帳簿の B-098）
+  test('回すチェックは、このリポジトリに在る（名前が変わって、黙って飛ばすようにならない）', sourceOnly, () => {
     const scans = CHECKS.filter((c: { command: string }) => c.command === 'python3');
     assert.equal(scans.length, 3);
     for (const { needs } of scans) assert.ok(existsSync(join(root, needs)), needs);

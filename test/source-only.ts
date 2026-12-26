@@ -8,7 +8,7 @@
  */
 
 /** 作業場にしか無い物（根の直下の名前）。配る形（`scripts/bundle.mjs` の PAYLOAD）には入れない。 */
-export const SOURCE_ONLY: readonly string[] = ['.github', '.githooks', '.gitattributes', 'installer', 'package-lock.json'];
+export const SOURCE_ONLY: readonly string[] = ['.github', '.githooks', '.gitattributes', '.claude', 'installer', 'package-lock.json'];
 
 /** 文字列・注釈・正規表現の中を空白にする（長さと改行はそのまま）。引用符と `${ }` の中のコードは残す。 */
 export function mask(text: string): string {

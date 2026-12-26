@@ -20,9 +20,20 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sweepable } from './sweepable.mjs';
 import { startFakeGithub } from './fake-github.mjs';
+import { placeOutside, withoutRepoEnv } from './bundle-tests.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const out = join(root, 'dist', 'check-bundle');
+/*
+ * 組む先は、リポジトリの外の一時の場所に取る。配った先は git の clone の中ではない。
+ * リポジトリの中（dist/）に組んでいた間は、試験が呼ぶ git に、囲んでいるリポジトリが答えて、
+ * 配った先では落ちる試験が、ここでは通っていた（帳簿の B-099）。
+ */
+const place = placeOutside(root, 'aas-check-bundle');
+if (!place.ok) {
+  console.error(place.why);
+  process.exit(1);
+}
+const out = place.out;
 
 /** 飛ばしたもの。終わりに必ず出す（黙って飛ばさない）。 */
 const skipped = [];
@@ -50,7 +61,8 @@ if (!(await stat(node).catch(() => undefined))) {
 
 console.log('\n== その中で、全部のテストを回す');
 const app = join(out, 'app');
-await run(node, [join(app, 'scripts', 'run-tests.mjs')], { cwd: app });
+// git がフックへ渡す、リポジトリを名指す env は継がない（継ぐと、リポジトリの外でも、そのリポジトリが答える）
+await run(node, [join(app, 'scripts', 'run-tests.mjs')], { cwd: app, env: withoutRepoEnv(process.env) });
 
 /*
  * ここから、**組んだものを実際に起こして触る。**
