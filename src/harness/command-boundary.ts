@@ -100,6 +100,13 @@ const MAX_COLLECTS = 1000;
 /** scripts の中でまた scripts を走らせる深さの上限。越えたら、確かめられないとして止める（黙って通さない）。 */
 const MAX_DEEP = 50;
 
+/**
+ * フォルダの中身の一覧に無ければ、無いと決めてよい名前（英数字と `_`・`.`・`-` だけ。終わりが `.` でない）。大小の違いは、一覧の側で揃える。
+ * ほかの名前（Windows の短い名前の `~`、終わりの点や空白、濁点の合わせ方の違う字）は、一覧と綴りが違っても同じ物に当たりうるので、辿って確かめる。
+ */
+const PLAIN_NAME = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/;
+/** Windows で、どのフォルダでも装置に当たる名前（`nul`・`con.txt`）。一覧には出ない。 */
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i;
 /** 変数を作る・外へ出す命令。後ろの `NAME=値` は、続く命令の環境に入りうる。 */
 const DECLARES = new Set(['export', 'declare', 'typeset', 'readonly', 'local']);
 /** 文字列を命令として走らせる殻。 */
@@ -255,6 +262,8 @@ class Walk {
   private functions = new Map<string, { body: Node; called: boolean }>();
   /** 引数に出た語（関数の名前と照らす）。 */
   private readonly named = new Set<string>();
+  /** 前に読んだ、フォルダの中の名前（`namesAt`）。 */
+  private readonly listed = new Map<string, Set<string> | undefined>();
   /** ここまでの命令が入れた、git が読む環境変数（`NAME=値`。`export`・`declare`・値だけの行）。 */
   private gitEnv: string[] = [];
   /** ここまでの命令が書いた道（絶対の道）。同じ命令の中で書いたファイルを、後ろでパッチとして当てる形を見分ける（帳簿の B-087）。 */
@@ -937,14 +946,27 @@ class Walk {
     });
   }
 
-  /** `landing` と同じ場所。同じフォルダの名前を並べた命令で、フォルダを何度も辿らない。 */
+  /**
+   * `landing` と同じ場所。同じフォルダの名前を並べた命令で、フォルダを何度も辿らない。フォルダに無い名前は、辿らずに、その名前のまま返す
+   * （無い名前を 1 つずつ辿ると、名前の多い命令で遅い。帳簿の B-051）。
+   */
   private async landed(base: string, path: string, follow: boolean): Promise<string | undefined> {
     const name = basename(path);
     if (/^\.{0,2}$/.test(name) || !path.endsWith(name)) return landing(base, path, follow);
     const key = JSON.stringify([base, dirname(path)]);
     if (!this.folders.has(key)) this.folders.set(key, await landing(base, dirname(path), true));
     const folder = this.folders.get(key);
-    return folder === undefined ? undefined : follow ? landing(folder, name, true) : join(folder, name);
+    if (folder === undefined) return undefined;
+    if (!follow || (PLAIN_NAME.test(name) && !DEVICE_NAME.test(name) && (await this.namesAt(folder))?.has(name.toLowerCase()) === false)) return join(folder, name);
+    return landing(folder, name, true);
+  }
+
+  /** フォルダの中の名前（小文字に揃えた物）。読めないフォルダは undefined（中に何が在るか分からないので、名前ごとに辿る）。 */
+  private async namesAt(folder: string): Promise<Set<string> | undefined> {
+    if (!this.listed.has(folder)) {
+      this.listed.set(folder, await readdir(folder).then((names) => new Set(names.map((n) => n.normalize('NFC').toLowerCase())), () => undefined));
+    }
+    return this.listed.get(folder);
   }
 
   /** 別の機械の道（`\\server\…`）か。辿ると相手につなぎに行くので、綴りだけで決める。 */
@@ -954,7 +976,7 @@ class Walk {
 
   private async escapes(base: string, path: string, kind: WriteTarget['kind']): Promise<boolean> {
     if (this.elsewhere(path)) return true;
-    const at = await landing(base, path, kind !== 'name');
+    const at = await this.landed(base, path, kind !== 'name');
     if (at === undefined) return true;
     const rel = relative(this.realRoot, at);
     // `...` を外と読むのは、末尾の点を落とす Windows だけ（sh では、ただの名前）
