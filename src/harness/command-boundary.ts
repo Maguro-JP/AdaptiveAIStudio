@@ -83,6 +83,24 @@ const MAKES_NO_FOLDER = new Set([
   'ls', 'mkdir', 'printf', 'ps', 'pwd', 'read', 'readlink', 'realpath', 'return', 'rm', 'rmdir', 'sed', 'seq', 'set', 'shift', 'sleep', 'sort', 'stat', 'tail', 'tee', 'test', 'touch', 'tr',
   'true', 'truncate', 'type', 'uniq', 'unlink', 'unset', 'wait', 'wc', 'which', 'whoami',
 ]);
+/** 作業ツリーにフォルダを作らない git のサブコマンド（読むだけの物と、.git の中だけを書く物）。ここに無い物（checkout・clone・別名）は、作りうる物と見る。 */
+const GIT_MAKES_NO_FOLDER = new Set([
+  'add', 'blame', 'branch', 'cat-file', 'check-attr', 'check-ignore', 'commit', 'config', 'count-objects', 'describe', 'diff', 'fetch', 'fsck', 'gc', 'grep', 'help', 'log',
+  'ls-files', 'ls-remote', 'ls-tree', 'merge-base', 'name-rev', 'push', 'reflog', 'remote', 'rev-list', 'rev-parse', 'shortlog', 'show', 'status', 'tag', 'var', 'version',
+]);
+/** git の前に付く選択肢のうち、値を次の語で取る物。 */
+const GIT_VALUED = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+/** git のサブコマンド（前に付く選択肢を飛ばした、最初の語）。 */
+function gitSub(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = spelled(args[i]!);
+    if (!a.startsWith('-')) return a;
+    if (GIT_VALUED.has(a)) i += 1;
+  }
+  return '';
+}
+/** ループの本体を読み直す数の上限。 */
+const MAX_LOOP_PASSES = 8;
 /** 成功と失敗のどちらにもなる命令（調べるための命令）。 */
 const ASKS = new Set(['((', 'cmp', 'diff', 'grep', 'read', 'which']);
 
@@ -400,9 +418,20 @@ class Walk {
       }
       case 'loop': {
         const { breaks } = this;
-        this.breaks = [];
-        const [yes, no] = node.test ? part(await this.script(node.test, worlds, depth + 1), depth, !node.until) : [worlds, []];
-        const out = [...await this.script(node.body, yes, depth + 1), ...this.breaks, ...no];
+        const out: World[] = [];
+        // 本体が場所を変えるループ（`touch q; cd ..`）は、2 回目からは、変わった場所で走る。まだ見ていない場所が出なくなるまで、
+        // 回る数（`for i in 1 2` の 2。分からなければ上限）だけ、本体を読み直す（1 回分しか追わず、2 回目の外への書き込みを読み落としていた。帳簿の B-045）
+        const seen = new Set(worlds.map(placeOf));
+        const most = Math.max(1, Math.min(node.times ?? MAX_LOOP_PASSES, MAX_LOOP_PASSES));
+        let enter = worlds;
+        for (let pass = 0; pass < most && enter.length > 0 && this.found === undefined && !this.gaveUp; pass += 1) {
+          this.breaks = [];
+          const [yes, no] = node.test ? part(await this.script(node.test, enter, depth + 1), depth, !node.until) : [enter, []];
+          const after = [...await this.script(node.body, yes, depth + 1), ...this.breaks];
+          out.push(...after, ...no);
+          enter = merge(after).filter((w) => !seen.has(placeOf(w)));
+          for (const w of enter) seen.add(placeOf(w));
+        }
         this.breaks = breaks;
         return merge(out.map((w) => ({ ...w, ok: true })));
       }
@@ -491,7 +520,9 @@ class Walk {
     if (SHELLS.has(head) || head === 'eval') await this.shellText(words, head, args, { ...w, homeDir: home }, dirs, depth);
     else await this.packageScripts(words, head.replace(/\.(cmd|ps1)$/, ''), args, { ...w, homeDir: home }, dirs, depth);
     if (this.found !== undefined) return [];
-    if (!MAKES_NO_FOLDER.has(head) && !w.ghost) this.ran = true;
+    // フォルダを作らない命令（git の読むだけのサブコマンドも）の後ろの、無いフォルダへの `cd` は、失敗する
+    const quiet = MAKES_NO_FOLDER.has(head) || (head === 'git' && GIT_MAKES_NO_FOLDER.has(gitSub(args)));
+    if (!quiet && !w.ghost) this.ran = true;
     if (head === 'true' || head === ':') return outcomes(w, true, depth);
     if (head === 'false') return outcomes(w, false, depth);
     if (head === 'test' || head === '[' || head === '[[') return outcomes(w, await this.test(head === 'test' ? args : args.slice(0, -1), w), depth);
@@ -945,11 +976,13 @@ class Walk {
   }
 
   /** 書き込む道が作業場の外なら、`found` に入れる。集めるときは、中の道も `writes` に入れる。 */
-  private async check(target: WriteTarget, w: World, dirs: readonly string[]): Promise<void> {
+  private async check(target: WriteTarget, w: World, dirs: readonly string[], wide = false): Promise<void> {
     if (this.found !== undefined || (!this.writes && target.path === UNKNOWN_WRITE) || SINK.test(spelled(target.path))) return;
     const base = this.baseOf(target, w, dirs);
     const path = this.pathOf(target.path, w);
     if (target.path !== UNKNOWN_WRITE) this.touched.add(resolve(base, path));
+    // bash は、波括弧の並び（`touch {a,../q}`）を、語ごとに広げる。/bin/sh が bash の機械では広がるので、広げた名前でも照らす
+    if (!wide && this.shell !== 'cmd' && target.path !== UNKNOWN_WRITE) for (const path of braced(target.path)) await this.check({ ...target, path }, w, dirs, true);
     if (this.writes) await this.collect(this.writes, target, base, path);
     else if (await this.escapes(base, path, target.kind)) this.found = spelled(target.path);
     if (target.path === UNKNOWN_WRITE) return;
@@ -1055,6 +1088,42 @@ function real(w: World): World {
   return rest;
 }
 const fading = (w: World, depth: number): World => ({ ...w, fade: Math.min(w.fade ?? depth, depth) });
+/** 様子の、場所だけを比べる鍵（ループの次の回が、前と違う場所で始まるかを見る）。 */
+const placeOf = (w: World): string => JSON.stringify([w.cwd ?? 0, w.homeDir ?? 0, w.stack.map((s) => s ?? 0), w.fade ?? -1, w.ghost ?? false]);
+
+/** いちばん外の、最初の波括弧の並び（`pre{a,b}post`）を 1 段だけ広げた語。並びが無ければ空。コンマの無い `{a}` と、数の並び（`{1..3}`）は、広がらない。 */
+function bracedOnce(word: string): string[] {
+  for (let open = word.indexOf('{'); open >= 0; open = word.indexOf('{', open + 1)) {
+    const commas: number[] = [];
+    for (let i = open, level = 0; i < word.length; i += 1) {
+      const c = word[i]!;
+      if (c === '{') level += 1;
+      else if (c === ',' && level === 1) commas.push(i);
+      else if (c === '}' && (level -= 1) === 0) {
+        if (commas.length === 0) break;
+        const cuts = [open, ...commas, i];
+        return cuts.slice(0, -1).map((at, n) => word.slice(0, open) + word.slice(at + 1, cuts[n + 1]) + word.slice(i + 1));
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * bash の波括弧の並びを、入れ子も後ろの並びも、全部広げた語（広がらない語なら空）。数の並びは、フォルダを変えないので、広げない。
+ * 広げる数は MAX_NAMES まで（普通の命令では届かない）。超えた分は、広げきらない綴りのまま返す。
+ */
+function braced(word: string): string[] {
+  const out: string[] = [];
+  const queue = [word];
+  for (let steps = 0; queue.length > 0 && steps < MAX_NAMES * 4 && out.length + queue.length <= MAX_NAMES; steps += 1) {
+    const next = queue.shift()!;
+    const parts = bracedOnce(next);
+    if (parts.length > 0) queue.push(...parts);
+    else if (next !== word) out.push(next);
+  }
+  return [...out, ...queue.filter((w) => w !== word)];
+}
 const ghost = (w: World, depth: number): World => ({ ...fading(w, depth), ghost: true });
 const flip = (o: Outcome, negate: boolean): Outcome => (!negate || o === 'either' ? o : o === 'likely' ? 'either' : !o);
 

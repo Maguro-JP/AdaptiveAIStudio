@@ -32,7 +32,8 @@ export type Node = Common & (
   | { type: 'group'; sub: boolean; body: Script }
   | { type: 'if'; arms: Array<{ test: Script; body: Script }>; otherwise?: Script }
   /** `test` の無いものは `for`。 */
-  | { type: 'loop'; test?: Script; until: boolean; body: Script }
+  /** `times` は、回る数が書いてあるときの数（`for i in a b` の 2）。 */
+  | { type: 'loop'; test?: Script; until: boolean; body: Script; times?: number }
   | { type: 'case'; word: string; arms: Array<{ patterns: string[]; body: Script; fall: boolean }> }
   | { type: 'function'; name: string; body: Node }
   /** cmd の `if` の条件。`exist` は `if exist x` の x（ほかの条件では undefined）。 */
@@ -293,12 +294,16 @@ class ShReader extends Reader {
           const end = this.arithmeticEnd(at.at);
           if (end >= 0) { this.take(); this.arithmetic(end, node.subs); }
         }
+        const listed: string[] = [];
         while (this.peek().kind !== 'op' && !this.at('do')) {
           const w = this.take();
-          if (w.kind === 'word') node.subs.push(...w.subs);
+          if (w.kind === 'word') { node.subs.push(...w.subs); listed.push(w.text); }
         }
         this.until('do');
-        return this.redirects({ ...node, type: 'loop', until: false, body: this.until('done') });
+        // `for 名前 in 語…` は、語の数だけ回る。走るときに決まる語（変数・`*`・波括弧）が在れば、数は分からない
+        const given = listed[1] === 'in' ? listed.slice(2) : undefined;
+        const times = given?.every((w) => !isDynamic(w) && !hasGlob(w) && !w.includes('{')) ? given.length : undefined;
+        return this.redirects({ ...node, type: 'loop', until: false, body: this.until('done'), ...(times === undefined ? {} : { times }) });
       }
       case 'case': return this.redirects(this.cases(node));
       case 'function': {
@@ -753,11 +758,13 @@ class CmdReader extends Reader {
     while (this.text().toLowerCase() === '/i') this.take();
     if (this.text().toLowerCase() === 'not') { this.take(); negate = true; }
     const first = this.text();
+    // `"%1"==""` は、右が空の文字列の比べ方。引用符を外すと `==` で終わるが、次の語は、もう命令
+    const whole = first.endsWith('==') && this.src.slice(this.i - 2, this.i) === '""';
     this.take();
     if (first.toLowerCase() === 'exist') {
       path = this.text();
       this.take();
-    } else if (['errorlevel', 'defined', 'cmdextversion'].includes(first.toLowerCase()) || first.endsWith('==')) this.take();
+    } else if (['errorlevel', 'defined', 'cmdextversion'].includes(first.toLowerCase()) || (first.endsWith('==') && !whole)) this.take();
     else if (!first.includes('==')) {
       // `a == b`・`a ==b`・`a equ b`
       const by = this.text();

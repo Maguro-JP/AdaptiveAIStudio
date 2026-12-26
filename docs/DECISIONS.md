@@ -190,6 +190,7 @@
 - フォルダに無い名前は、辿らずに、その名前のまま読む
 - 決まりに命令を訊く試験は、殻を名指す
 - npm が node_modules を組み直す命令は、dependencies の scripts を走らせる物として読む
+- ループは場所が変わらなくなるまで読み直し、波括弧は広げて照らす
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14807,3 +14808,12 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 選ばなかった案: node_modules の中身を判定の時に読んで、変わらないと分かるときだけ通す（同じ命令の前の方で作れる。lock が挙げていれば入る。読む物が増えるほど、崩し方も増える）
 - 読まない物（文書に書いた）: 殻でない物に本文を渡す `--script-shell`、命令を書かない `npm explore`、包みのツールそのものが書く先（今いるフォルダ、pack の行き先、`--cache`・`--logs-dir`、`-g --prefix`）。作業場の外へ移ってから入れる形（`cd .. && npm install`）は、今は通る。読むようにするかは、次の開発の候補（自律の回での決定。利用者は言っていない）
 - 触る場所: `src/harness/package-calls.ts`（`npmCalls` の `changes`・`installs`・`init`・`explore`）、`src/harness/command-boundary.ts`（`packageScripts`・`npmRoots`）、`test/npm-reify-and-explore.test.ts`
+
+## 2026-12-26 ループは場所が変わらなくなるまで読み直し、波括弧は広げて照らす
+
+- 決めたこと（帳簿の B-045）: 守りが命令を読むとき、(1) ループの本体は、次の回が前と違う場所で始まるなら、読み直す。回る数が書いてあれば（`for i in a b` の 2）その数まで、分からなければ 8 回まで。(2) bash の波括弧の並び（`{a,../q}`）は、広げた名前でも照らす。(3) フォルダを作らない git のサブコマンド（status・log・diff・add・commit・fetch など）の後ろの、無いフォルダへの `cd` は、失敗する物として読む。(4) cmd の `if "%1"=="" 命令` は、右が空の文字列の比べ方として読む
+- 理由: どれも、外へ書けるのに通っていた。本物の sh と bash で、`git status; cd none; echo x > ../o` と `for i in 1 2; do touch q; cd ..; done` が、作業場の外に書くのを見た。`touch {a,../q}` は、dash では広がらず、bash では外に q を作った（/bin/sh が bash の機械と、scripts の本文を bash で走らせる形で起きる）
+- 止めすぎになる形: 引用符の中の波括弧（`touch "{a,../q}"`。殻の読み手は、引用符の中かどうかを、語に残さない）、リダイレクトの先の波括弧（bash は、あいまいなリダイレクトとして断る）、回る数の分からないループが、上のフォルダへ 1 つずつ上がる形。どれも、外を指す名前を書いた命令なので、止める側に倒した
+- 選ばなかった案: ループを 2 回だけ読む（深い所から始めて、3 回目で外へ出る形を読み落とす）。無いフォルダへの `cd` を、どの命令の後ろでも失敗する物として読む（フォルダを作る命令（`npm run build; cd dist; cp ../a .`）の後ろで止めすぎになる。前からの決まりのまま、作らないと分かる命令だけを足した）
+- 確かめていないこと: Windows の実機の cmd.exe での `if "%1"==""`（cmd の読み方を名指した試験で確かめた）、zsh と ksh の波括弧（自律の回での決定。利用者は言っていない）
+- 触る場所: `src/harness/command-boundary.ts`（`node` の loop・`braced`・`GIT_MAKES_NO_FOLDER`・`MAX_LOOP_PASSES`）、`src/harness/shell-words.ts`（for の `times`・cmd の `branch`）、`test/command-unread-forms.test.ts`
