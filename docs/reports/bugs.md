@@ -1336,3 +1336,17 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-26 17:21
 - 担当: 親（B-099。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:11）
 - 根拠: 2026-12-26、親が実行: 配る形をリポジトリの外に組んで全部の試験を回すと、直す前は bundle-target の 1 本だけが、git ls-files が答えられずに落ちた（5722 本のうち 1 本）。飛ばす手を付けたあとは、リポジトリの外に組んだ配る形の中の全部の試験が通る（5734 本、落ちた物 0）。配る形の確かめ（check-bundle.mjs）は、リポジトリの外に組む形にし、一時の場所が clone の中なら止まる（試験 test/bundle-tests.test.ts）。画面を起こしたあとの smoke は、この機械にモデルを読むライブラリが無く、返ってくる の 1 件で止まるので、CI の Windows で見る
+
+## B-100 配った先（同梱の Node 24）で、自己診断（npm run selftest）の「検査」が、試験が全部通っていても NG（?件通過 — 失敗あり）と出る。Node 24 は、試験の出力の既定の形が spec（ℹ fail 0）で、読む側（src/cli/tests-verdict.ts の testsPassed と selftest.ts の件数の読み）は TAP（# fail 0）しか読まない。出ている版（v0.14.1。同梱は v24.18.0）にも入っている。試験の走らせ役（scripts/run-tests.mjs）の「落ちた試験」の一覧も、Node 24 では出ない
+- 重さ: 重い
+- 状態: 修正済み
+- 見つけた日: 2026-12-26 17:50
+- 知った所: PR #356 の Actions（windows-latest / Node 24.x の落ち）を調べて、親が見つけた
+- Issue: #357
+- 症状: 配った先（同梱の Node 24）で、自己診断（npm run selftest）の「検査」が、試験が全部通っていても NG（?件通過 — 失敗あり）と出る。Node 24 は、試験の出力の既定の形が spec（ℹ fail 0）で、読む側（src/cli/tests-verdict.ts の testsPassed と selftest.ts の件数の読み）は TAP（# fail 0）しか読まない。出ている版（v0.14.1。同梱は v24.18.0）にも入っている。試験の走らせ役（scripts/run-tests.mjs）の「落ちた試験」の一覧も、Node 24 では出ない
+- 再現の手順: Node 24 で node scripts/run-tests.mjs node-flags を回すと、終了コード 0 で、出力は ℹ tests 2・ℹ pass 2・ℹ fail 0（# fail 0 の行は無い）。その出力を testsPassed(text, 0) に渡すと false、件数の読みは ? になる（手元の Node v24.22.3 で見た。Node 22 では # fail 0 が出て true）
+- 直したコミット: 8db6bf5
+- 修正版:
+- 直した日: 2026-12-26 17:53
+- 担当: 親（B-100。エージェントは 24 時間の予算を使い切っているので、親が直す）（2026-12-26 17:50）
+- 根拠: 2026-12-26、親が実行: Node v24.22.3 で node scripts/run-tests.mjs node-flags を回すと、直す前は ℹ fail 0 の形で、testsPassed が false、件数の読みが ? になった。再現の試験（test/tests-verdict.test.ts）は、直す前は Node 24 で落ち（Node 22 では通る）、走らせ役に --test-reporter=tap を足したあとは、Node 22 と 24 のどちらでも通る。関わる試験 32 本も、どちらでも通る。Windows は CI が見る。出ている版の直しは、判断待ちの 19
