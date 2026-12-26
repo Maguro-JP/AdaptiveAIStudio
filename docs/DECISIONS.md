@@ -183,6 +183,7 @@
 - スマホの縦も横も小さい画面は、承認が在る間だけ、見出しと書く欄を低くする
 - ブロックの画面は、幅の狭いウィンドウでは、列の入れ物の中を横に動かす
 - 命令に書かれた正規表現は、時間の上限つきで名前に当てる
+- `git config 名前 値 --global` は、止めたままにする
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14732,3 +14733,11 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 走らせる文: vm に渡す文は、決まった 1 行（`names.filter((name) => re.test(name))`）で、命令の文字は入らない
 - 触る場所: `src/harness/bounded-match.ts`、`src/harness/package-scripts.ts`、`src/harness/package-calls.ts`、`src/harness/package-manifest.ts`、`test/bounded-match.test.ts`
 - 確かめていないこと: Windows と macOS、Node 22 のほかの版（自律の回での決定。利用者は言っていない）
+
+## 2026-12-26 `git config 名前 値 --global` は、止めたままにする
+
+- 決めたこと: 作業場の外の決まりは、`git config user.name x --global` のように、名前と値の後ろに `--global` を書いた形も、利用者のフォルダ（`~/.gitconfig`）への書き込みとして止める（今のまま。帳簿の B-043 は、直さない物にした）
+- 確かめたこと: git 2.43.0 は、最初の選択肢でない語で選択肢を読むのをやめるので、この形では、利用者のフォルダには何も書かず、作業場の `.git/config` に書く（親が、一時のリポジトリと一時の HOME で確かめた）
+- 理由: ほかの版の git と、`git config set` の形で、後ろの `--global` を選択肢として読むかを、確かめられていない。読む版が在れば、通すと、外へ書ける穴になる。この綴りは、書いた側の狙いどおりには動かないので、止めても困らない
+- 選ばなかった案: git 2.43.0 の読み方に合わせて通す（版で読み方が変わると、守りが抜ける）
+- 触る場所: 無い（`src/harness/` の、git の選択肢の読み方は、今のまま）（自律の回での決定。利用者は言っていない）

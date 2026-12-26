@@ -560,7 +560,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-043 作業場の外の決まりが、git config a.b c --global を止める（止めすぎ）
 - 重さ: 軽い
-- 状態: 未修正
+- 状態: 対象外
 - 見つけた日: 2026-12-23 12:07
 - 知った所: long-dev 2026-12-23（B-033・B-034 の確かめ役の報告）
 - Issue: #289
@@ -569,6 +569,7 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 根拠: 2026-12-26、親が git 2.43.0 で確かめた: git config user.name x --global は、終了コード 0 で、利用者のフォルダには何も書かず、作業場の .git/config に name = x を書く（--global は、選択肢ではなく、3 つ目の語として読まれる）。止めたままにする訳: (1) ほかの版の git と、git config set の形で、後ろの --global を選択肢として読むかを、確かめられていない（読む版が在れば、外へ書ける穴になる）。(2) この綴りは、書いた側の狙い（利用者の設定に書く）どおりには動かないので、止めても困らない。正しい綴り（git config --global …）も、外への書き込みとして止まる
 
 ## B-044 npm uninstall と bun remove を、消す物が無くて scripts を走らせないときも止める（止めすぎ）
 - 重さ: 軽い
