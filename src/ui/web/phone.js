@@ -119,11 +119,19 @@ function approval(id, request) {
   const box = document.createElement('div');
   box.className = 'approval';
   box.dataset.approval = id;
-  const what = request.kind === 'write' ? `${request.path} を書き換えます`
+  // ファイル名を先に出し、フォルダは後ろに回す（パスの頭から出すと、長いパスでファイル名が隠れたまま「許可」を押せる）
+  const path = String(request.path ?? '');
+  const cut = path.lastIndexOf('/');
+  const what = request.kind === 'write' ? `${path.slice(cut + 1)} を書き換えます`
     : request.kind === 'command' ? 'コマンドを動かします'
     : request.kind === 'network' ? '外へ取りに行きます' : '確かめてください';
   const h = document.createElement('strong');
   h.textContent = what;
+  if (request.kind === 'write' && cut >= 0) {
+    const where = document.createElement('span');
+    where.textContent = `場所: ${path.slice(0, cut) || '/'}`;
+    h.append(where);
+  }
   const pre = document.createElement('pre');
   pre.textContent = request.command ?? request.url ?? request.diff ?? request.summary ?? '';
   const row = document.createElement('div');

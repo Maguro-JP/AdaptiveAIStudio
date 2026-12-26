@@ -2,6 +2,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp.ts';
 
@@ -94,6 +95,27 @@ describe('スマホの画面の押す所', () => {
     }
     // 低い画面の行の高さを 0 まで縮める指定にすると、文の下限が札の外へはみ出す
     assert.doesNotMatch(rule('.approval').get('grid-template') ?? '', /minmax\(0, 1fr\) \//, '文の行が 0 まで縮む');
+
+    // 見出しは、行の切れ目ちょうどで切れることがある。続きを知らせる帯が無いと、全部見えていると思って押せる
+    assert.match(rule('.approval strong').get('background') ?? '', /\blocal\b.*\bscroll\b/, '見出しに続きを知らせる帯が無い');
+  });
+
+  // 見出しがパスの頭から始まっていたので、長いパスでは後ろのファイル名が隠れたまま「許可」を押せた
+  test('書き換えの承認の見出しは、ファイル名が先で、フォルダはその後ろに出る', async () => {
+    const js = await readFile(fileURLToPath(new URL('../src/ui/web/phone.js', import.meta.url)), 'utf8');
+    const source = /^function approval\([\s\S]*?^\}/m.exec(js)?.[0]; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+    assert.ok(source, 'phone.js に approval が無い');
+    /** 見出しに入った文を、入った順に返す（頁の代わりは、approval が使う分だけ）。 */
+    const heading = (path: string): string[] => {
+      type Node = { tag: string; dataset: object; children: (Node | string)[]; textContent: string; append(...x: (Node | string)[]): void };
+      const make = (tag: string): Node => ({ tag, dataset: {}, children: [], textContent: '', append(...x) { this.children.push(...x); } });
+      const list = make('div');
+      runInNewContext(`${source}\napproval('a1', request);`, { document: { createElement: make }, $: () => list, request: { kind: 'write', path, diff: '+a' } });
+      const strong = (list.children[0] as Node).children.find((x) => typeof x !== 'string' && x.tag === 'strong') as Node;
+      return [strong.textContent, ...strong.children.map((x) => (typeof x === 'string' ? x : x.textContent))].filter((x) => x !== '');
+    };
+    assert.deepEqual(heading('packages/server/src/ApprovalListItem.test.ts'), ['ApprovalListItem.test.ts を書き換えます', '場所: packages/server/src']);
+    assert.deepEqual(heading('README.md'), ['README.md を書き換えます']);
   });
 });
 

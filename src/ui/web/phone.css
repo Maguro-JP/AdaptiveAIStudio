@@ -81,7 +81,11 @@ button:disabled { opacity: .55; }
    文は 2 行より縮めない（読めない物を許可させない）。並びの高さの下限は、見出し・文の 2 行・押す物が入る高さ。15rem は見出しと切り替えと書く欄の分 */
 .approvals { flex: none; max-height: max(13.4rem, min(55dvh, 100dvh - 15rem)); overflow-y: auto; padding: 0 12px; }
 .approval { display: flex; flex-direction: column; max-height: calc(100% - 8px); border: 1px solid var(--accent); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; background: var(--surface); }
-.approval strong { flex: none; max-height: 5.4em; overflow-y: auto; overflow-wrap: anywhere; }
+/* 見出しに続きが在る間は、下の端に濃い帯を出す（行の切れ目ちょうどで切れると、続きが在ると分からない）。
+   帯は動かず（scroll）、中身と一緒に動く地の色（local）が、終わりまで動かしたときと、全部見えているときに隠す */
+.approval strong { flex: none; max-height: 5.4em; overflow-y: auto; overflow-wrap: anywhere;
+  background: linear-gradient(var(--surface), var(--surface)) bottom / 100% 6px no-repeat local, linear-gradient(transparent, var(--accent)) bottom / 100% 6px no-repeat scroll; }
+.approval strong span { display: block; word-break: break-all; color: var(--dim); font-size: .85rem; font-weight: 400; }
 .approval pre { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 3.1em; max-height: 30vh; overflow: auto; font-size: .85rem; margin: 6px 0; }
 .approval .row { flex: none; display: flex; gap: 8px; }
 .approval .row button { flex: 1; }
