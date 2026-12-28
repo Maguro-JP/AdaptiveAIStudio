@@ -38,6 +38,16 @@ test('CI の ideas が check-ideas を回す（入力 ideas のときだけ動�
   assert.match(ci, /^ {6}ideas:\n/m, '入力 ideas が無い');
   assert.match(ci, /^ {2}ideas:\n(?: {4}.*\n)*? {4}if: inputs\.ideas\n/m, 'ジョブ ideas が、入力 ideas で動く形になっていない');
 });
+test('入力 ideas で、setup.exe で Windows に入れた形でも check-ideas を回す', sourceOnly, () => {
+  const ci = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const job = /^ {2}ideas-setup:\n(?:(?: {4}.*)?\n)+/m.exec(ci)?.[0] ?? '';
+  assert.match(job, /^ {4}if: inputs\.ideas\n/m, 'ジョブ ideas-setup が、入力 ideas で動く形になっていない');
+  assert.match(job, /^ {4}needs: user-setup\n/m, '組んだ setup.exe を待っていない');
+  assert.match(job, /^ {4}runs-on: windows-latest\n/m);
+  assert.match(job, /check-ideas\.mjs --start "wscript\.exe .*AdaptiveAIStudio\.vbs/, '入れた入口から起こしていない');
+  const setup = /^ {2}user-setup:\n(?:(?: {4}.*)?\n)+/m.exec(ci)?.[0] ?? '';
+  assert.match(setup, /^ {4}if: .*\|\| inputs\.ideas\b/m, 'setup.exe を組むジョブが、入力 ideas で動かない');
+});
 test('ほかの入力で回すとき・ほかの入力が無いときの切り分けに、ideas が入っている', sourceOnly, () => {
   const ci = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
   // 普段の試験と bundle は、ideas だけを回すときには動かさない（large と同じ扱い）

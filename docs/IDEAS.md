@@ -137,7 +137,7 @@
 - `test/ideas.test.ts`: データ・抽選・テーマの語・残す・もっと・組み合わせる・なぜ・蔵・磨きの返事・思いつきを置く・育てる・筋
 - `test/ideas-feeds.test.ts`: フィードの読み取り・https だけ・検問・切ると取らない・取れないとき・札の材料と出典・片づけ（手元の HTTP サーバーが fixture）
 - `test/extensions.test.ts`: 入り切り・切ると API が 404・入れ直すとデータが戻る・片づけ
-- `scripts/check-ideas.mjs`: 入れた形の本体を、モデルを置かずに起こして、画面を押して見る（`checks/ideas.ids`。CI の入力 `ideas`）
+- `scripts/check-ideas.mjs`: 入れた形の本体を、モデルを置かずに起こして、画面を押して見る（`checks/ideas.ids`。CI の入力 `ideas` が、Linux の配る形と、setup.exe で Windows に入れた形の両方で回す）
 
 ```
 node scripts/check-ideas.mjs --start "<起こす命令>" --port 4179 --shots shots
