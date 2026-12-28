@@ -137,7 +137,7 @@
 - `test/ideas.test.ts`: データ・抽選・テーマの語・残す・もっと・組み合わせる・なぜ・蔵・磨きの返事・思いつきを置く・育てる・筋
 - `test/ideas-feeds.test.ts`: フィードの読み取り・https だけ・検問・切ると取らない・取れないとき・札の材料と出典・片づけ（手元の HTTP サーバーが fixture）
 - `test/extensions.test.ts`: 入り切り・切ると API が 404・入れ直すとデータが戻る・片づけ
-- `scripts/check-ideas.mjs`: 入れた形の本体を、モデルを置かずに起こして、画面を押して見る（`checks/ideas.ids`。CI の入力 `ideas`）
+- `scripts/check-ideas.mjs`: 入れた形の本体を、モデルを置かずに起こして、画面を押して見る（`checks/ideas.ids`。CI の入力 `ideas` が、Linux の配る形と、setup.exe で Windows に入れた形の両方で回す）
 
 ```
 node scripts/check-ideas.mjs --start "<起こす命令>" --port 4179 --shots shots
@@ -146,7 +146,7 @@ node scripts/check-ideas.mjs --start "<起こす命令>" --port 4179 --shots sho
 ## 確かめていないこと
 
 - 本物のモデルで磨いた文の出来。頼む文と、返事の読み方は試験で見ていますが、本物のモデルに通した結果は見ていません
-- Windows の実機と、setup.exe で入れた形。CI の `ideas` は回していません
+- Windows の実機。setup.exe で入れた形は、CI の `ideas` が Windows のランナーで回していますが、実機では見ていません
 - 札の中身が役に立つかどうか。出る・押せる・残るは見ていますが、思いつきとしての値打ちは測っていません
 - 本物の公開のフィード。試験は手元の fixture だけで回しています。RSS 1.0（RDF）は読みません
 - 自動で採る語は、カタカナ・漢字・英字の連なりを拾うだけです。「設定画面」のように、切れ目の無い漢字は 1 語になります

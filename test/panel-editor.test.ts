@@ -1448,6 +1448,20 @@ describe('二つのパネルで同じファイルを開く', () => {
     }
   });
 
+  test('進んでいた時計で書いた合図（今よりずっと先の時刻）は、落ちたタブと見て引き取る。少し先なら、生きていると見る', async () => {
+    for (const [ahead, adopt] of [[100_000, false], [3_600_000, true]] as const) {
+      fresh();
+      const disk: Record<string, string> = { 'ahead.txt': 'one\n' };
+      localStorage.setItem('aas.draft:ahead.txt', JSON.stringify({ text: 'one\nT\n', base: 'one\n', at: Date.now(), by: 'other-tab' }));
+      localStorage.setItem('aas.live:other-tab', String(Date.now() + ahead));
+      const b = open(disk, true);
+      (b.ctx.openFile as (p: string) => void)('ahead.txt');
+      await until(() => b.area().value !== '', '開く');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(b.area().value, adopt ? 'one\nT\n' : 'one\n', `${ahead}ms 先の合図で、引き取り方が違う`);
+    }
+  });
+
   test('**タブで隠れて外れていても、並びの世代が同じなら生きている。組み直したら（世代が変わったら）引き取る**', async () => {
     fresh();
     let gen = 1;

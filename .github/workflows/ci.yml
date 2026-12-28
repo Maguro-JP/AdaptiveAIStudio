@@ -98,7 +98,7 @@ on:
         type: boolean
         default: false
       ideas:
-        description: '配る形を Linux で組み、モデルを 1 つも置かずに起こし、画面でパネル「アイデア」を出して、札を出す・語を足す・外す・もっと・なぜ・組み合わせる・残す・拡張機能を切って入れ直す、を押して見る（scripts/check-ideas.mjs の全部）。これだけを回す'
+        description: '配る形を Linux で組んだ物と、setup.exe で Windows に入れた物の両方を、モデルを 1 つも置かずに起こし、画面でパネル「アイデア」を出して、札を出す・語を足す・外す・もっと・なぜ・組み合わせる・残す・拡張機能を切って入れ直す、を押して見る（scripts/check-ideas.mjs の全部）。これだけを回す'
         type: boolean
         default: false
       github:
@@ -276,7 +276,7 @@ jobs:
   # 判定は出来たファイルを node で動かした出力（`scripts/check-user.mjs`）。
   user-setup:
     name: user / setup.exe を組む
-    if: github.event_name == 'workflow_dispatch' && (inputs.user || inputs.work || inputs.code || inputs.blocks || inputs.large || inputs.github)
+    if: github.event_name == 'workflow_dispatch' && (inputs.user || inputs.work || inputs.code || inputs.blocks || inputs.ideas || inputs.large || inputs.github)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -572,6 +572,38 @@ jobs:
         if: always()
         with:
           name: ideas-shots
+          path: shots
+          retention-days: 7
+
+  # 同じ確かめを、setup.exe で Windows に入れた形でも回す（入力は同じ ideas。blocks と同じ入れ方。足すだけ。絞らない）
+  ideas-setup:
+    name: ideas / Windows
+    if: inputs.ideas
+    needs: user-setup
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: user-setup
+      - name: setup.exe を黙って入れる
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\AdaptiveAIStudio-Setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup.exe が $($p.ExitCode) で終わりました" }
+      - name: 画面を押す部品を入れる
+        run: npm i --no-save --no-audit --no-fund playwright-core
+      - name: 入れた形で、モデルを置かずに、札を出して押せるか
+        shell: pwsh
+        run: node scripts/check-ideas.mjs --start "wscript.exe `"$env:ProgramFiles\AdaptiveAIStudio\AdaptiveAIStudio.vbs`"" --port 4179 --work "$env:RUNNER_TEMP\ideas" --shots shots --out shots/ideas.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ideas-setup-shots
           path: shots
           retention-days: 7
 

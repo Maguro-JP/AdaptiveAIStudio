@@ -152,8 +152,11 @@ export class PhoneAccess {
   /** パスフレーズを受けて、トークンを渡す。間違いが多いと、正しくてもしばらく断る（当て続けさせない）。 */
   async pair(from: string, typed: unknown): Promise<PairResult> {
     const now = this.#now();
-    const recent = (this.#fails.get(from) ?? []).filter((t) => now - t < FAIL_WINDOW_MS);
-    this.#allFails = this.#allFails.filter((t) => now - t < FAIL_WINDOW_MS);
+    // 今より先の時刻は、戻る前の時計で書いたもの。今の時刻に書き直す（締め出しは解かない。戻った分だけ延びていた長さを、10 分に収める）
+    const seen = (t: number): number => Math.min(t, now);
+    const recent = (this.#fails.get(from) ?? []).map(seen).filter((t) => now - t < FAIL_WINDOW_MS);
+    if (this.#fails.has(from)) this.#fails.set(from, recent);
+    this.#allFails = this.#allFails.map(seen).filter((t) => now - t < FAIL_WINDOW_MS);
     const blocked = recent.length >= FAILS_PER_ADDRESS ? recent : this.#allFails.length >= FAILS_TOTAL ? this.#allFails : undefined;
     if (blocked) {
       const retryAfterSec = Math.max(1, Math.ceil((blocked[0]! + FAIL_WINDOW_MS - now) / 1000));
@@ -182,7 +185,9 @@ export class PhoneAccess {
     if (!token) return false;
     const h = sha(token);
     const now = this.#now();
-    return this.#saved.tokens.some((t) => t.until > now && t.hash === h);
+    // 期限が、今から TOKEN_DAYS 日を超えて先のトークンは、進んでいた時計で渡したもの。効かせない（時計を直しても、進んでいた分だけ長く効いた）
+    const latest = now + TOKEN_DAYS * 86_400_000;
+    return this.#saved.tokens.some((t) => t.until > now && t.until <= latest && t.hash === h);
   }
 
   async #save(): Promise<void> {

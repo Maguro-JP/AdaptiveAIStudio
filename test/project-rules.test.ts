@@ -87,6 +87,21 @@ describe('置き場の決まりを読む', () => {
     // 間隔を過ぎたら、直したものが効く。
     assert.ok((await rules.block(1000, at + 2_000)).includes('後の決まり'), '直しても効かない');
   });
+
+  test('時計が戻ったら読み直す（前に見た時刻が今より先でも、前に読んだものを使い続けない）', async () => {
+    const dir = await tempDir('aas-rules-back-');
+    await writeFile(join(dir, 'AGENTS.md'), '前の決まり');
+    const rules = new ProjectRules(dir, 1_000);
+    const at = 10_000_000;
+    assert.ok((await rules.block(1000, at)).includes('前の決まり'));
+
+    await writeFile(join(dir, 'AGENTS.md'), '後の決まり');
+    // 時計が 1 時間戻った。前に見た時刻は、今より先になる
+    assert.ok((await rules.block(1000, at - 3_600_000)).includes('後の決まり'), '時計が戻った分の時間、読み直していない');
+    // 読み直したあとは、今の時計で数える（間隔の内は、読み直さない）
+    await writeFile(join(dir, 'AGENTS.md'), 'その後の決まり');
+    assert.ok((await rules.block(1000, at - 3_600_000 + 100)).includes('後の決まり'), '毎回読み直している');
+  });
 });
 
 /**

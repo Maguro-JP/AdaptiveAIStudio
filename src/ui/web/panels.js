@@ -2732,7 +2732,9 @@ export const PANELS = {
       if (EDITORS_HERE.has(who)) return !EDITORS_HERE.get(who)();
       try {
         const at = Number(localStorage.getItem(LIVE_AT(who)));
-        return Number.isFinite(at) && at > 0 && Date.now() - at < LIVE_MS;
+        // 今より LIVE_MS を超えて先の時刻は、進んでいた時計で書いたもの。落ちたタブと見る（時計が追いつくまで、直しを引き取れなかった）
+        const now = Date.now();
+        return Number.isFinite(at) && at > 0 && now - at < LIVE_MS && now >= at - LIVE_MS;
       } catch { return false; }
     };
     /**

@@ -273,7 +273,8 @@ describe('画面に出す日課', () => {
   });
 
   test('**済んだ記録は、済んだ時刻として出る**', () => {
-    const now = Date.parse('2026-09-19T12:00:00+09:00');
+    // 期は機械の時間帯の日付で数えるので、今も機械の時間帯で書く（+09:00 だと、遅れた時間帯では前の日の期になる）
+    const now = at('2026-09-19T12:00:00');
     const board = dutyBoard([{
       dutyId: 'daily-sweep', lastPeriod: '2026-09-19', lastAt: now - 3600_000,
       completions: 4, missed: 1,
