@@ -203,6 +203,7 @@
 - 動いている版は、`ps` の出力から、行を切らせずに、ASCII でない所を決め打ちにせずに探す
 - push の手前の確かめは、配る形を、空白と全角の入った道に置いて回す。ProgramData に見立てた場所が変わらないことも見る
 - 配る形の確かめ（check:bundle）も、空白と全角の入った道に組む（前の節の、Windows の書き方を直す）
+- 試験には、利用者の git の設定から、署名を付ける設定だけを外して渡す
 - C: 直下を汚さない
 - 根を散らかさない
 - Actions は、断ってから回す
@@ -14968,3 +14969,13 @@ installer・入口（start.cmd・start.sh）・bundle の組み立てを、読�
 - 確かめ: 手元（Linux）では、試験の段（全部の試験）と、画面を起こす段が、空白と全角の入った道で通る。smoke は、この機械にモデルを読むライブラリが無いので、前と同じ所（「返ってくる」）で止まる
 - 触る場所: `scripts/check-bundle.mjs`、`test/bundle-tests.test.ts`
 - 確かめていないこと: Windows での回り方（この PR のブランチで、CI の bundle / Windows を手で起こして見る）（自律の回での決定。利用者は言っていない）
+
+## 2026-12-28 試験には、利用者の git の設定から、署名を付ける設定だけを外して渡す
+
+- 決めたこと（帳簿の B-105）: 試験の走らせ役（`scripts/run-tests.mjs` の `giveGitConfig`）は、利用者の git の設定（`GIT_CONFIG_GLOBAL`、`~/.gitconfig`、`XDG_CONFIG_HOME` の下）を取り込んだうえで、`commit.gpgsign` と `tag.gpgsign` だけを false にした設定を、試験の家に書いて、それを試験に渡す
+- 理由: 走らせ役は、利用者の `.gitconfig` を、そのまま試験に渡していた。コミットに署名を付ける設定の機械で、署名のツールが動かないと（鍵が無い、端末が無い）、一時のリポジトリに見本を積む試験の `git commit` が落ちる。自己診断（selftest）は、同じ走らせ役で全部の試験を回すので、壊れていない製品を NG と言う
+- 見つけ方: 外へのネットワークを塞いで全部の試験を回したら、署名のツールが動かずに落ちたのを、署名の設定だけに分けて確かめた
+- 確かめ: 署名を付けられない設定の家で、直す前の走らせ役では、3 つの試験のファイルが tests 25・fail 16。直したあとは、同じ物を含む 6 つのファイルが tests 149・fail 0。足した再現の試験（`test/run-tests-scratch.test.ts`）は、設定の在る所の 3 通り（`~/.gitconfig`、XDG、`GIT_CONFIG_GLOBAL`）で見る
+- 選ばなかった案: `GIT_CONFIG_COUNT` で外す（リポジトリの設定より強いので、署名を求めることを確かめる試験が、自分のリポジトリに入れた設定まで消える）。試験の 1 本ずつに `-c commit.gpgsign=false` を付ける（次に書いた試験で戻る。走らせ役の側で外すのが、`AAS_HOME` や ProgramData と同じ形）
+- 触る場所: `scripts/run-tests.mjs`、`test/run-tests-scratch.test.ts`
+- 確かめていないこと: Windows の実機。selftest を通した回。配る形の中での回（自律の回での決定。利用者は言っていない）

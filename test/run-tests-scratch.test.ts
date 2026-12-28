@@ -5,6 +5,7 @@ import { mkdir, readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { promisify } from 'node:util';
+import { onlyWithGit } from './git-here.ts';
 import { tempDir } from './tmp.ts';
 import { cleanAasEnv } from './env.ts';
 import { installRoot } from '../src/core/home.ts';
@@ -94,5 +95,39 @@ test('**利用者の名前が全角の機械でも、試験が起こす片付け
     assert.deepEqual((await readdir(models)).sort(), ['real-big.gguf.part', 'real-big.gguf.part.tag', 'real-model.gguf'],
       `本物の ProgramData の下を、片付けが変えた（${platform}）:\n${said.slice(-800)}`);
     assert.deepEqual(await readdir(join(home, 'models')), [], `片付けが、仮の根の下の古い取りかけを消していない（${platform}）:\n${said.slice(-800)}`);
+  }
+});
+
+/*
+ * コミットに署名を付ける設定の機械でも、試験は通る（帳簿の B-105）。
+ *
+ * 走らせ役は、利用者の git の設定を試験に渡す。署名の設定（commit.gpgsign）もそのまま渡していた間は、署名のツールが
+ * 動かない所（鍵のパスフレーズを聞けない、鍵が抜けている）で、一時のリポジトリに見本を積む試験が落ち、自己診断が NG と言った。
+ * 走らせ役そのものを、署名を付けられない利用者の設定で起こして、見本を積む試験が通ることを見る。
+ */
+test('**署名を付ける設定（commit.gpgsign）の機械で、署名を付けられなくても、見本を積む試験は通る**', onlyWithGit, async () => {
+  const signing = '[user]\n\tname = t\n\temail = t@example.invalid\n\tsigningkey = none\n'
+    + '[commit]\n\tgpgsign = true\n[gpg]\n\tformat = openpgp\n\tprogram = aas-no-such-signer\n';
+  // 設定ファイルの在る所は三通り。どれから読んでも、同じになる
+  for (const from of ['home', 'xdg', 'env'] as const) {
+    const box = await tempDir('aas-signing-');
+    const env = cleanAasEnv({ HOME: box, USERPROFILE: box, NO_COLOR: '1' });
+    // NODE_TEST_CONTEXT を継ぐと、子は中身を走らせずに終わる（test/installed-env.test.ts）
+    for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'GIT_CONFIG_GLOBAL', 'XDG_CONFIG_HOME']) delete env[key];
+    if (from === 'home') await writeFile(join(box, '.gitconfig'), signing);
+    if (from === 'xdg') {
+      env.XDG_CONFIG_HOME = join(box, 'xdg');
+      await mkdir(join(box, 'xdg', 'git'), { recursive: true });
+      await writeFile(join(box, 'xdg', 'git', 'config'), signing);
+    }
+    if (from === 'env') {
+      env.GIT_CONFIG_GLOBAL = join(box, 'my-gitconfig');
+      await writeFile(env.GIT_CONFIG_GLOBAL, signing);
+    }
+    const out = await promisify(execFile)(process.execPath, [join(installRoot(), 'scripts', 'run-tests.mjs'), 'elsewhere-edits'], { env, timeout: 120_000 })
+      .catch((e: { stdout?: string; stderr?: string }) => e);
+    const said = `${out.stdout ?? ''}${out.stderr ?? ''}`;
+    assert.match(said, /^# pass [1-9]/m, `子が中身を通していない（${from}）:\n${said.slice(-1500)}`);
+    assert.match(said, /^# fail 0$/m, `署名を付けられない機械で落ちる（${from}）:\n${said.slice(-1500)}`);
   }
 });
