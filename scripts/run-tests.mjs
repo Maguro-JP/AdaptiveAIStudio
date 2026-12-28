@@ -11,7 +11,7 @@
  *   node scripts/run-tests.mjs            すべて
  *   node scripts/run-tests.mjs gguf env   名前に含むものだけ
  */
-import { readdirSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +88,31 @@ export function failedNames(text) {
 export function hideProgramData(env, scratch, platform = process.platform) {
   for (const key of Object.keys(env)) if (key.toLowerCase() === 'programdata') delete env[key];
   if (platform === 'win32') env.ProgramData = join(scratch, 'ProgramData');
+}
+
+/**
+ * 利用者の git の設定を、署名だけ外して、試験に渡す。`env` を書き換える。
+ *
+ * 署名の設定（commit.gpgsign・tag.gpgsign）までそのまま渡していた間は、署名のツールが動かない機械で、一時のリポジトリに見本を積む
+ * 試験が落ち、壊れていない製品を、自己診断が NG と言った（帳簿の B-105）。
+ *
+ * 元の設定を取り込んでから署名を外す設定を、試験の家に書き、それを利用者の設定として渡す。`GIT_CONFIG_COUNT` では渡さない。
+ * リポジトリの設定より強いので、署名を求めることを確かめる試験（realign・handoff-e2e）が、自分のリポジトリに入れた設定まで消える。
+ *
+ * @param {NodeJS.ProcessEnv} env  試験に渡す env
+ * @param {string} realHome  使う人の家
+ * @param {string} fakeHome  試験の家（在るフォルダ）
+ */
+function giveGitConfig(env, realHome, fakeHome) {
+  const own = join(realHome, '.gitconfig');
+  const from = env.GIT_CONFIG_GLOBAL ? resolve(env.GIT_CONFIG_GLOBAL)
+    : existsSync(own) ? own
+      : env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'git', 'config') : undefined;
+  // 無いファイルの取り込みは、git が黙って飛ばす
+  const include = from === undefined ? '' : `[include]\n\tpath = "${from.replace(/[\\"]/g, '\\$&')}"\n`;
+  const at = join(fakeHome, '.gitconfig');
+  writeFileSync(at, `${include}[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n`);
+  env.GIT_CONFIG_GLOBAL = at;
 }
 
 /** 走らせる。落ちたら、そのまま終わりの符号にする。 */
@@ -182,7 +207,7 @@ function main() {
   // 逃がした先のモデルの保存先（本物の ProgramData の下）も、試験からは見ない
   hideProgramData(env, scratch);
   if (env.ProgramData) mkdirSync(env.ProgramData, { recursive: true });
-  if (!env.GIT_CONFIG_GLOBAL && existsSync(join(realHome, '.gitconfig'))) env.GIT_CONFIG_GLOBAL = join(realHome, '.gitconfig');
+  giveGitConfig(env, realHome, fakeHome);
 
   const child = spawn(process.execPath, args, { cwd: root, env, stdio: ['inherit', 'pipe', 'inherit'] });
   // 出力はそのまま流す（見ている人の見え方は変えない）。溜めておいて、終わりに読む。
