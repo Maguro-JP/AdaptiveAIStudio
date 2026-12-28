@@ -477,8 +477,8 @@ export class NetworkProvider implements ChatProvider {
   /** 蔵に当たった分を足した system。当たりが無ければ元のまま（undefined なら undefined のまま）。 */
   async #withKnowledge(input: ChatInput, signal: AbortSignal, used: KnowledgeEntry[]): Promise<string | undefined> {
     if (input.messages.at(-1)?.role !== 'user') return input.system;
-    // 問いの中の式は、この機械で計算した値を載せる（モデルに掛け算をさせない）
-    const calc = arithmeticBlock(String(input.messages.at(-1)?.content ?? ''));
+    // 問いの中の式は、この機械で計算した値を載せる（モデルに掛け算をさせない）。押し戻しの回は、押し戻しの文ではなく、その前の利用者の一言で決める
+    const calc = arithmeticBlock(lastUserSaid(input.messages));
     const base = calc ? (input.system ? `${input.system}\n\n${calc}` : calc) : input.system;
     const facts = await this.#facts({ ...input, ...(base !== undefined ? { system: base } : {}) }, signal, used);
     return facts;
