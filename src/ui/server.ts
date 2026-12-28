@@ -3249,6 +3249,10 @@ export class UiServer {
       } catch (e) {
         return send(res, 200, { list: [], error: `やり残しの記録を読めません（${(e as Error).message}）` });
       }
+      // 立ち上げてからやめて、まだ戻せるもの（新しい順）。記憶・会話と同じく、立ち上げ直す前の分は並べない。
+      // 並べられなかったら、訳を言う（空の「戻す」を、「やめたものは無い」と見せない）。抱えているものの一覧は、そのまま返す
+      const canceled = await this.#unfinished.canceledSince(this.#sinceBoot())
+        .catch((e: unknown) => `やめたものを並べられません（${e instanceof Error ? e.message : String(e)}）`);
       return send(res, 200, {
         list: list.map((u) => ({
           id: u.id,
@@ -3259,8 +3263,7 @@ export class UiServer {
           nextAt: u.nextAt,
           running: u.id === this.#resuming,
         })),
-        // 立ち上げてからやめて、まだ戻せるもの（新しい順）。記憶・会話と同じく、立ち上げ直す前の分は並べない
-        canceled: await this.#unfinished.canceledSince(this.#sinceBoot()).catch(() => []),
+        ...(typeof canceled === 'string' ? { canceled: [], error: canceled } : { canceled }),
       });
     }
 

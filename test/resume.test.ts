@@ -434,6 +434,26 @@ describe('やり残しを、こちらから拾う', () => {
     } finally { Date.now = realNow; await s.stop(); await fake.close(); }
   });
 
+  test('やめたものを並べられなかったら、空の「戻す」に見せず、訳を言う（抱えているものの一覧は、そのまま返す）', async () => {
+    await ownState('b-unlisted');
+    const root = await tempDir('aas-resume-root2u-');
+    const fake = await startFakeServer({
+      kind: 'stalls', name: 'list_files', args: { path: '.' },
+      then: 'このあと直します。',
+    });
+    const s = new UiServer({ config: config(fake, root), port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const real = UnfinishedWork.prototype.canceledSince;
+    try {
+      const { id } = await ask(base, 'docs を直して');
+      UnfinishedWork.prototype.canceledSince = () => Promise.reject(new Error('読めない'));
+      const got = await (await fetch(`${base}/api/unfinished`)).json() as { list: { id: string }[]; canceled: unknown[]; error?: string };
+      assert.ok(got.list.some((u) => u.id === id), '抱えているものの一覧まで落としている');
+      assert.deepEqual(got.canceled, []);
+      assert.match(got.error ?? '', /やめたものを並べられません（読めない）/, '並べられなかったことを言っていない');
+    } finally { UnfinishedWork.prototype.canceledSince = real; await s.stop(); await fake.close(); }
+  });
+
   test('**やめた依頼の段取りも閉じる**（開いたまま残すと、同じ依頼をもう一度頼んだときに古い段取りの続きから始める）', async () => {
     const state = await ownState('b2');
     const root = await tempDir('aas-resume-root2b-');
