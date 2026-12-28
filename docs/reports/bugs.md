@@ -1409,13 +1409,14 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-105 コミットに署名を付ける設定（commit.gpgsign=true）の機械で、署名を付けられないと、自己診断の中の試験が落ちて、NG と言う
 - 重さ: 重い
-- 状態: 未修正
+- 状態: 修正済み
 - 見つけた日: 2026-12-28 09:34
 - 知った所: auto-dev のバグ探し（外へのネットワークを塞いで全部の試験を回し、署名の道具が動かずに 103 本落ちたのを、署名だけに分けて確かめた）
 - Issue: #366
 - 症状: 製品の側ではなく、試験の側の前提が合っていない。scripts/run-tests.mjs は、利用者の .gitconfig を GIT_CONFIG_GLOBAL で試験に渡すので、一時のリポジトリに見本を積む git commit にも、利用者の署名の設定が効く。-c commit.gpgsign=false を付けている試験（agent-loop-gaps、git-status、update-root と、pr-flow の一部）は通り、付けていない試験（elsewhere-edits、outside-changed、outside-changes、plan-outside-undo、team-wired、undo-end-fails、unreadable-prior、update、workspace-stamp、same-as-main、stamp-tests-gaps、pushed-tree と、pr-flow の一部）は「Command failed: git … commit」（gpg failed to sign the data）で落ちる。npm run selftest も同じ走らせ役を起こすので、壊れていない製品を NG と言う。Linux で確かめた。Windows の実機と、selftest を通した回は確かめていない
 - 再現の手順: 空のフォルダに .gitconfig を作り、[user] に name・email・signingkey、[commit] に gpgsign = true、[gpg] に program = /bin/false を書く。HOME をそのフォルダに向けて、node scripts/run-tests.mjs を回す（GIT_CONFIG_GLOBAL は立てない）。配る形の中の全部の試験は tests 5749・pass 5609・fail 76。署名の設定を書かなければ、作業の木の全部の試験は fail 0
-- 直したコミット:
+- 直したコミット: 4fdfcebb
 - 修正版:
-- 直した日:
+- 直した日: 2026-12-28 09:59
 - 担当: Agent opus（2026-12-28 09:41）
+- 根拠: 署名を付けられない設定（commit.gpgsign と tag.gpgsign が true、gpg.program が /bin/false）の .gitconfig を置いた家を HOME にして回した。直す前の走らせ役では、elsewhere-edits・workspace-stamp・same-as-main の 3 ファイルが tests 25・pass 9・fail 16。直したあとは、run-tests-scratch・elsewhere-edits・workspace-stamp・same-as-main・realign・handoff-e2e の 6 ファイルが tests 149・pass 149・fail 0。型チェックは通った。Windows の実機と、selftest を通した回は確かめていない
