@@ -1420,3 +1420,51 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-28 09:59
 - 担当: Agent opus（2026-12-28 09:41）
 - 根拠: 署名を付けられない設定（commit.gpgsign と tag.gpgsign が true、gpg.program が /bin/false）の .gitconfig を置いた家を HOME にして回した。直す前の走らせ役では、elsewhere-edits・workspace-stamp・same-as-main の 3 ファイルが tests 25・pass 9・fail 16。直したあとは、run-tests-scratch・elsewhere-edits・workspace-stamp・same-as-main・realign・handoff-e2e の 6 ファイルが tests 149・pass 149・fail 0。型チェックは通った。Windows の実機と、selftest を通した回は確かめていない
+
+## B-106 日本より 12 時間を超えて遅れた時間帯（ニューヨーク・ロサンゼルスなど）の機械で全部の試験を回すと、日課の試験 1 本が落ちて、自己診断が NG と言う
+- 重さ: 重い
+- 状態: 未修正
+- 見つけた日: 2026-12-28 12:03
+- 知った所: auto-dev のバグ探し（TZ=America/Los_Angeles で全部の試験を回した。test/duties.test.ts:275）
+- Issue: #368
+- 症状: 製品の側ではなく、試験の側の前提が合っていない。test/duties.test.ts の「済んだ記録は、済んだ時刻として出る」は、済んだ期を '2026-09-19' と日本時間の日付で直に書く。src/harness/duties.ts の periodKey は、機械の時間帯の日付で期を数えるので、2026-09-19T12:00+09:00 がまだ 9 月 18 日の時間帯では、済んだ期と今の期が違い、due が true になる
+- 再現の手順: env TZ=America/Los_Angeles node scripts/run-tests.mjs duties.test.ts を回す。「今期が済んでいるのに、まだ発生していることになっている（true !== false）」で落ちる。TZ を立てなければ通る
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-107 機械の時計が進んでいる間にフィードを取ると、時計を直したあと、その時刻が来るまで、アイデアのフィードを自動で取り直さない
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-28 12:03
+- 知った所: auto-dev のバグ探し（日付を受け取る関数に、境い目と、戻った時計の値を渡した）
+- Issue: #369
+- 症状: src/extensions/ideas/feeds.ts の refreshIfStale は now - fetchedAt < STALE_MS だけを見るので、fetchedAt が今より先だと、差が負になり、いつまでも新しいと数える。記録はファイルに残るので、立ち上げ直しても変わらない。「保存して取る」を押せば直る。src/runtime/machine.ts と src/core/unfinished.ts は、先の時刻を古いと見る手当てが入っている
+- 再現の手順: FeedStore に now を渡し、2027-12-31 の時計で refreshIfStale を 1 回呼ぶ（取った回数 1）。now を 2026-12-31 に戻し、1 日ずつ進めて 30 回呼ぶ。取った回数は 1 のまま
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-108 機械の時計が進んでいる間にモデルの読み込みに失敗すると、時計を直したあと、30 日を過ぎても、その置き方を避け続ける
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-28 12:04
+- 知った所: auto-dev のバグ探し（日付を受け取る関数に、境い目と、戻った時計の値を渡した）
+- Issue: #370
+- 症状: src/runtime/placement-history.ts の failedFor は now - failedAt が 30 日を超えたかだけを見るので、failedAt が今より先だと、その時刻に 30 日を足した日まで避ける。1 年進んでいれば約 13 か月、GPU に多く載せる段を飛ばし、遅い段で読む。記録はファイルに残る
+- 再現の手順: failedAt が 2027-12-28 の覚えを failedFor と avoidFailed に渡し、now を 2026-12-28・2027-06-01・2028-01-20・2028-02-01 にする。初めの 3 つは memory を返して段を避け、2028-02-01 で初めて避けなくなる
+- 直したコミット:
+- 修正版:
+- 直した日:
+
+## B-109 スマホのパスフレーズを 5 回間違えたあとで機械の時計が戻ると、受け付けない時間が、10 分ではなく、戻った分だけ延びる
+- 重さ: 軽い
+- 状態: 未修正
+- 見つけた日: 2026-12-28 12:04
+- 知った所: auto-dev のバグ探し（日付を受け取る関数に、境い目と、戻った時計の値を渡した）
+- Issue: #371
+- 症状: src/ui/phone.ts の pair は now - t < FAIL_WINDOW_MS だけを見るので、間違えた時刻 t が今より先だと、窓の中に残り続ける。記録は手元の記憶だけなので、立ち上げ直すか、パスフレーズを作り直せば解ける
+- 再現の手順: PhoneAccess に now を渡し、違うパスフレーズで pair を 6 回呼ぶ。now を 1 時間戻し、正しいパスフレーズで呼ぶ。429 で「あと 70 分」と返る
+- 直したコミット:
+- 修正版:
+- 直した日:
