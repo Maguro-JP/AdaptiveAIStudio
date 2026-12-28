@@ -13,6 +13,8 @@
  * 品質で大手に劣るローカルモデルが、量で埋め合わせるための唯一の道。
  */
 
+import { steadyNow } from '../core/clock.ts';
+
 export interface Attempt<R> {
   label: string;
   run(signal: AbortSignal): Promise<R>;
@@ -58,7 +60,7 @@ export async function race<R>(
   const onOuterAbort = () => abortAll('全体が中断された');
   signal.addEventListener('abort', onOuterAbort, { once: true });
 
-  const started = Date.now();
+  const started = steadyNow();
   // どの試みの結果かを番号で持つ（名前で外すと、同じ名前の試み＝同じモデルを二本走らせたとき、負けた方まで消えた）
   const settled: Array<RaceOutcome<R>['others'][number] & { index: number }> = [];
   let winner: RaceOutcome<R>['winner'];
@@ -70,10 +72,10 @@ export async function race<R>(
   const running = new Map<number, Promise<number>>();
   attempts.forEach((a, i) => {
     onEvent?.({ type: 'launch', label: a.label, total: attempts.length });
-    const at = Date.now();
+    const at = steadyNow();
     const p = a.run(controllers[i]!.signal).then(
       (result) => {
-        const ms = Date.now() - at;
+        const ms = steadyNow() - at;
         const ok = accept(result);
         settled.push({ index: i, label: a.label, result, ms, accepted: ok });
         onEvent?.({ type: 'settle', label: a.label, accepted: ok, ms });
@@ -82,7 +84,7 @@ export async function race<R>(
         return i;
       },
       (e: unknown) => {
-        const ms = Date.now() - at;
+        const ms = steadyNow() - at;
         const error = e instanceof Error ? e.message : String(e);
         settled.push({ index: i, label: a.label, error, ms, accepted: false });
         onEvent?.({ type: 'settle', label: a.label, accepted: false, ms, error });
@@ -107,7 +109,7 @@ export async function race<R>(
     signal.removeEventListener('abort', onOuterAbort);
   }
 
-  if (winner) onEvent?.({ type: 'winner', label: winner.label, ms: Date.now() - started });
+  if (winner) onEvent?.({ type: 'winner', label: winner.label, ms: steadyNow() - started });
 
   return {
     winner,
@@ -133,16 +135,16 @@ export async function bestOf<R>(
   onEvent?: (e: RaceEvent) => void,
 ): Promise<BestOfOutcome<R>> {
   const results = await Promise.all(attempts.map(async (a) => {
-    const at = Date.now();
+    const at = steadyNow();
     onEvent?.({ type: 'launch', label: a.label, total: attempts.length });
     try {
       const result = await a.run(signal);
       const s = await score(result);
-      onEvent?.({ type: 'settle', label: a.label, accepted: s > 0, ms: Date.now() - at });
+      onEvent?.({ type: 'settle', label: a.label, accepted: s > 0, ms: steadyNow() - at });
       return { label: a.label, result, score: s };
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      onEvent?.({ type: 'settle', label: a.label, accepted: false, ms: Date.now() - at, error });
+      onEvent?.({ type: 'settle', label: a.label, accepted: false, ms: steadyNow() - at, error });
       return { label: a.label, score: -Infinity, error };
     }
   }));

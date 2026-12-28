@@ -5,7 +5,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, utimes } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 
 const home = await tempDir('aas-report-');
@@ -142,6 +142,65 @@ describe('困ったときの報告', () => {
     assert.equal(ran, true, '古い doctor しかないのに回していない');
     assert.ok(body.includes('FRESH-RUN'), '回した結果が入っていない');
     assert.ok(body.includes('その場で doctor を回しました'), '回したと言っていない');
+  });
+
+  test('直近の doctor の時刻が今より先なら、使い回さずに、その場で回す（機械の時計が戻ったあとの古い結果を、新しいと数えない）', async () => {
+    const dir = await tempDir('aas-report-ahead-');
+    const reports = join(dir, 'reports');
+    await mkdir(reports, { recursive: true });
+    const file = join(reports, 'doctor-20260912-1200.txt');
+    await writeFile(file, 'CACHED-DOCTOR 進んでいた時計で残した結果\n');
+    // 機械の時計が 2 日進んでいた間に残した結果（そのあと、時計は合わせ直された）
+    const ahead = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+    await utimes(file, ahead, ahead);
+    let ran = false;
+    const body = await buildReport({ say: quiet,
+      root: dir, state: dir, home, models: join(dir, 'models'),
+      doctor: async () => { ran = true; return 'FRESH-RUN その場で回した'; },
+    });
+    assert.equal(ran, true, '時刻が今より先の結果を、新しいと数えて使い回している');
+    assert.ok(body.includes('FRESH-RUN') && !body.includes('CACHED-DOCTOR'), '古い結果が入っている');
+    assert.ok(!/-\d+ 分前/.test(body), '負の「分前」を出している');
+  });
+
+  test('時刻が今より大きく先の結果が在っても、そのあとの新しい結果は使い回す（先の時刻の結果だけを外す）', async () => {
+    const dir = await tempDir('aas-report-ahead-fresh-');
+    const reports = join(dir, 'reports');
+    await mkdir(reports, { recursive: true });
+    const stale = join(reports, 'doctor-20260914-1200.txt');
+    await writeFile(stale, 'AHEAD-DOCTOR 進んでいた時計で残した結果\n');
+    const ahead = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+    await utimes(stale, ahead, ahead);
+    const fresh = join(reports, 'doctor-20260912-1200.txt');
+    await writeFile(fresh, 'CACHED-DOCTOR 時計を合わせ直したあとの結果\n');
+    const twoMinutesAgo = new Date(Date.now() - 2 * 60_000);
+    await utimes(fresh, twoMinutesAgo, twoMinutesAgo);
+    let ran = false;
+    const body = await buildReport({ say: quiet,
+      root: dir, state: dir, home, models: join(dir, 'models'),
+      doctor: async () => { ran = true; return 'FRESH-RUN'; },
+    });
+    assert.equal(ran, false, '新しい結果が在るのに回している');
+    assert.ok(body.includes('CACHED-DOCTOR') && !body.includes('AHEAD-DOCTOR'), '先の時刻の結果を選んでいる');
+    assert.ok(body.includes('（2 分前'), '古さを、新しい結果の時刻から数えていない');
+  });
+
+  test('少しだけ先の時刻（置いた先の時計のずれ、時刻の丸め）の結果は、今の結果として使い回し、負の「分前」を出さない', async () => {
+    const dir = await tempDir('aas-report-skew-');
+    const reports = join(dir, 'reports');
+    await mkdir(reports, { recursive: true });
+    const file = join(reports, 'doctor-20260912-1200.txt');
+    await writeFile(file, 'CACHED-DOCTOR 今しがたの結果\n');
+    const soon = new Date(Date.now() + 90_000);
+    await utimes(file, soon, soon);
+    let ran = false;
+    const body = await buildReport({ say: quiet,
+      root: dir, state: dir, home, models: join(dir, 'models'),
+      doctor: async () => { ran = true; return 'FRESH-RUN'; },
+    });
+    assert.equal(ran, false, '今しがたの結果を、古いと見て回している');
+    assert.ok(body.includes('CACHED-DOCTOR') && body.includes('（0 分前'), '今の結果として数えていない');
+    assert.ok(!/-\d+ 分前/.test(body), '負の「分前」を出している');
   });
 
   test('置く先を AAS_REPORT_DIR で変えられる（テストがプログラムの隣に撒かないため）', async () => {

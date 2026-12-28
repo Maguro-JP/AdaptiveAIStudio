@@ -7,8 +7,7 @@
  */
 import type { Role, ToolAccess } from './role.ts';
 import { BUILTIN_ROLES } from './builtin.ts';
-import type { Tool } from '../agent/tools/types.ts';
-import { guardRemovals } from '../agent/cleanup.ts';
+import { fail, type Tool } from '../agent/tools/types.ts';
 
 export interface RoleOverride {
   id: string;
@@ -288,5 +287,30 @@ export function toolsFor(
   }
   // 使われていない物だけを消す役職（清掃員）は、書くツールと命令を包む。配る所がここ一つなので、ここで包めば
   // 段取り・合議・暇なときの考えごとのどの道で呼ばれても効く
-  return role.removesOnlyUnused ? tools.map(guardRemovals) : tools;
+  return role.removesOnlyUnused ? tools.map((t) => guardOnFirstRun(t)) : tools;
+}
+
+/**
+ * 清掃員の守り（`src/agent/cleanup.ts` の `guardRemovals`）で包む。守りは、そのツールが最初に呼ばれたときに読み込む。
+ * 静的に読むと、命令を読む部分まで連れてきて、清掃員を呼ばない起動でも全部を読む（起動で読む量の上限は `test/perf-guards.test.ts`）。
+ * どのツールを包むかは守りの側が決めるので、ここでは全部を通す。読み込めなければ走らせない（守りの無いまま通さない）。
+ */
+export function guardOnFirstRun(
+  tool: Tool,
+  load: () => Promise<{ guardRemovals(tool: Tool): Tool }> = () => import('../agent/cleanup.ts'),
+): Tool {
+  let guarded: Promise<Tool> | undefined;
+  return {
+    schema: tool.schema,
+    async run(args, ctx) {
+      let real: Tool;
+      try {
+        real = await (guarded ??= load().then((m) => m.guardRemovals(tool)));
+      } catch (e) {
+        guarded = undefined; // 次に呼ばれたら、読み込みからやり直す
+        return fail(`清掃員の守りを読み込めないので、走らせていません（${e instanceof Error ? e.message : String(e)}）`);
+      }
+      return real.run(args, ctx);
+    },
+  };
 }

@@ -7,6 +7,7 @@
  *   3. 書き込み先が重なるタスクを同時に走らせない（書き込みロック）
  */
 import { Lane, type LaneConfig } from './lane.ts';
+import { steadyNow } from './clock.ts';
 
 export interface Task<R = unknown> {
   id: string;
@@ -120,6 +121,7 @@ export class Scheduler {
       for (const w of writes) lockedPaths.add(w);
       outcomes.get(t.id)!.state = 'running';
       const startedAt = Date.now();
+      const began = steadyNow(); // かかった長さは、単調な時計で数える（始めた時刻は、機械の時計で残す）
       outcomes.get(t.id)!.startedAt = startedAt;
       lastLaneId = t.laneId;
       inFlight += 1;
@@ -141,12 +143,12 @@ export class Scheduler {
         .then(
           (result): void => {
             outcomes.set(t.id, { id: t.id, state: 'done', result, startedAt, finishedAt: Date.now() });
-            queue.push({ type: 'end', taskId: t.id, state: 'done', ms: Date.now() - startedAt });
+            queue.push({ type: 'end', taskId: t.id, state: 'done', ms: steadyNow() - began });
           },
           (e: unknown): void => {
             const error = e instanceof Error ? e.message : String(e);
             outcomes.set(t.id, { id: t.id, state: 'failed', error, startedAt, finishedAt: Date.now() });
-            queue.push({ type: 'end', taskId: t.id, state: 'failed', error, ms: Date.now() - startedAt });
+            queue.push({ type: 'end', taskId: t.id, state: 'failed', error, ms: steadyNow() - began });
           },
         )
         .finally(() => {

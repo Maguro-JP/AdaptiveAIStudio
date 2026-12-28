@@ -16,7 +16,7 @@ import { writeFile, readFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { editFileTool, writeFileTool } from '../src/agent/tools/fs.ts';
-import { RoleRegistry, toolsFor } from '../src/roles/registry.ts';
+import { RoleRegistry, guardOnFirstRun, toolsFor } from '../src/roles/registry.ts';
 import { BUILTIN_ROLES, janitor, librarian, worker } from '../src/roles/builtin.ts';
 import { declarations, exportsOf, starExports, commandRewrites, commandProblem } from '../src/agent/cleanup.ts';
 import type { Tool, ToolContext } from '../src/agent/tools/types.ts';
@@ -735,5 +735,34 @@ describe('宣言の拾い方', () => {
     ].join('\n'), 'm.py');
     for (const n of ['DEFAULT_PATH', 'SEP', 'TIMEOUT', 'LEVEL', 'LEVEL2', 'HOST2', 'PORT2', 'RETRIES', 'LIMIT', 'HELP', 'AFTER']) assert.equal(d.get(n), 'wide', n);
     for (const n of ['local_x', 'local_y', 'inner', 'ATTR', 'in_doc', 'opt', 'else', 'if', 'DEBUG']) assert.equal(d.has(n), false, `${n} を宣言として拾った`);
+  });
+});
+
+describe('清掃員の守りは、ツールが最初に呼ばれたときに読み込む', () => {
+  test('守りを読み込めないときは、ツールを走らせない（守りの無いまま通さない）。次に呼ばれたら、読み込みからやり直す', async () => {
+    const calls: string[] = [];
+    let loads = 0;
+    const guarded = guardOnFirstRun(fakeTool('run_command', calls), () => { loads += 1; return Promise.reject(new Error('読めない')); });
+    const ctx = ctxAt(await workspace({}));
+    const first = await guarded.run({ command: 'rm -rf src' }, ctx);
+    assert.equal(first.isError, true, '守りを読み込めないのに、走らせた');
+    assert.match(first.content, /守りを読み込めない/);
+    await guarded.run({ command: 'rm -rf src' }, ctx);
+    assert.deepEqual(calls, [], '中のツールが呼ばれている');
+    assert.equal(loads, 2, '読み込みをやり直していない');
+  });
+
+  test('読み込んだ守りは、ツールごとに 1 回だけ包み、そのあとの呼び出しでも効く', async () => {
+    const calls: string[] = [];
+    let wraps = 0;
+    const { guardRemovals } = await import('../src/agent/cleanup.ts');
+    const guarded = guardOnFirstRun(fakeTool('run_command', calls), () => Promise.resolve({ guardRemovals: (t: Tool) => { wraps += 1; return guardRemovals(t); } }));
+    const ctx = ctxAt(await workspace({ 'package.json': '{}' }));
+    for (let i = 0; i < 2; i += 1) {
+      const refused = await guarded.run({ command: 'rm -rf src' }, ctx);
+      assert.equal(refused.isError, true, `${i + 1} 回目の rm を通した`);
+    }
+    assert.deepEqual(calls, []);
+    assert.equal(wraps, 1, '呼ばれるたびに包み直している');
   });
 });

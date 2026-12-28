@@ -5,6 +5,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { decodeText } from '../core/text.ts';
 import { envForChild } from '../core/env.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /**
  * 実行中の一群を根ごと止める。
@@ -118,7 +119,7 @@ export function execCommand(
   // 渡される前に止められていた。聞き手を足しても、もう鳴らない（abort は一度きり）。起こさずに返す。
   if (signal.aborted) return Promise.resolve({ code: null, output: '', timedOut: false, aborted: true, durationMs: 0 });
   return new Promise((resolve) => {
-    const startedAt = Date.now();
+    const startedAt = steadyNow();
     const plan = spawnPlan(command, platform);
     /*
      * **トークンを子へ渡さない。**
@@ -153,7 +154,7 @@ export function execCommand(
       clearTimeout(timer);
       clearTimeout(grace);
       signal.removeEventListener('abort', onAbort);
-      resolve({ ...r, ...(dropped ? { truncatedHead: true } : {}), durationMs: Date.now() - startedAt });
+      resolve({ ...r, ...(dropped ? { truncatedHead: true } : {}), durationMs: steadyNow() - startedAt });
     };
 
     const timer = setTimeout(() => {

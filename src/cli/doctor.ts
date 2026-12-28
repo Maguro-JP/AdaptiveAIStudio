@@ -44,6 +44,7 @@ import { resolve } from 'node:path';
 import { probeBackend, describeBackend, GPU_NEEDS, type Backend, type LlamaLib } from '../runtime/inproc.ts';
 import { extensionDataDir, listExtensions } from '../extensions/registry.ts';
 import { IdeaService } from '../extensions/ideas/service.ts';
+import { steadyNow } from '../core/clock.ts';
 const LLAMA_LIB = 'node-llama-cpp'; // 型検査に解決させない（src/runtime/inproc.ts 参照）
 
 const c = {
@@ -338,9 +339,9 @@ step('モデルを読むものを確かめます（初回は少し待ちます�
  * **かかっていることだけを出す。**
  */
 async function saying<T>(what: string, run: () => Promise<T>): Promise<T> {
-  const began = Date.now();
+  const began = steadyNow();
   const timer = setInterval(() => {
-    process.stdout.write(c.dim(`  … ${what}（${Math.round((Date.now() - began) / 1000)} 秒）\n`));
+    process.stdout.write(c.dim(`  … ${what}（${Math.round((steadyNow() - began) / 1000)} 秒）\n`));
   }, 10_000);
   timer.unref?.();
   try { return await run(); } finally { clearInterval(timer); }

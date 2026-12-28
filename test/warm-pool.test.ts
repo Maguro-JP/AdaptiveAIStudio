@@ -142,6 +142,20 @@ describe('常時ロード', () => {
     assert.deepEqual(rt.unloadCalls, ['b']);
   });
 
+  test('機械の時計が戻っても、降ろすのは最も長く使われていないもの（使った順は、単調な時計で見る）', async () => {
+    const rt = new FakeRuntime(5);
+    const { p } = pool(rt, { vram: 10, sizes: { a: 4, b: 4, c: 4 } });
+    const realNow = Date.now;
+    try {
+      await p.acquire('a'); p.release('a');
+      await sleep(15);
+      Date.now = () => realNow() - 60 * 60 * 1000; // ここで 1 時間戻る
+      await p.acquire('b'); p.release('b'); // 後から使ったのは b
+      await p.acquire('c');
+      assert.deepEqual(rt.unloadCalls, ['a'], '後から使ったものを降ろした');
+    } finally { Date.now = realNow; }
+  });
+
   test('常駐数の上限でも降ろす', async () => {
     const rt = new FakeRuntime(5);
     const { p } = pool(rt, { vram: 100, maxResident: 2, sizes: { a: 1, b: 1, c: 1 } });

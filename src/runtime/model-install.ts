@@ -15,6 +15,7 @@ import { readGguf } from './gguf.ts';
 import { modelsDir } from '../core/home.ts';
 import type { CatalogEntry } from './model-catalog.ts';
 import { isAbsent } from '../harness/put-back.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /**
  * GGUF の既定の置き場。
@@ -448,8 +449,9 @@ async function fetchInto(a: {
   }
   const handle = await open(tmp, resuming || done ? 'r+' : 'w');
   let written = resuming || done ? had : 0;
-  let lastAt = 0;
-  const began = Date.now();
+  // 進み具合を出す間隔と速さは、単調な時計で数える（機械の時計が戻ると、戻った分だけ進み具合が止まって見え、速さも出なかった）
+  let lastAt = Number.NEGATIVE_INFINITY;
+  const began = steadyNow();
   const from = written;
   // 手元への書き込みの失敗（保存先が満杯など）。ネットワークの失敗と取り違えて「途中で切れました」と言うと、もう一度実行しても同じ所で落ち続ける
   let writeFailed: NodeJS.ErrnoException | undefined;
@@ -468,7 +470,7 @@ async function fetchInto(a: {
         arm(); // 進んでいる。待ち直す
         // **時計で出す。**10% ごとだと、5GB では 500MB ごと＝数十秒に一度しか
         // 動かない。止まったようにしか見えない。
-        const now = Date.now();
+        const now = steadyNow();
         if (now - lastAt >= 1500) {
           lastAt = now;
           const sec = (now - began) / 1000;

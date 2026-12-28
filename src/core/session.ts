@@ -96,6 +96,7 @@ import type { Counter } from '../agent/tokenizer.ts';
 import { resolveCounting, type Counting } from './counting.ts';
 import { BeforeWork } from '../agent/before-work.ts';
 import { describeNet } from '../runtime/net-why.ts';
+import { steadyNow } from './clock.ts';
 
 /**
  * 前置き（決まり・学び・様子・置き場の決まり）に使ってよい、窓の割合。
@@ -1266,6 +1267,9 @@ export class Session {
    * （`/idle` は日課を渡さず、別の作業場の提案まで数えていたので、「次に考えること」が実際と違った）。
    */
   nextThought(now = Date.now()): Promise<Decision> {
+    // 最後に変えた時刻が今より先（進んでいた時計で残した）なら、今に書き直す。そのままだと、時計が追いつくまで、
+    // 変えていないのに「変えたばかり」「前に流したあとで変わった」と見続ける
+    if (this.#lastChangeAt > now) this.#lastChangeAt = now;
     const due = this.duties.due(now).map((s) => ({
       dutyId: s.duty.id, modeId: s.duty.modeId,
       codename: s.duty.codename, isCatchUp: s.isCatchUp,
@@ -1860,7 +1864,7 @@ export class Session {
      */
     // 繋いである外のツールが持っているもの（GitHub の issue・PR・リポジトリ）を訊く文は、ツールを渡す側に倒す
     const chat = looksLikeChat(instruction, { services: this.mcpClients.map((c) => c.name) });
-    const started = Date.now();
+    const started = steadyNow();
     const checkpoint = new Checkpoint(this.root);
     /*
      * **外のツール（MCP）と `run_command` が変えた分も、巻き戻しと「戻す」に載せる。**
@@ -2124,7 +2128,7 @@ export class Session {
             case 'fallback':
               modelUsed = ev.to;
               // 前のモデルに使った時間と文字を、次のモデルの分として数えない。
-              measuredFrom = Date.now();
+              measuredFrom = steadyNow();
               answerChars = 0;
               yield { type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason };
               break;
@@ -2160,7 +2164,7 @@ export class Session {
           modelId: modelUsed,
           success: finishedReason === 'completed',
           outputTokens: Math.round(answerChars / 3),
-          seconds: (Date.now() - measuredFrom) / 1000,
+          seconds: (steadyNow() - measuredFrom) / 1000,
         });
       }
 
@@ -2465,8 +2469,8 @@ export class Session {
         checked,
         ...(finishedDenied && !ac.signal.aborted ? { denied: true } : {}),
         ...(chat ? { chat: true } : {}),
-        seconds: (Date.now() - started) / 1000,
-        ...speedOf(modelUsed, answerChars, (Date.now() - measuredFrom) / 1000),
+        seconds: (steadyNow() - started) / 1000,
+        ...speedOf(modelUsed, answerChars, (steadyNow() - measuredFrom) / 1000),
       };
     } catch (e) {
       /*
@@ -2494,8 +2498,8 @@ export class Session {
       yield {
         type: 'settled', reason: stopped ? 'aborted' : 'failed', verified: false, checked,
         ...(chat ? { chat: true } : {}),
-        seconds: (Date.now() - started) / 1000, detail: (e as Error).message,
-        ...speedOf(modelUsed, answerChars, (Date.now() - measuredFrom) / 1000),
+        seconds: (steadyNow() - started) / 1000, detail: (e as Error).message,
+        ...speedOf(modelUsed, answerChars, (steadyNow() - measuredFrom) / 1000),
       };
     } finally {
       // **この一往復ぶんを、戻り先として残す。**触っていなければ残らない（錠を取っていなければ始めてもいない）。

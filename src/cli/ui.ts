@@ -12,6 +12,7 @@ import { openerFor } from '../core/opener.ts';
 import { findAppBrowser, appWindowCommand, HANDED_OFF_MS } from '../core/app-window.ts';
 import { CannotListen } from '../core/listen.ts';
 import { createStopper } from './stop.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /*
  * **設定が壊れていても、画面は開ける。**
@@ -59,11 +60,11 @@ function openWindow(url: string): void {
   const browser = findAppBrowser(process.platform, process.env, existsSync);
   if (browser) {
     const { command, args } = appWindowCommand(browser, url, join(stateDir(), 'window'));
-    const openedAt = Date.now();
+    const openedAt = steadyNow(); // 開いてからの長さは、単調な時計で数える
     const win = spawn(command, args, { stdio: 'ignore' });
     win.on('error', () => console.log('  ウィンドウを開けませんでした。上の場所を手で開いてください。'));
     win.on('exit', () => {
-      if (Date.now() - openedAt < HANDED_OFF_MS) return; // 既に開いているウィンドウへ渡した
+      if (steadyNow() - openedAt < HANDED_OFF_MS) return; // 既に開いているウィンドウへ渡した
       console.log('  ウィンドウを閉じました。本体は裏で動き続けます（終わるときは画面のコマンドの「終了」か、ここで Ctrl-C）。');
     });
     return;

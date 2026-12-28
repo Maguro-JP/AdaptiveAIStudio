@@ -32,6 +32,7 @@ import { chunkReader } from '../core/text.ts';
 import { saveReport, tellWhereItWent } from './report-file.ts';
 import { productRoot } from '../core/home.ts';
 import { stateDir } from '../core/autopilot-setup.ts';
+import { steadyNow } from '../core/clock.ts';
 const LLAMA_LIB = 'node-llama-cpp'; // 型検査に解決させない（src/runtime/inproc.ts 参照）
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -211,13 +212,13 @@ if (gguf && ggufs.length === 0) {
 /* ---------- 検査 ---------- */
 // 通るかどうかだけでなく、何秒かかるかを見る。
 // Windows では 242 秒かかっていた（4GB の仮ファイルを書いていたため）。
-const started = Date.now();
+const started = steadyNow();
 // 一つでも止まったままだと、一覧も報告も出ないまま戻らない。区切って、打ち切ったと言う
 const TEST_LIMIT_MS = 30 * 60_000;
 // 結果は最後にまとめて出すので、ここで言わないと何十分も黙ったまま止まって見える。
 console.log(`テストを回しています。数分から 20 分ほどかかります（${TEST_LIMIT_MS / 60_000} 分で打ち切り）。`);
 const test = await run(process.execPath, [join(root, 'scripts', 'run-tests.mjs')], root, { timeout: TEST_LIMIT_MS });
-const elapsed = Date.now() - started;
+const elapsed = steadyNow() - started;
 const seconds = (elapsed / 1000).toFixed(1);
 const passed = testsPassed(test.text, test.code);
 const counts = /^# pass (\d+)$/m.exec(test.text)?.[1] ?? '?';

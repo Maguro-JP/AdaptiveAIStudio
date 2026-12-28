@@ -110,6 +110,7 @@ import { Conversation } from '../core/conversation.ts';
 import type { ApprovalRequest, ApprovalAnswer } from '../agent/tools/types.ts';
 import { ForgetShelf, forgetAndSave, restoreAndSave } from '../memory/forget-shelf.ts';
 import type { ProviderImage } from '../providers/contract.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /** 送るものを組み立てた結果。画像は、画像を読めるモデルのときだけ入る。 */
 interface Composed { text: string; images: ProviderImage[] }
@@ -335,8 +336,17 @@ export class UiServer {
   #logSeq = 0;
   /** 画面で忘れた覚え。押し間違えを「戻す」ためにしばらく取っておく（`src/memory/forget-shelf.ts`）。 */
   readonly #forgotten = new ForgetShelf();
-  /** 立ち上げた時刻。やめたやり残しのうち、これより後の分を「戻す」に並べる */
+  /** 立ち上げた時刻（機械の時計）と、そのときの単調な時計。やめたやり残しのうち、立ち上げたあとの分を「戻す」に並べる（`#sinceBoot`） */
   readonly #bootAt = Date.now();
+  readonly #bootSteady = steadyNow();
+  /**
+   * 立ち上げた時刻を、今の機械の時計で言い直す。動いている間に機械の時計が戻ると、そのあとでやめた分の時刻が、立ち上げたときの時刻より前になり、
+   * 「戻す」に並ばなかった。今から、立ち上げてからの長さ（単調な時計）を引いた時刻と、立ち上げたときの時刻の、早い方を返す
+   * （時計が進んだときは、進む前にやめた分を落とさないよう、立ち上げたときの時刻のまま）
+   */
+  #sinceBoot(): number {
+    return Math.min(this.#bootAt, Date.now() - (steadyNow() - this.#bootSteady));
+  }
   #server?: ReturnType<typeof createServer>;
   /** スマホから使うときのパスフレーズとトークン（docs/PHONE.md）。立ち上げで読む。 */
   #phone?: PhoneAccess;
@@ -519,8 +529,8 @@ export class UiServer {
    * 送りが来たらこれを待ってから答える。二重には読まない。
    */
   #preloading?: Promise<void>;
-  /** いま読んでいるモデル。画面が後から繋いでも「読んでいる」と出せるように持つ。 */
-  #loading?: { ref: string; began: number };
+  /** いま読んでいるモデル。画面が後から繋いでも「読んでいる」と出せるように持つ。`began` は始めた時刻、`since` は経過を数える始まり（単調な時計）。 */
+  #loading?: { ref: string; began: number; since: number };
 
   /**
    * 裏でモデルを読んでおく（常時ロード）。
@@ -575,7 +585,7 @@ export class UiServer {
     if (models.length === 0) return this.#readyToThink(false);
     const ref = await this.#modelToRead(models);
     if (!ref) return undefined;
-    this.#loading = { ref, began: Date.now() };
+    this.#loading = { ref, began: Date.now(), since: steadyNow() };
     this.#jobsChanged();
     try {
       await runtime.ensureLoaded(ref);
@@ -1260,7 +1270,7 @@ export class UiServer {
     this.#idleTimer.unref?.();
   }
 
-  /** モデルが無くて考えられなかったとき、次に試すまで待つ間。 */
+  /** モデルが無くて考えられなかったとき、次に試すまで待つ間（単調な時計。機械の時計だと、時計が戻った分だけ待ちが延びる）。 */
   #idleHoldUntil = 0;
 
   /**
@@ -1296,7 +1306,7 @@ export class UiServer {
     // そのぶん待たされる。使いたい人が `initiative.enabled: true` で入れる。
     if ((this.#opts.config.initiative ?? {}).enabled !== true) return 'HELD';
 
-    if (Date.now() < this.#idleHoldUntil) return 'HELD';
+    if (steadyNow() < this.#idleHoldUntil) return 'HELD';
     this.#prep += 1;
     try {
       // **読み込みは始めない。**頼まれてもいないのに数GBを読むと、
@@ -1304,7 +1314,7 @@ export class UiServer {
       const missing = await this.#readyToThink(false);
       if (missing) {
         // 10分は黙る。30秒ごとに同じことを言われても、保存先は変わらない。
-        this.#idleHoldUntil = Date.now() + 10 * 60_000;
+        this.#idleHoldUntil = steadyNow() + 10 * 60_000;
         return 'MISSING';
       }
       this.#thinking = true;
@@ -1435,9 +1445,9 @@ export class UiServer {
     for (const { finish } of this.#pending.values()) finish(false);
     this.#pending.clear();
     const timed = async (what: string, run: () => Promise<unknown>) => {
-      const began = Date.now();
+      const began = steadyNow();
       await run().catch(() => undefined);
-      const took = Date.now() - began;
+      const took = steadyNow() - began;
       if (took > 2000) say(`${what}に ${(took / 1000).toFixed(1)} 秒かかりました`);
     };
     // 止める前に、書けていないやりとりをもう一度書く（止めると手元の分は消える）
@@ -2519,7 +2529,7 @@ export class UiServer {
         // 読んでいる最中なら、その名前と経った秒数。画面はこれを帯に出す。
         // 流れの合図だけだと、繋ぐ前に流れた分は見えない（起動時の読み込みで実際にそうなる）。
         ...(this.#loading
-          ? { loading: { ref: this.#loading.ref, seconds: Math.round((Date.now() - this.#loading.began) / 1000) } }
+          ? { loading: { ref: this.#loading.ref, seconds: Math.round((steadyNow() - this.#loading.since) / 1000) } }
           : {}),
         node: process.version,
         // 立ち上げ直したかを画面が見分けるため（止まる途中の古い本体から頁を読み直さない）
@@ -3239,6 +3249,10 @@ export class UiServer {
       } catch (e) {
         return send(res, 200, { list: [], error: `やり残しの記録を読めません（${(e as Error).message}）` });
       }
+      // 立ち上げてからやめて、まだ戻せるもの（新しい順）。記憶・会話と同じく、立ち上げ直す前の分は並べない。
+      // 並べられなかったら、訳を言う（空の「戻す」を、「やめたものは無い」と見せない）。抱えているものの一覧は、そのまま返す
+      const canceled = await this.#unfinished.canceledSince(this.#sinceBoot())
+        .catch((e: unknown) => `やめたものを並べられません（${e instanceof Error ? e.message : String(e)}）`);
       return send(res, 200, {
         list: list.map((u) => ({
           id: u.id,
@@ -3249,8 +3263,7 @@ export class UiServer {
           nextAt: u.nextAt,
           running: u.id === this.#resuming,
         })),
-        // 立ち上げてからやめて、まだ戻せるもの（新しい順）。記憶・会話と同じく、立ち上げ直す前の分は並べない
-        canceled: await this.#unfinished.canceledSince(this.#bootAt).catch(() => []),
+        ...(typeof canceled === 'string' ? { canceled: [], error: canceled } : { canceled }),
       });
     }
 
@@ -4616,13 +4629,13 @@ export class UiServer {
     const b = backend ?? this.#lastBackend;
     const gpu = b && b.gpu !== false ? b.vramBytes : 0;
     const kept = this.#placementMachineAt;
-    if (kept && kept.dir === dir && kept.gpu === gpu && Date.now() - kept.at < 15_000) return kept.machine;
+    if (kept && kept.dir === dir && kept.gpu === gpu && steadyNow() - kept.at < 15_000) return kept.machine;
     const machine = await detectPlacementMachine({
       modelsDir: dir,
       ...(b && gpu > 0 ? { gpu: { vramBytes: gpu, ...(b.devices[0] ? { name: b.devices[0] } : {}) } } : {}),
       ...(b?.cpu?.cores ? { cores: b.cpu.cores } : {}),
     });
-    this.#placementMachineAt = { at: Date.now(), dir, gpu, machine };
+    this.#placementMachineAt = { at: steadyNow(), dir, gpu, machine };
     return machine;
   }
 
@@ -4793,6 +4806,7 @@ export class UiServer {
           // メモリより大きいモデルは、どう置くかを先に一行で言う（黙って何分も待たせない）
           if (placedLine) this.broadcast({ type: 'log', level: 'info', text: `${ref} はメモリより大きいので、分けて置きます。${placedLine}` });
           const began = Date.now();
+          const since = steadyNow();
           /*
            * **読んでいる間、黙らない。**
            *
@@ -4804,7 +4818,7 @@ export class UiServer {
           const ticking = setInterval(() => {
             this.broadcast({
               type: 'log', level: 'info',
-              text: `まだ読み込んでいます: ${ref}（${(() => { const pct = runtime.progressOf?.(ref); return typeof pct === 'number' && pct > 0 ? `${pct}%・` : ''; })()}${Math.round((Date.now() - began) / 1000)} 秒）`,
+              text: `まだ読み込んでいます: ${ref}（${(() => { const pct = runtime.progressOf?.(ref); return typeof pct === 'number' && pct > 0 ? `${pct}%・` : ''; })()}${Math.round((steadyNow() - since) / 1000)} 秒）`,
             });
           }, 10_000);
           ticking.unref?.();
@@ -4820,7 +4834,7 @@ export class UiServer {
            * 実際に、**「モデルを読み込んでいます」から先へ進まないまま
            * 返事が来ない**という形で当たった。
            */
-          this.#loading = { ref, began };
+          this.#loading = { ref, began, since };
           this.#jobsChanged();
           try {
             await runtime.ensureLoaded(ref);
@@ -4854,7 +4868,7 @@ export class UiServer {
           clearInterval(ticking);
           this.broadcast({
             type: 'log', level: 'info',
-            text: `読み込みました: ${ref}（${((Date.now() - began) / 1000).toFixed(1)} 秒）`,
+            text: `読み込みました: ${ref}（${((steadyNow() - since) / 1000).toFixed(1)} 秒）`,
           });
         }
         return undefined;
@@ -5027,7 +5041,7 @@ export class UiServer {
     // モデルが無ければ（まだ読んでいない場合も含めて）、続けようがない。
     // **ここでも読み込みは始めない。**控えはそのまま残る。
     if (await this.#readyToThink(false)) {
-      this.#idleHoldUntil = Date.now() + 10 * 60_000;
+      this.#idleHoldUntil = steadyNow() + 10 * 60_000;
       return 'none';
     }
 
@@ -5050,7 +5064,7 @@ export class UiServer {
         // 段取りの記録を書けない（ディスクが一杯・掴まれている）。続きの状態を戻し、10 分は割り直さない（戻さずにいたので「続き」が
         // 出たまま、見回りのたびに割る問い合わせを繰り返し、モデルを塞いだ）
         this.#resuming = undefined;
-        this.#idleHoldUntil = Date.now() + 10 * 60_000;
+        this.#idleHoldUntil = steadyNow() + 10 * 60_000;
         this.broadcast({ type: 'log', level: 'warn', text: `段取りの記録を書けないので、やり残しの続きを止めます（${(e as Error).message}）` });
         return 'settled';
       }
@@ -5701,6 +5715,7 @@ export class UiServer {
 
   async #makeReport(): Promise<void> {
     const began = Date.now();
+    const since = steadyNow();
     this.#report = { state: 'running', message: 'まとめています（doctor を回すので 1〜2 分かかります）', began };
     this.broadcast({ type: 'report', state: 'running' });
     this.#jobsChanged();
@@ -5711,7 +5726,7 @@ export class UiServer {
         models: this.#opts.config.runtime?.modelsDir ?? modelsDir(),
       })))();
       const saved = await saveReport('report', body, [join(stateDir(), 'reports'), stateDir(), root]);
-      const sec = Math.round((Date.now() - began) / 1000);
+      const sec = Math.round((steadyNow() - since) / 1000);
       this.#report = saved.path
         ? { state: 'done', path: saved.path, message: `出来ました（${sec} 秒）。このファイルを一つ送ってください。`, began }
         : { state: 'failed', message: `ファイルに残せませんでした（${saved.why}）`, began };

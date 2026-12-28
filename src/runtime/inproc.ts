@@ -42,6 +42,7 @@ import {
 import { chosenOption } from './placement-choice.ts';
 import { applyHistory, avoidFailed, FAILURE_LABEL, PlacementHistory } from './placement-history.ts';
 import { detectPlacementMachine, injectedLoadFailure, loadLimitMs, LoadTimeoutError, placementModelOf } from './placement-machine.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /** 暴走を見るときに持っておく直近の長さ。 */
 const RUNAWAY_TAIL = 512;
@@ -905,7 +906,7 @@ export class InProcRuntime implements LocalRuntime {
   }
 
   async ensureLoaded(ref: string): Promise<LoadedModel> {
-    const began = Date.now();
+    const began = steadyNow();
     if (this.#down) throw new Error('止めています');
     // 同じものを降ろしている最中なら、済んでから読む（古い重みと二重に載せない）
     await this.#unloading.get(ref);
@@ -931,7 +932,7 @@ export class InProcRuntime implements LocalRuntime {
     if (this.#down) throw new Error('止めています');
     await this.#serve();
     const placement = this.#sessions.get(ref)?.placement;
-    return { baseUrl: this.#url, model: ref, loadSeconds: (Date.now() - began) / 1000, ...(placement ? { placement } : {}) };
+    return { baseUrl: this.#url, model: ref, loadSeconds: (steadyNow() - began) / 1000, ...(placement ? { placement } : {}) };
   }
 
   /** 実際に読む。**必ず #loading 越しに呼ぶ。** */
@@ -1125,11 +1126,11 @@ export class InProcRuntime implements LocalRuntime {
     // （解かないと、次に読むたびに重みが一つずつ増えていた）
     // 一段ごとに、読めた秒数か、読めなかった理由（メモリの不足・時間切れ）を覚える。壊れたファイルのような失敗は覚えない
     const tracked = async (step: LadderStep): ReturnType<typeof loadStep> => {
-      const began = Date.now();
+      const began = steadyNow();
       const key = asPlanned.get(step) ?? step.plan;
       try {
         const loaded = await loadStep(step);
-        await history?.recordLoad(facts, machine, key, (Date.now() - began) / 1000);
+        await history?.recordLoad(facts, machine, key, (steadyNow() - began) / 1000);
         return loaded;
       } catch (e) {
         const why = e instanceof LoadTimeoutError ? 'timeout' : isMemoryFailure(e) ? 'memory' : undefined;
@@ -1901,10 +1902,13 @@ export class InProcRuntime implements LocalRuntime {
         connection: 'keep-alive',
       });
     }
-    /** 最後に何かを書いた時刻。生きている合図を、要るときだけ打つため。 */
-    let wroteAt = Date.now();
+    /**
+     * 最後に何かを書いた時（単調な時計）。生きている合図を、要るときだけ打つため。
+     * 機械の時計の差で数えると、時計が戻った分だけ合図が止まり、送り側が停滞と読んで、動いているものを落とす。
+     */
+    let wroteAt = steadyNow();
     const chunk = (delta: Record<string, unknown>, finish: string | null = null) => {
-      wroteAt = Date.now();
+      wroteAt = steadyNow();
       res.write(`data: ${JSON.stringify({
         id: 'inproc', object: 'chat.completion.chunk', model: ref,
         choices: [{ index: 0, delta, finish_reason: finish }],
@@ -1924,7 +1928,7 @@ export class InProcRuntime implements LocalRuntime {
     // **最初の 1 トークンまでの時間を測る。**
     // CPU では、入力を読む（prompt evaluation）だけで分単位かかる。
     // その間、画面には何も出ない。「遅い」のがどこかを、記録で分かるようにする。
-    const started = Date.now();
+    const started = steadyNow();
     // 入力として読んだトークンの数（ライブラリの数え）。最初の 1 トークンまでに増えた分が、この回に新しく読んだ分。
     // 前の続きを使えた回は、入力の全部より少ない（待ちの秒数は機械の具合で揺れるので、数で言う）
     const readBefore = lane.sequence?.tokenMeter?.usedInputTokens;
@@ -1960,14 +1964,14 @@ export class InProcRuntime implements LocalRuntime {
     const beatMs = this.#opts.queueHeartbeatMs ?? QUEUE_HEARTBEAT_MS;
     const working = setInterval(() => {
       if (res.writableEnded) return;
-      if (Date.now() - wroteAt < beatMs) return;
+      if (steadyNow() - wroteAt < beatMs) return;
       // 進んだ数を添える（本文に出ない間も、数が増えていれば進んでいる。送り側はそれで「停滞ではない」と分かる）。
       // 数が取れない間は、今までどおり数を付けない
       // 数は、読み書きした位置（入力を読む間も、ツールの呼び出しを組む間も進む）。取れなければ、出したトークンの数
       const at = lane.sequence?.nextTokenIndex;
       const made = typeof at === 'number' && at > 0 ? at : generated;
       res.write(made > 0 ? `: working ${made}\n\n` : ': working\n\n');
-      wroteAt = Date.now();
+      wroteAt = steadyNow();
     }, beatMs);
     try {
       chunk({ role: 'assistant' });
@@ -1978,7 +1982,7 @@ export class InProcRuntime implements LocalRuntime {
         // 考えごとの間は「何も出ていない」としか分からない。
         onResponseChunk: (c) => {
           if (!firstAt) {
-            firstAt = Date.now();
+            firstAt = steadyNow();
             seen = lane.sequence?.nextTokenIndex;
             const readNow = lane.sequence?.tokenMeter?.usedInputTokens;
             const fresh = typeof readBefore === 'number' && typeof readNow === 'number' ? Math.max(0, readNow - readBefore) : undefined;
@@ -2023,7 +2027,7 @@ export class InProcRuntime implements LocalRuntime {
       if (thought > 0) this.#opts.onLog?.(`考えごとに ${thought} 文字使いました（答えには出しません）`);
       // **速さを数字で残す。**「遅い」が、読む側（入力）なのか書く側（出力）なのか、
       // GPU が効いているのか、記録だけで分かるようにする。
-      const ended = Date.now();
+      const ended = steadyNow();
       /*
        * 上限で切れたこと、本文に出ない分（ツールの呼び出しを組んだ分）を残す。work（run 46225635501）で、出力 2 トークンに
        * 633 秒かかり、上限で切れたのか記録から言えなかった（呼び出しを組む分は onResponseChunk に来ない）

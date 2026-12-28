@@ -16,6 +16,7 @@ import { DoneMark, DONE_MARK } from './done.ts';
 import { ANNOUNCE_NUDGE, CODE_CUTOFF_NUDGE, EMPTY_CUTOFF_NUDGE, UNWRITTEN_CLAIM_NUDGE, announcesAction, asksToChange, claimsVerified, claimsWritten, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
 import { isWriteTool, mayChangeFiles } from './tools/write-kind.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
+import { steadyNow } from '../core/clock.ts';
 
 export type AgentEvent =
   | { type: 'thinking'; delta: string }
@@ -233,8 +234,8 @@ export class Agent {
 
       // 落ちたときに「何秒目で、何回目か」を言えるように。
       // 337 秒で落ちたと言われても、内訳が無いと切り分けられない。
-      const began = Date.now();
-      const elapsedSec = () => Math.round((Date.now() - began) / 1000);
+      const began = steadyNow();
+      const elapsedSec = () => Math.round((steadyNow() - began) / 1000);
       for await (const ev of this.#orchestrator.run(
         {
           candidates: this.#opts.candidates,
@@ -262,7 +263,7 @@ export class Agent {
         else if (ev.type === 'fallback') yield { type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason };
         else if (ev.type === 'notice') yield { type: 'notice', text: ev.text };
         else if (ev.type === 'attempt' && ev.attempt > 0) {
-          yield { type: 'retry', attempt: ev.attempt, modelId: ev.modelId, elapsedMs: Date.now() - began };
+          yield { type: 'retry', attempt: ev.attempt, modelId: ev.modelId, elapsedMs: steadyNow() - began };
         }
         else if (ev.type === 'done') { modelId = ev.modelId; cutOff = ev.finishReason === 'length'; }
         else if (ev.type === 'failed') failure = `${ev.error.kind}: ${ev.error.message}（${elapsedSec()} 秒）`;

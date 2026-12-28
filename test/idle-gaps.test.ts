@@ -55,6 +55,19 @@ describe('考えごと', { timeout: 120_000 }, () => {
     return got;
   }
 
+  test('進んでいた時計で残した「最後に変えた時刻」は、今に書き直す（時計が追いつくまで、変えたばかりと見続けない）', async () => {
+    const s = await session(['retrospect']);
+    try {
+      const now = Date.now();
+      s.markChanged(now + 60 * 60 * 1000); // 1 時間進んでいた時計で残した
+      await s.nextThought(now);
+      assert.ok(s.lastChangeAt <= now, `今より先のまま（${s.lastChangeAt - now}ms 先）`);
+    } finally {
+      await s.close();
+      delete process.env.AAS_STATE_DIR;
+    }
+  });
+
   test('**PATROL でコマンドを断られた回は「済み」にも提案にもせず、テストを回していないと言う**', async () => {
     const s = await session(['patrol']);
     try {

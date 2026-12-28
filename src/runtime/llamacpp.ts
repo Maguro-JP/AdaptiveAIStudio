@@ -23,6 +23,7 @@ import { lineReader } from '../core/text.ts';
 import { alsoModelDirs, modelPath } from '../core/home.ts';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
+import { steadyNow } from '../core/clock.ts';
 
 /**
  * llama-server を付き添い越しに起こすか（Windows 以外）。
@@ -303,7 +304,7 @@ export class LlamaCppRuntime implements LocalRuntime {
     const args = this.#buildArgs(ref, plan, port);
 
     this.#opts.onLog?.(`起動: ${this.#opts.command} ${args.join(' ')}`);
-    const startedAt = Date.now();
+    const startedAt = steadyNow();
 
     // 共有ライブラリは実行ファイルの隣にある。探す場所を明示しないと、
     // 置いてあるのに「見つからない」で落ちる。
@@ -361,7 +362,7 @@ export class LlamaCppRuntime implements LocalRuntime {
     }
     this.#starting.delete(child);
 
-    const loadSeconds = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
+    const loadSeconds = Math.round(((steadyNow() - startedAt) / 1000) * 10) / 10;
     this.#running.set(ref, { ref, child, baseUrl, port, plan, loadSeconds });
     this.#opts.onLog?.(`起動完了: ${ref} (${loadSeconds}秒)`);
 
@@ -397,7 +398,8 @@ export class LlamaCppRuntime implements LocalRuntime {
     exitedRef: () => { code: number | null; detail: string } | undefined,
     signal?: AbortSignal,
   ): Promise<void> {
-    const deadline = Date.now() + this.#opts.startupTimeoutMs;
+    // 待つ長さは、単調な時計で数える（機械の時計が進むと、起き上がる途中のものを時間切れにし、戻ると、戻った分だけ待ち続けた）
+    const deadline = steadyNow() + this.#opts.startupTimeoutMs;
     for (;;) {
       const exited = exitedRef();
       if (exited) {
@@ -405,7 +407,7 @@ export class LlamaCppRuntime implements LocalRuntime {
         throw new Error(describeFailure(exited.code, exited.detail));
       }
       if (signal?.aborted) throw new Error('起動が中断されました。');
-      if (Date.now() > deadline) {
+      if (steadyNow() > deadline) {
         throw new Error(`llama-server が ${this.#opts.startupTimeoutMs / 1000}秒 以内に応答しませんでした。`);
       }
 

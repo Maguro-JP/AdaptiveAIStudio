@@ -744,7 +744,7 @@ const run = {
     $('runStop').hidden = state !== 'busy';
     // 下の帯には出さない。**上と同じことを二度言わない。**
     if (state === 'busy' || state === 'musing') {
-      if (!this.since) this.since = Date.now();
+      if (!this.since) this.since = performance.now() || 1; // 経過は、単調な時計で数える（0 は「まだ」の意味なので、避ける）
       if (!this.timer) this.timer = setInterval(() => this.tick(), 1000);
       this.tick();
     } else {
@@ -756,7 +756,7 @@ const run = {
     }
   },
   tick() {
-    const sec = Math.floor((Date.now() - this.since) / 1000);
+    const sec = Math.floor((performance.now() - this.since) / 1000);
     const time = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
     // 時間だけでは、進んでいるのか固まっているのかが分からない。届いていれば、何トークン目かも出す
     $('runTime').textContent = this.tokens > 0 ? `${time}・${this.tokens} トークン目` : time;

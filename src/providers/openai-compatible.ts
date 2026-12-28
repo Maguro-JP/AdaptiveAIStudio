@@ -317,7 +317,8 @@ export class OpenAiCompatibleProvider implements ChatProvider {
     let stallTimeoutMs = this.#stallTimeoutMs;
     let quietCeilingMs = this.#quietCeilingMs;
     const endGraceMs = this.#endGraceMs;
-    let lastDeltaAt = Date.now();
+    // 上限までの長さは、単調な時計で数える（機械の時計の差だと、時計が戻ると合図だけで待ちを延ばし続け、進むと動いているものを停滞にする）
+    let lastDeltaAt = performance.now();
     /*
      * **本文に出ない間も、トークンが作られていれば進んでいる。**
      *
@@ -340,7 +341,7 @@ export class OpenAiCompatibleProvider implements ChatProvider {
         if (firstToken && note && bytes.length < 64) {
           const m = /^: working (\d+)\s*$/.exec(note);
           const n = m ? Number(m[1]) : 0;
-          if (n > beatTokens) { beatTokens = n; lastDeltaAt = Date.now(); }
+          if (n > beatTokens) { beatTokens = n; lastDeltaAt = performance.now(); }
         }
         /*
          * **待つ長さを、相手の計画に合わせて延ばす。**
@@ -358,7 +359,7 @@ export class OpenAiCompatibleProvider implements ChatProvider {
         // 終わりの合図の後に届くもの（使用量の塊・注釈）では待ちを延ばさない（延ばすと、注釈を送り続ける相手で終わらない）
         if (finished) { /* 合図のときに掛けた短い待ちのまま */ }
         else if (!firstToken) arm(firstTokenTimeoutMs);
-        else if (Date.now() - lastDeltaAt < quietCeilingMs) arm(stallTimeoutMs);
+        else if (performance.now() - lastDeltaAt < quietCeilingMs) arm(stallTimeoutMs);
         controller.enqueue(bytes);
       },
     }));
@@ -401,7 +402,7 @@ export class OpenAiCompatibleProvider implements ChatProvider {
         }
         if (typeof delta === 'string' && delta.length > 0) {
           firstToken = true;
-          lastDeltaAt = Date.now();
+          lastDeltaAt = performance.now();
           arm(stallTimeoutMs); // 生成が進んでいるので待ち直す
           yield { type: 'text', delta };
         }
@@ -444,7 +445,7 @@ export class OpenAiCompatibleProvider implements ChatProvider {
           else if (piece !== undefined && piece !== null) slot.args += JSON.stringify(piece);
           pending.set(idx, slot);
           firstToken = true;
-          lastDeltaAt = Date.now();
+          lastDeltaAt = performance.now();
           arm(stallTimeoutMs);
         }
 

@@ -175,6 +175,82 @@ describe('ほかのプロセスとの錠', () => {
     assert.equal(await readFile(`${path}.lock`, 'utf8'), '99999 busy', 'ほかの錠を消さない');
   });
 
+  test('待っている間に機械の時計が戻っても、期限で投げる（期限は、単調な時計で数える）', async () => {
+    const path = join(await tempDir('aas-xproc-'), 'x.json');
+    await writeFile(`${path}.lock`, '99999 busy');
+    const realNow = Date.now;
+    const back = setTimeout(() => { Date.now = () => realNow() - 60 * 60 * 1000; }, 30);
+    try {
+      const waited = withFileLock(path, async () => undefined, { timeoutMs: 150, staleMs: 60_000 });
+      const got = await Promise.race([
+        waited.then(() => '取れた', (e: unknown) => (e instanceof FileLockBusy ? '期限で投げた' : `別の失敗: ${String(e)}`)),
+        new Promise<string>((r) => setTimeout(() => r('待ち続けている'), 1500)),
+      ]);
+      assert.equal(got, '期限で投げた');
+    } finally { clearTimeout(back); Date.now = realNow; }
+  });
+
+  test('落ちたプロセスが残した錠の時刻が今より先でも、見続けた長さで古い錠と見て、消して取り直す', async () => {
+    // 時計が進んでいた間に置かれた錠。時刻の差では古さが分からず、時計が追いつくまで、保存が毎回、期限まで待って失敗していた
+    const path = join(await tempDir('aas-xproc-'), 'x.json');
+    await writeFile(`${path}.lock`, '99999 left-behind');
+    const ahead = new Date(Date.now() + 60 * 60 * 1000);
+    await utimes(`${path}.lock`, ahead, ahead);
+    assert.equal(await withFileLock(path, async () => 'ok', { staleMs: 100, timeoutMs: 1500 }), 'ok');
+  });
+
+  test('時刻が今より先の錠でも、見続けた長さが古い錠の長さに届くまでは、消さない（対）', async () => {
+    const path = join(await tempDir('aas-xproc-'), 'x.json');
+    await writeFile(`${path}.lock`, '99999 busy');
+    const ahead = new Date(Date.now() + 60 * 60 * 1000);
+    await utimes(`${path}.lock`, ahead, ahead);
+    await assert.rejects(withFileLock(path, async () => undefined, { staleMs: 60_000, timeoutMs: 150 }), FileLockBusy);
+    assert.equal(await readFile(`${path}.lock`, 'utf8'), '99999 busy', '持ち主が生きているかもしれない錠を消した');
+  });
+
+  test('動いている間にこの機械の時計が進んでも、ほかが今持っている錠を、古い錠として消さない（ずれを測り直す）', async () => {
+    const path = join(await tempDir('aas-xproc-'), 'x.json');
+    // ずれを測るのは、錠が在って待つときだけ。先に、古い錠を消して取り直させて、ずれを測って覚えさせる
+    await writeFile(`${path}.lock`, '99999 left-behind');
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${path}.lock`, old, old);
+    await withFileLock(path, async () => undefined, { timeoutMs: 200 });
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60 * 60 * 1000; // この機械の時計だけが 1 時間進む（ファイルの時刻は、フォルダの時計で付く）
+    try {
+      await writeFile(`${path}.lock`, '99999 busy'); // ほかが、今置いた錠
+      let ran = false;
+      await assert.rejects(withFileLock(path, async () => { ran = true; }, { timeoutMs: 100 }), FileLockBusy);
+      assert.equal(ran, false);
+      assert.equal(await readFile(`${path}.lock`, 'utf8'), '99999 busy', '今置かれた錠を、古い錠として消した');
+    } finally { Date.now = realNow; }
+  });
+
+  test('測ったずれを、長くは使い続けない（フォルダの側の時計が合わせ直されたのには気づけないので、区切って測り直す）', async () => {
+    const path = join(await tempDir('aas-xproc-'), 'x.json');
+    // ずれを測るのは、錠が在って待つときだけ。先に、古い錠を消して取り直させて、ずれを測って覚えさせる
+    await writeFile(`${path}.lock`, '99999 left-behind');
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${path}.lock`, old, old);
+    await withFileLock(path, async () => undefined, { timeoutMs: 200 });
+    const realNow = Date.now;
+    const own = Object.getOwnPropertyDescriptor(performance, 'now');
+    const realSteady = performance.now.bind(performance);
+    // 1 時間が経ち、その間にフォルダの側の時計が 1 時間戻された形（この機械の 2 つの時計はそろって 1 時間進み、ファイルの時刻は元のまま付く）
+    Date.now = () => realNow() + 60 * 60 * 1000;
+    performance.now = () => realSteady() + 60 * 60 * 1000;
+    try {
+      await writeFile(`${path}.lock`, '99999 busy'); // ほかが、今置いた錠
+      let ran = false;
+      await assert.rejects(withFileLock(path, async () => { ran = true; }, { timeoutMs: 100 }), FileLockBusy);
+      assert.equal(ran, false);
+      assert.equal(await readFile(`${path}.lock`, 'utf8'), '99999 busy', '今置かれた錠を、古い錠として消した');
+    } finally {
+      Date.now = realNow;
+      if (own) Object.defineProperty(performance, 'now', own); else delete (performance as { now?: unknown }).now;
+    }
+  });
+
   test('提案の保存は、ほかが錠を持っている間は待つ', async () => {
     const path = join(await tempDir('aas-xproc-'), 'proposals.json');
     const q = new ProposalQueue(path);

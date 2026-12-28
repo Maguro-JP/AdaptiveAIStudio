@@ -125,4 +125,15 @@ describe('黙っているのと、死んでいるのを分ける', () => {
       assert.match(got.failed ?? '', /応答しませんでした/);
     } finally { await fake.close(); }
   });
+
+  test('待っている間に機械の時計が戻っても、上限を超えたら停滞で落とす（上限は、単調な時計で数える）', async () => {
+    // 無音 5 秒 > 上限 1 秒。本文が届いたあとで、機械の時計が 1 時間戻る。差が負になると、合図だけで待ちを延ばし続けていた
+    const fake = await quietThenTool({ quietMs: 5000, beatMs: 100, beat: true });
+    const realNow = Date.now;
+    const back = setTimeout(() => { Date.now = () => realNow() - 60 * 60 * 1000; }, 300);
+    try {
+      const got = await collect(fake.baseUrl, { quietCeilingMs: 1000 });
+      assert.match(got.failed ?? '', /応答しませんでした/);
+    } finally { clearTimeout(back); Date.now = realNow; await fake.close(); }
+  });
 });

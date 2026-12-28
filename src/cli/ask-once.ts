@@ -22,6 +22,7 @@ import { buildRuntime, type RuntimeHooks } from '../core/runtime-setup.ts';
 import { readyLocalModel } from '../core/local-ready.ts';
 import { speedOf } from '../core/session.ts';
 import { Priority } from '../providers/contract.ts';
+import { steadyNow } from '../core/clock.ts';
 
 /** 待つ上限。数GBを CPU で読むところから始まるので、短くしない。 */
 export const ONE_TURN_WAIT = 600_000;
@@ -54,7 +55,7 @@ export interface AskOnceOptions {
 }
 
 export async function askOnce(config: AasConfig, opts: AskOnceOptions = {}): Promise<OneTurn> {
-  const began = Date.now();
+  const began = steadyNow();
   const registry = buildRegistry(config);
   const orchestrator = new ChatOrchestrator(registry);
   const pilot = await setupAutopilot(config, registry);
@@ -65,14 +66,14 @@ export async function askOnce(config: AasConfig, opts: AskOnceOptions = {}): Pro
     const ready = await readyLocalModel(config, runtime, opts.log);
     const picked = resolveCandidates(ready.config, pilot);
     const candidates = picked.candidates;
-    const loadSeconds = (Date.now() - began) / 1000;
+    const loadSeconds = (steadyNow() - began) / 1000;
     if (candidates.length === 0) {
       return {
         answer: '', loadSeconds, answerSeconds: 0,
         why: ready.why ?? picked.note ?? '送る先が決まりません',
       };
     }
-    const sending = Date.now();
+    const sending = steadyNow();
     const ac = new AbortController();
     const giveUp = setTimeout(() => ac.abort(), opts.waitMs ?? ONE_TURN_WAIT);
     giveUp.unref?.();
@@ -98,7 +99,7 @@ export async function askOnce(config: AasConfig, opts: AskOnceOptions = {}): Pro
     } finally {
       clearTimeout(giveUp);
     }
-    const answerSeconds = (Date.now() - sending) / 1000;
+    const answerSeconds = (steadyNow() - sending) / 1000;
     const speed = speedOf(model, answer.length, answerSeconds);
     return {
       answer: answer.trim(), model, loadSeconds, answerSeconds,
