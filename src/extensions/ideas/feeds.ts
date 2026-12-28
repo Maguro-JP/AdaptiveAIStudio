@@ -278,7 +278,9 @@ export class FeedStore {
     const s = await this.settings();
     if (!s.enabled || s.urls.length === 0) return;
     const cache = await this.#cache();
-    if (this.#now() - cache.fetchedAt < STALE_MS) return;
+    // 今より先の時刻は、進んでいた時計で書いたもの。古いと見て取り直す（時計を直しても、その時刻が来るまで取り直さなかった）
+    const now = this.#now();
+    if (now >= cache.fetchedAt && now - cache.fetchedAt < STALE_MS) return;
     await this.refresh().catch(() => undefined);
   }
 

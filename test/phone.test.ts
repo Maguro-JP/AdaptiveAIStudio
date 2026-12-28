@@ -184,6 +184,18 @@ describe('パスフレーズとトークン', () => {
     now += FAIL_WINDOW_MS + 1;
     assert.ok((await p.pair('192.168.1.9', p.passphrase)).ok);
   });
+  test('間違いが続いたあとで時計が戻っても、断るのは 10 分まで（戻った分だけ延びない。締め出しは解けない）', async () => {
+    let now = 10_000_000;
+    const p = new PhoneAccess({ now: () => now });
+    for (let i = 0; i < FAILS_PER_ADDRESS; i++) await p.pair('192.168.1.9', 'wrong');
+    now -= 60 * 60 * 1000; // 時計が 1 時間戻った
+    const blocked = await p.pair('192.168.1.9', p.passphrase);
+    assert.equal(blocked.ok ? 0 : blocked.status, 429, '時計が戻っただけで、締め出しが解けた');
+    const wait = blocked.ok ? 0 : blocked.retryAfterSec ?? 0;
+    assert.ok(wait > 0 && wait <= FAIL_WINDOW_MS / 1000, `断る長さが 10 分を超えている: ${wait} 秒`);
+    now += FAIL_WINDOW_MS + 1;
+    assert.ok((await p.pair('192.168.1.9', p.passphrase)).ok, '10 分を過ぎても、断り続けている');
+  });
   test('トークンには期限がある', async () => {
     let now = 0;
     const p = new PhoneAccess({ now: () => now });
@@ -193,6 +205,15 @@ describe('パスフレーズとトークン', () => {
     assert.ok(p.allows(cookie));
     now += 2 * 86_400_000;
     assert.ok(!p.allows(cookie));
+  });
+  test('進んでいた時計で渡したトークンは、時計が戻ったら効かない（期限が、今から 30 日を超えない）', async () => {
+    let now = 400 * 86_400_000;
+    const p = new PhoneAccess({ now: () => now });
+    const r = await p.pair('192.168.1.2', p.passphrase);
+    const cookie = `aas_phone=${r.ok ? r.token : ''}`;
+    assert.ok(p.allows(cookie), '渡した直後に効かない（対）');
+    now -= 365 * 86_400_000; // 時計を直した（1 年戻った）
+    assert.ok(!p.allows(cookie), '期限が、今から 30 日を超えて先のトークンが効いている');
   });
   test('置いた設定から読み直せ、壊れていれば閉じた状態から始める', async () => {
     const file = join(dir, 'p1.json');

@@ -134,6 +134,14 @@ describe('読めなかった置き方を、次は最初から避ける', () => {
     assert.equal(avoidFailed(steps, M9, machine, [old], now).skipped.length, 0);
   });
 
+  test('今より先の時刻の覚えは使わない（進んでいた時計で書いた覚えで、時計を直したあとも避け続けない）', () => {
+    const ahead = failedAt(0, 'memory', '2027-11-28T00:00:00.000Z');
+    assert.equal(failedFor([ahead], M9, machine, steps[0]!.plan, now), undefined);
+    assert.equal(avoidFailed(steps, M9, machine, [ahead], now).skipped.length, 0);
+    // 対: 今と同じ時刻の覚えは使う
+    assert.equal(failedFor([failedAt(0, 'memory', new Date(now).toISOString())], M9, machine, steps[0]!.plan, now), 'memory');
+  });
+
   test('読めなかった置き方には、計画の一行と細かい計画で、そう添える', () => {
     const plan = applyHistory(steps[0]!.plan, M9, machine, [failedAt(0, 'timeout', new Date().toISOString())]);
     assert.equal(plan.failedBefore, 'timeout');

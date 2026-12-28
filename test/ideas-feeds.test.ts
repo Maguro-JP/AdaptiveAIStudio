@@ -113,6 +113,19 @@ describe('取る', () => {
     await s.refreshIfStale();
     assert.equal(hits['/rss.xml'], before + 1, '古くないのに取り直した');
   });
+  test('進んでいた時計で取ったあと、時計が戻ったら取り直す（今より先の時刻を、新しいと数えない）', async () => {
+    let now = 1_900_000_000_000;
+    const s = new FeedStore(await tempDir('aas-feeds-'), { allowLoopbackHttp: true, now: () => now });
+    await s.saveSettings({ enabled: true, urls: [`${base}/rss.xml`] });
+    await s.refreshIfStale();
+    const first = hits['/rss.xml'] ?? 0;
+    now -= 365 * 86_400_000; // 時計を直した（1 年戻った）
+    await s.refreshIfStale();
+    assert.equal(hits['/rss.xml'], first + 1, '時計が戻ったあと、取り直していない');
+    // 取り直したあとは、今の時計で数える（古くなるまでは取り直さない）
+    await s.refreshIfStale();
+    assert.equal(hits['/rss.xml'], first + 1, '古くないのに取り直した');
+  });
   test('取れない（500・フィードでない・大きすぎる）は「取れなかった」を理由つきで残し、前に取った項目は残す', async () => {
     const s = await store();
     await s.saveSettings({ enabled: true, urls: [`${base}/rss.xml`] });

@@ -89,6 +89,27 @@ describe('BaselineProbe', () => {
     }
   });
 
+  test('時計が戻ったら流し直す（今より先の時刻の覚えを、新しいと数えない）', async () => {
+    const root = await project({ 'counter.mjs': COUNTER });
+    try {
+      let now = 10_000;
+      const probe = new BaselineProbe(root, { maxAgeMs: 1000, now: () => now });
+      const signal = new AbortController().signal;
+
+      await probe.measure('node counter.mjs', signal);
+      assert.notEqual(probe.remembered('node counter.mjs'), undefined, '流した直後の覚えが無い（対）');
+      now = 5000; // 時計が戻った
+      assert.equal(probe.remembered('node counter.mjs'), undefined, '今より先の時刻の覚えを返した');
+      const again = await probe.measure('node counter.mjs', signal);
+
+      assert.equal(again.cached, false);
+      const { readFileSync } = await import('node:fs');
+      assert.equal(readFileSync(join(root, 'count.txt'), 'utf8').trim(), '2');
+    } finally {
+      await cleanup(root);
+    }
+  });
+
   test('時間上限を超えたら「分からない」で切り上げ、それも覚える', async () => {
     const root = await project({ 'slow.mjs': SLOW });
     try {

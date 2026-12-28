@@ -286,7 +286,8 @@ export class ProjectRules {
   async all(now = Date.now()): Promise<ProjectRule[]> {
     // 読んでいる最中に来た呼び出しは、読み終わりを待つ（前は読む前の空の決まりを返し、その回は作業場の決まりを知らずに書いた）
     if (this.#reading) return this.#reading;
-    if (now - this.#checkedAt < this.#everyMs) return this.#cached;
+    // 前に見た時刻が今より先なら、時計が戻っている。読み直す（戻った分の時間、前に読んだ決まりを使い続けた）
+    if (now >= this.#checkedAt && now - this.#checkedAt < this.#everyMs) return this.#cached;
     this.#checkedAt = now;
     const reading = readProjectRules(this.#root).then((rules) => { this.#cached = rules; return rules; });
     this.#reading = reading;

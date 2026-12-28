@@ -120,7 +120,10 @@ export function measuredFor(
     .sort((a, b) => Math.abs(a.gpuLayers - plan.gpuLayers) - Math.abs(b.gpuLayers - plan.gpuLayers))[0];
 }
 
-/** この置き方で、前に読めなかったか。古い覚え（`FAILURE_KEEP_DAYS` より前）は使わない。 */
+/**
+ * この置き方で、前に読めなかったか。古い覚え（`FAILURE_KEEP_DAYS` より前）は使わない。
+ * 今より先の時刻の覚えも使わない（進んでいた時計で書いたもの。時計を直しても、その時刻の 30 日あとまで避け続けた）。
+ */
 export function failedFor(
   entries: readonly HistoryEntry[], model: Pick<PlacementModel, 'ref' | 'fileBytes'>, machine: Pick<PlacementMachine, 'ramBytes' | 'gpus'>, plan: Shape,
   now: number = Date.now(),
@@ -129,7 +132,7 @@ export function failedFor(
   const hit = entries.find((e) => sameModelAndMachine(e, model, key) && sameStep(e, plan) && e.failed);
   if (!hit) return undefined;
   const at = Date.parse(hit.failedAt ?? hit.at);
-  if (Number.isFinite(at) && now - at > FAILURE_KEEP_DAYS * 86_400_000) return undefined;
+  if (Number.isFinite(at) && (now < at || now - at > FAILURE_KEEP_DAYS * 86_400_000)) return undefined;
   return hit.failed;
 }
 

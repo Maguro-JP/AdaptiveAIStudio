@@ -63,7 +63,9 @@ export class BaselineProbe {
   /** 覚えている結果があればそれを返す。無ければ一度だけ流す。 */
   async measure(command: string, signal: AbortSignal): Promise<BaselineOutcome> {
     const remembered = this.#done.get(command);
-    if (remembered && this.#now() - remembered.at < this.#maxAgeMs) {
+    // 今より先の時刻の覚えは、戻る前の時計で書いたもの。古いと見て流し直す（戻った分の時間、前の結果を使い続けた）
+    const now = this.#now();
+    if (remembered && now >= remembered.at && now - remembered.at < this.#maxAgeMs) {
       return { ...remembered.outcome, cached: true };
     }
 
@@ -141,7 +143,8 @@ export class BaselineProbe {
   /** 流さずに、覚えている結果だけを見る。 */
   remembered(command: string): BaselineOutcome | undefined {
     const e = this.#done.get(command);
-    if (!e || this.#now() - e.at >= this.#maxAgeMs) return undefined;
+    const now = this.#now();
+    if (!e || now < e.at || now - e.at >= this.#maxAgeMs) return undefined;
     return { ...e.outcome, cached: true };
   }
 }
