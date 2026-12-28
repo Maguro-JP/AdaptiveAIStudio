@@ -74,3 +74,11 @@ Ciel に作ってほしい・直してほしいスキル。1 件 1 節で、Ciel
 - 例: `cd <リポジトリ>/.claude/worktrees/<名前> && sed -n '1,10p' test/x.test.ts`
 - 完成条件: 上の例の形で、フックが 1 行を出す試験と、`(cd … && …)`・`git -C …`・リポジトリの根への `cd` で終わる形では出さない試験が通る
 - 状態: 未対応
+
+## 2026-12-28 precheck が、差分の検査を先に回して、重大があればそこで止める
+- 何が欲しいか: verify-before-done の precheck.py が、数秒で終わる差分の検査（no-fake の fake_scan.py --diff、content-audit の audit.py --diff、secret-leak-check の scan.py --diff）を、時間のかかる段（npm test、スキルのテスト）より先に回し、重大があれば、残りの段を回さずに終えるようにしてほしい（--fail-fast のような指定でもよい）
+- 場面: PR の前に precheck を回したとき。Bash の台本で書き換えた行は、書き込みのフック（fake_nudge.py など）を通らないので、形の当たりが precheck で初めて分かる
+- 今どう困るか: 2026-12-26 に 1 回（content-audit）、2026-12-28 に 2 回（content-audit、no-fake）、差分の検査の重大 1 件で precheck が落ちた。どの回も、npm test（約 4 分）を含む全部の段を回し終えてから結果が出て、直したあとに、全部の段をもう 1 回回した
+- 例: 差分の検査で重大が出たら、「NG no-fake: 重大 1」の行を出して、その場で終了コード 1 で終える。全部の段を回したいときは、今まで通りに回せる
+- 完成条件: 差分に、失敗を握りつぶす形を 1 行足したリポジトリで、precheck が、npm test を回さずに落ちる。重大が無いときは、今と同じ数の段を回す
+- 状態: 未対応

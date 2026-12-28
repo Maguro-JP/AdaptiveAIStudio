@@ -4,6 +4,12 @@
 1件は4行。場面は「次から」を差し込むときの索引になるので、短い名詞で書く。
 新しいものを上に足す。
 
+## 2026-12-28 Bash の台本で書き換えた行の握りつぶしを、precheck まで見つけられず、出す回を 1 回やり直した
+場面: コミット、Bash の台本、no-fake、握りつぶし、fake_scan、precheck、書き込みのフック、差分の検査
+起きたこと: 立ち上げた時刻を言い直す直し（src/ui/server.ts）を、Bash の台本で書き換えた。書き換えた行には、前から、失敗を握りつぶす形（.catch(() => [])）が在り、足した行として no-fake の重大に当たった。書き込みのフックは Edit ツールの書き込みしか見ないので知らされず、precheck が 96/97 で落ちて、全部の段をもう 1 回回した。差分の検査で precheck を落としたのは、3 日で 3 回目（content-audit が 2 回、no-fake が 1 回）
+判定の誤り: 2026-12-26 の教訓（台本で書き換えたら、コミットの前に content-audit の差分を回す）を、content-audit だけの話と読み、同じ道を通るほかの差分の検査（no-fake、secret-leak-check）に広げなかった
+次から: Bash の台本で src や test を書き換えたら、コミットの前に、差分の検査を 3 つとも回す（`python3 .claude/skills/no-fake/scripts/fake_scan.py --diff origin/main`、content-audit の `audit.py --diff origin/main..HEAD`、secret-leak-check の `scan.py --diff origin/main..HEAD`）。触った行に前から在る握りつぶしは、訳を返す形に直す
+
 ## 2026-12-28 変えた所の試験だけを回して、記録に「直したあとは通る」と書き、全部の試験で 3 本が落ちた
 場面: 試験、全部の試験、見張り、src を全部読む試験、記録、確かめたこと、DECISIONS、起動で読む量、握りつぶしの数
 起きたこと: 錠（src/core/file-lock.ts）と経過の直しのあと、足した再現の試験と関わる 8 ファイルだけを回し、docs/DECISIONS.md の「確かめたこと」に「直したあとは通る」と書いた。全部の試験では 5814 本のうち 3 本が落ちた（番号を数で読む形、握りつぶしの数が一覧と合わない、起動で読む .ts の量が上限を 1540 バイト超えた）。3 本とも、src を全部読んで、書き方や量を見る試験だった
