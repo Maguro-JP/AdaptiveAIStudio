@@ -29,3 +29,14 @@ export function jstDateTime(at: number | string | Date = Date.now()): string {
   if (Number.isNaN(d.getTime())) return '（日時不明）';
   return timeFmt.format(d).replace('T', ' ');
 }
+
+/**
+ * 経過（動いている間に、どれだけ経ったか）を数えるための、単調な時計（ミリ秒、整数）。
+ *
+ * 機械の時計（`Date.now()`）は、時刻を合わせ直すと戻る・飛ぶ。その差で経過を数えると、戻った分だけ、合図が出ない・待ちが明けない・
+ * 上限に達しない（1 時間戻ると、1 分の待ちが 61 分になる）。進んだときは、動いているものを時間切れにする。
+ * 値は、立ち上げてからのミリ秒で、差だけに意味がある。時刻として残す・見せるものには使わない（そちらは `Date.now()`）。
+ */
+export function steadyNow(): number {
+  return Math.round(performance.now());
+}

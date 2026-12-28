@@ -106,6 +106,34 @@ describe('モデルの取得', () => {
     assert.ok(lines.some((l) => l.includes('置きました')), '節目の行は残す');
   });
 
+  test('取っている間に機械の時計が戻っても、進み具合は止まらない（出す間隔は、単調な時計で数える）', async () => {
+    const modelsDir = await tempDir('aas-models-');
+    const whole = tinyGguf();
+    const realNow = Date.now;
+    const { impl } = fakeFetch();
+    let pulls = 0;
+    // 中身を 2 つに分けて渡す。1 つ目を受け取ったあとで、機械の時計を 1 時間戻し、出す間隔（1.5 秒）より長く待ってから、残りを渡す
+    const slow = (async (url: string | URL, init?: RequestInit) => {
+      if (!String(url).includes('/resolve/')) return impl(url, init);
+      const body = new ReadableStream<Uint8Array>({
+        async pull(c) {
+          pulls += 1;
+          if (pulls === 1) { c.enqueue(whole.subarray(0, 10)); return; }
+          Date.now = () => realNow() - 60 * 60 * 1000;
+          await new Promise((r) => setTimeout(r, 1700));
+          c.enqueue(whole.subarray(10));
+          c.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { 'content-length': String(whole.length) } });
+    }) as unknown as typeof fetch;
+    const statuses: Array<{ doneBytes: number }> = [];
+    try {
+      await installModel({ entry: ENTRY, modelsDir, fetchImpl: slow, onStatus: (st) => statuses.push(st) });
+    } finally { Date.now = realNow; }
+    assert.deepEqual(statuses.map((st) => st.doneBytes), [10, whole.length], '2 つ目を受け取ったときに、進み具合が出ていない');
+  });
+
   test('onStatus が無ければ、今までどおり行で出る（対）', async () => {
     const modelsDir = await tempDir('aas-models-');
     const lines: string[] = [];

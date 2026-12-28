@@ -413,6 +413,27 @@ describe('やり残しを、こちらから拾う', () => {
     } finally { await s.stop(); await fake.close(); }
   });
 
+  test('動いている間に機械の時計が戻っても、そのあとでやめたものは、戻す口に並ぶ', async () => {
+    // 立ち上げた時刻より後にやめた分だけを並べるので、時計が戻ると、やめた時刻が立ち上げた時刻より前になり、押し間違えを戻せなかった
+    await ownState('b-clock');
+    const root = await tempDir('aas-resume-root2c-');
+    const fake = await startFakeServer({
+      kind: 'stalls', name: 'list_files', args: { path: '.' },
+      then: 'このあと直します。',
+    });
+    const s = new UiServer({ config: config(fake, root), port: 0 });
+    const base = (await s.start()).replace(/\/$/, '');
+    const realNow = Date.now;
+    try {
+      const { id } = await ask(base, 'docs を直して');
+      Date.now = () => realNow() - 60 * 60 * 1000; // 立ち上げたあとで、1 時間戻る
+      const del = await fetch(`${base}/api/unfinished?id=${id}`, { method: 'DELETE' });
+      assert.equal(del.status, 200);
+      const after = await (await fetch(`${base}/api/unfinished`)).json() as { canceled: { id: string }[] };
+      assert.deepEqual(after.canceled.map((c) => c.id), [id], '時計が戻ったあとでやめたものが、戻す口に無い');
+    } finally { Date.now = realNow; await s.stop(); await fake.close(); }
+  });
+
   test('**やめた依頼の段取りも閉じる**（開いたまま残すと、同じ依頼をもう一度頼んだときに古い段取りの続きから始める）', async () => {
     const state = await ownState('b2');
     const root = await tempDir('aas-resume-root2b-');

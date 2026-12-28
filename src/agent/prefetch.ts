@@ -16,6 +16,7 @@ import { canRun } from '../core/which.ts';
 import { isAbsent } from '../harness/put-back.ts';
 import { SKIP } from './code-index.ts';
 import { Ignores } from './ignore.ts';
+import { steadyNow } from '../core/clock.ts';
 
 export interface ProjectSnapshot {
   /** ファイル一覧（作業ディレクトリからの相対パス） */
@@ -196,12 +197,12 @@ export class Prefetcher {
   }
 
   async #run<T>(task: string, fn: () => Promise<T>, ready: string[]): Promise<T | undefined> {
-    const at = Date.now();
+    const at = steadyNow();
     this.#onEvent?.({ type: 'start', task });
     try {
       const result = await fn();
       ready.push(task);
-      this.#onEvent?.({ type: 'done', task, ms: Date.now() - at });
+      this.#onEvent?.({ type: 'done', task, ms: steadyNow() - at });
       return result;
     } catch (e) {
       this.#onEvent?.({

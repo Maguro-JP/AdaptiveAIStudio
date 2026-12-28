@@ -76,6 +76,24 @@ describe('ループエンジン', () => {
     assert.equal(result.reason, 'timeBudget');
   });
 
+  test('回している間に機械の時計が戻っても、時間上限で止まる（持ち時間は、単調な時計で数える）', async () => {
+    const realNow = Date.now;
+    let rounds = 0;
+    try {
+      const { result } = await drain(runLoop(
+        { name: 'test', maxRounds: 50, timeBudgetMs: 30 },
+        async () => {
+          rounds += 1;
+          if (rounds === 1) Date.now = () => realNow() - 60 * 60 * 1000; // 始めたあとで、1 時間戻る
+          return { passed: false, digest: String(Math.random()) };
+        },
+        async () => { await sleep(20); },
+        new AbortController().signal,
+      ));
+      assert.equal(result.reason, 'timeBudget', `${rounds} 回まで回り続けた`);
+    } finally { Date.now = realNow; }
+  });
+
   test('中断できる', async () => {
     const ac = new AbortController();
     ac.abort();

@@ -9,6 +9,7 @@
  */
 import type { LoadedModel, LocalRuntime } from './local-runtime.ts';
 import type { Plan } from './planner.ts';
+import { steadyNow } from '../core/clock.ts';
 
 export interface WarmPoolOptions {
   runtime: LocalRuntime;
@@ -34,6 +35,7 @@ interface Entry {
   vramBytes: number;
   /** 使用中の数。0より大きい間は降ろさない。 */
   refCount: number;
+  /** 最後に使った時（単調な時計）。使った順と、使っていない長さにだけ使う。機械の時計だと、時計が戻ったあとに使ったものを、古いと見て降ろす。 */
   lastUsedAt: number;
 }
 
@@ -81,7 +83,7 @@ export class WarmPool {
     const warm = this.#entries.get(ref);
     if (warm) {
       warm.refCount += 1;
-      warm.lastUsedAt = Date.now();
+      warm.lastUsedAt = steadyNow();
       this.#opts.onEvent?.({ type: 'hit', ref });
       return warm.loaded;
     }
@@ -90,7 +92,7 @@ export class WarmPool {
     if (inFlight) {
       const loaded = await inFlight;
       const entry = this.#entries.get(ref);
-      if (entry) { entry.refCount += 1; entry.lastUsedAt = Date.now(); }
+      if (entry) { entry.refCount += 1; entry.lastUsedAt = steadyNow(); }
       return loaded;
     }
 
@@ -113,7 +115,7 @@ export class WarmPool {
     }
 
     this.#entries.set(ref, {
-      ref, loaded, vramBytes, refCount: 1, lastUsedAt: Date.now(),
+      ref, loaded, vramBytes, refCount: 1, lastUsedAt: steadyNow(),
     });
     this.#opts.onEvent?.({ type: 'warm', ref, loadSeconds: loaded.loadSeconds ?? 0 });
     return loaded;
@@ -123,7 +125,7 @@ export class WarmPool {
     const entry = this.#entries.get(ref);
     if (!entry) return;
     entry.refCount = Math.max(0, entry.refCount - 1);
-    entry.lastUsedAt = Date.now();
+    entry.lastUsedAt = steadyNow();
   }
 
   /** 新しいモデルを載せる余地を作る。使用中のものは降ろさない。 */
@@ -164,7 +166,7 @@ export class WarmPool {
   }
 
   status(): Array<{ ref: string; inUse: boolean; vramBytes: number; idleSeconds: number }> {
-    const now = Date.now();
+    const now = steadyNow();
     return [...this.#entries.values()].map((e) => ({
       ref: e.ref,
       inUse: e.refCount > 0,

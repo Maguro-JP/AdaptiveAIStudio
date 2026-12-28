@@ -26,7 +26,7 @@ const BEAT = 60;
  * 本文を一つ出し、`quietMs` 黙ってからツールを呼ぶ偽のライブラリ。
  * 実機で起きた並び（本文 → 長い無音 → ツール）をそのまま作る。
  */
-function fakeLib(quietMs: number) {
+function fakeLib(quietMs: number, afterFirst: () => void = () => undefined) {
   return async () => ({
     getLlama: async () => ({
       loadModel: async () => ({
@@ -46,6 +46,7 @@ function fakeLib(quietMs: number) {
         // 考えごとを 0 にしてあるので、実機でも最初に出たのは空白一つだった。
         o.onResponseChunk?.({ text: ' ', tokens: [1] });
         o.onTextChunk?.(' ');
+        afterFirst();
         await sleep(quietMs);
         await o.functions?.read_file?.handler({ path: 'secret.txt' });
         return '';
@@ -91,6 +92,32 @@ describe('黙っている間も、生きていると言う', () => {
       // ツールの呼び出しまで届いていること（落ちていない）。
       assert.match(raw, /read_file/);
     } finally { await rt.shutdown(); }
+  });
+
+  test('黙っている間に機械の時計が戻っても、合図を打ち続ける（間隔は、単調な時計で数える）', async () => {
+    const dir = await tempDir('aas-quiet-');
+    await writeFile(join(dir, 'm.gguf'), 'GGUF');
+    const realNow = Date.now;
+    // 本文を出した直後に、機械の時計が 1 時間戻る。差が負になっても合図を止めない（止めると、送り側が停滞と読んで、動いているものを落とす）
+    const rt = new InProcRuntime({
+      modelsDir: dir, port: 0, queueHeartbeatMs: BEAT,
+      load: fakeLib(BEAT * 5, () => { Date.now = () => realNow() - 60 * 60 * 1000; }),
+    });
+    try {
+      const { baseUrl } = await rt.ensureLoaded('m.gguf');
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'm.gguf', stream: true, tools: TOOLS,
+          messages: [{ role: 'user', content: 'secret.txt を読んで' }],
+        }),
+      });
+      const raw = await res.text();
+      const firstData = raw.indexOf('"content":" "');
+      assert.ok(firstData >= 0, `本文が出ていない: ${raw.slice(0, 200)}`);
+      assert.ok(raw.indexOf(': working', firstData) > firstData, `時計が戻ったあと、合図が止まった: ${JSON.stringify(raw)}`);
+    } finally { Date.now = realNow; await rt.shutdown(); }
   });
 
   test('黙っていないなら、合図は要らない（対）', async () => {

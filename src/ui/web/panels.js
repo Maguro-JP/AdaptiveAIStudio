@@ -1480,7 +1480,7 @@ export const PANELS = {
      */
     const opened = new Set();
     const sending = new Set();
-    // 断られた理由と、その時刻。作業が終わった後も「作業中です」を出し続けないよう、少し経ったら外す
+    // 断られた理由と、その時（単調な時計。機械の時計だと、時計が戻った分だけ出し続ける）。作業が終わった後も「作業中です」を出し続けないよう、少し経ったら外す
     const refused = new Map();
     const REFUSED_SHOWN_MS = 15_000;
 
@@ -1493,7 +1493,7 @@ export const PANELS = {
       // もう出ていない提案の分は持たない（決まった・落とされた・作業場を変えた）
       const live = new Set(r.open.map((p) => p.id));
       for (const id of [...opened]) if (!live.has(id)) opened.delete(id);
-      for (const [id, v] of [...refused]) if (!live.has(id) || Date.now() - v.at > REFUSED_SHOWN_MS) refused.delete(id);
+      for (const [id, v] of [...refused]) if (!live.has(id) || performance.now() - v.at > REFUSED_SHOWN_MS) refused.delete(id);
       if (r.open.length === 0) {
         body.append(empty('未処理の提案はありません。'));
       }
@@ -1520,7 +1520,7 @@ export const PANELS = {
           // 断られても、通信が落ちても、少し置いて描き直す（押す口が消えたまま残らない）。断られた理由は描き直しても残す
           try {
             const why = await decideProposal(p.id, verdict, menu, [yes, no]);
-            if (why !== undefined) refused.set(p.id, { text: why, at: Date.now() });
+            if (why !== undefined) refused.set(p.id, { text: why, at: performance.now() });
           } finally {
             sending.delete(p.id);
           }
@@ -1553,7 +1553,7 @@ export const PANELS = {
        */
       const now = el('button', 'ghost tiny', 'いま考えさせる');
       now.disabled = thinking;
-      const sayNow = Date.now() - thinkSaid.at < REFUSED_SHOWN_MS ? thinkSaid.text : '';
+      const sayNow = performance.now() - thinkSaid.at < REFUSED_SHOWN_MS ? thinkSaid.text : '';
       const said = el('span', sayNow ? 'warn' : 'dim', sayNow);
       now.onclick = async () => {
         if (thinking) return;
@@ -1563,7 +1563,7 @@ export const PANELS = {
         const got = await tell('/api/think', undefined, '考えさせられませんでした');
         thinking = false;
         // 作業中は断られる（409）。黙って押せなかったことにしない
-        if (!got.ok) thinkSaid = { text: got.error, at: Date.now() };
+        if (!got.ok) thinkSaid = { text: got.error, at: performance.now() };
         void draw();
         if (got.ok) setTimeout(draw, 800);
       };
@@ -2265,9 +2265,9 @@ export const PANELS = {
     };
     const startStatus = (name) => {
       const s = lineFor(name);
-      began.set(name, Date.now());
+      began.set(name, performance.now());
       s.className = 'task-status warn';
-      const draw = () => { s.textContent = `⏳ 実行中: ${displayOf.get(name) ?? name}（${Math.floor((Date.now() - (began.get(name) ?? Date.now())) / 1000)} 秒）`; };
+      const draw = () => { s.textContent = `⏳ 実行中: ${displayOf.get(name) ?? name}（${Math.floor((performance.now() - (began.get(name) ?? performance.now())) / 1000)} 秒）`; };
       draw();
       clearInterval(ticks.get(name));
       const t = setInterval(draw, 1000);
@@ -2280,7 +2280,7 @@ export const PANELS = {
       clearInterval(ticks.get(name));
       const s = statusEl.get(name);
       if (!s) return;
-      const sec = Math.floor((Date.now() - (began.get(name) ?? Date.now())) / 1000);
+      const sec = Math.floor((performance.now() - (began.get(name) ?? performance.now())) / 1000);
       s.className = `task-status ${code === 0 ? 'good' : 'bad'}`;
       s.textContent = code === 0
         ? `✓ 終わりました: ${displayOf.get(name) ?? name}（${sec} 秒）`

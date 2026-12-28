@@ -24,6 +24,7 @@ import {
   abilityOn, chunkPrompt, digestMessage, pickExcerpts, splitLong, stackNotes, askHint, parseCritique, type Abilities,
   CRITIQUE_SCHEMA, CRITIQUE_SYSTEM, LONG_READ_CHARS, LONG_READ_MAX_CHUNKS, LONG_READ_SYSTEM,
 } from './abilities.ts';
+import { steadyNow } from './clock.ts';
 
 export const NETWORK_PROVIDER_ID = 'network';
 export const NETWORK_MODEL_ID = 'network:network';
@@ -394,7 +395,7 @@ export class NetworkProvider implements ChatProvider {
       const hint = askHint(m.content);
       let notes = '';
       let broken = false;
-      const started = Date.now();
+      const started = steadyNow();
       for (let i = 0; i < reading.length; i++) {
         if (signal.aborted) return { messages: input.messages, events };
         let out = '';
@@ -418,7 +419,7 @@ export class NetworkProvider implements ChatProvider {
       const digest = digestMessage(m.content, notes, reading.length, chunks.length - reading.length, pickExcerpts(m.content, askHint(m.content, 150)));
       if (this.#digests.size >= 8) this.#digests.delete(this.#digests.keys().next().value!);
       this.#digests.set(m.content, digest);
-      const text = `長い文（${m.content.length} 字）を ${reading.length} 区切りで読み、抜き書きを積みました（${((Date.now() - started) / 1000).toFixed(1)} 秒）`;
+      const text = `長い文（${m.content.length} 字）を ${reading.length} 区切りで読み、抜き書きを積みました（${((steadyNow() - started) / 1000).toFixed(1)} 秒）`;
       this.#log('info', `ネットワーク: ${text}`);
       events.push({ type: 'notice', text });
       messages.push({ ...m, content: digest });

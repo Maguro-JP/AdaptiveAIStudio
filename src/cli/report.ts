@@ -58,11 +58,14 @@ async function recentDoctor(
       const at = join(dir, f);
       const st = await stat(at).catch(() => undefined);
       if (!st) continue;
+      // 時刻が今より大きく先の結果（機械の時計が進んでいた間に残した）は、いつの結果か分からないので、数えない。数えると、時計が追いつくまで
+      // 新しいと見て使い回し、「-N 分前」と出していた。少しだけ先の時刻（置いた先の時計のずれ、時刻の丸め）は、今の結果として数える
+      if (st.mtimeMs - now > maxAgeMs) continue;
       if (!best || st.mtimeMs > best.mtime) best = { file: at, mtime: st.mtimeMs };
     }
   }
   if (!best) return undefined;
-  const ageMs = now - best.mtime;
+  const ageMs = Math.max(0, now - best.mtime);
   if (ageMs > maxAgeMs) return undefined;
   const text = await readFile(best.file, 'utf8').catch(() => undefined);
   return text === undefined ? undefined : { text, ageMs, file: best.file };

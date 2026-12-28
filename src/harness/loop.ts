@@ -11,6 +11,8 @@
  * **新しいループを足すときに安全装置が自動で付いてくる**ようにする。
  */
 
+import { steadyNow } from '../core/clock.ts';
+
 export interface LoopCheck {
   /** 目標に到達したか */
   passed: boolean;
@@ -73,7 +75,8 @@ export async function* runLoop<C extends LoopCheck>(
   const maxRounds = opts.maxRounds ?? 5;
   const budget = opts.timeBudgetMs ?? 60 * 60_000;
   const stallLimit = opts.stallLimit ?? 3;
-  const startedAt = Date.now();
+  // 持ち時間は、単調な時計で数える（機械の時計が戻ると、戻った分だけ上限が延びた）
+  const startedAt = steadyNow();
 
   const digests: string[] = [];
   let last: C | undefined;
@@ -86,7 +89,7 @@ export async function* runLoop<C extends LoopCheck>(
       yield { type: 'stopped', reason: 'aborted', round: round - 1, detail };
       return { passed: false, rounds: round - 1, reason: 'aborted', detail, last };
     }
-    if (Date.now() - startedAt > budget) {
+    if (steadyNow() - startedAt > budget) {
       const detail = `時間上限 ${Math.round(budget / 60_000)}分 に達しました。`;
       yield { type: 'stopped', reason: 'timeBudget', round: round - 1, detail };
       return { passed: false, rounds: round - 1, reason: 'timeBudget', detail, last };
