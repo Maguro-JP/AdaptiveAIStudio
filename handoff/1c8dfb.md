@@ -3,9 +3,9 @@ name: 1c8dfb
 role: session
 repo: AdaptiveAIStudio
 state: 作業中
-at: 2026-12-28 11:48（日本時間）
-ts: 1798426135
-left: 1
+at: 2026-12-28 13:10（日本時間）
+ts: 1798431023
+left: 2
 taken_by: 
 taken_at: 
 ---
@@ -21,21 +21,23 @@ taken_at:
 - 済んだこと: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 次の一手: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
 - 場所: （検査に当たったか、非公開の名前の一覧を作れないので、載せない）
-- 控えを書いた時刻: 2026-12-28 11:48（日本時間）
+- 控えを書いた時刻: 2026-12-28 13:10（日本時間）
 
 ## リポジトリ
 - ブランチ: claude/adaptiveaistudio-long-term-jg2h0w
-- 先頭のコミット: a1fc453b
-- push していないコミット: 0
+- 先頭のコミット: df252809
+- push していないコミット: 3
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
 - 未実装の指示: 0 件
-- 直していないバグ: 0 件
-- この 7 日にフックに差し戻された数: 10（background_first.py 3、done_check.py 3、gate.sh 3、reread_check.py 1）
+- 直していないバグ: 1 件（軽い 1）
+- この 7 日にフックに差し戻された数: 14（background_first.py 5、done_check.py 4、gate.sh 3、fake_gate.py 1、reread_check.py 1）
 
 ## main に入っていない作業のブランチ
-- 35 本、合計 16182 コミット（main と比べた。新しい順）
+- 37 本、合計 16375 コミット（main と比べた。新しい順）
+  - claude/FIX-b-106-20261228: 先に 1 コミット、最後のコミットは 2026-12-28 12:48
+  - claude/adaptiveaistudio-long-term-jg2h0w: 先に 192 コミット、最後のコミットは 2026-12-28 12:14
   - claude/FEAT-phone-apk: 先に 1 コミット、最後のコミットは 2026-12-02 18:24
   - claude/skills-sync-20261017h: 先に 1206 コミット、最後のコミットは 2026-10-17 23:43
   - claude/ci-local-first: 先に 676 コミット、最後のコミットは 2026-10-10 04:22
@@ -44,8 +46,6 @@ taken_at:
   - claude/ciel-long-dev-no-gap: 先に 528 コミット、最後のコミットは 2026-09-26 20:19
   - claude/dev-report-daily-2026-09-26: 先に 518 コミット、最後のコミットは 2026-09-26 09:07
   - claude/ciel-stop-conditions: 先に 514 コミット、最後のコミットは 2026-09-25 15:34
-  - claude/ciel-long-dev-no-stop: 先に 513 コミット、最後のコミットは 2026-09-25 15:21
-  - claude/dev-report-2026-09-25: 先に 511 コミット、最後のコミットは 2026-09-25 09:08
-  - ほか 25 本（handoff.py stranded で全部を見る）
+  - ほか 27 本（handoff.py stranded で全部を見る）
 - 浅い clone なので、先に進んでいる数は多めに出ることがある
 - 扱い: 捨てない・黙って上書きしない。先のコミットのタイトルと差分を読み、今の main に入っている物と入っていない物を分ける
