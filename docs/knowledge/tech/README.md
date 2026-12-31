@@ -5,6 +5,8 @@
 
 | 題 | 段 | 技術の場所 | 日付 |
 |---|---|---|---|
+| [正規表現が長い入力で固まる形（長さの 2 乗の時間）と、見つけ方・直し方](2026-12-28-regex-quadratic-time.md) | 実装 | `src/core/arithmetic.ts` | 2026-12-28 |
+| [中で読むモデルの答えが回によって変わるわけ（温度と種）](2026-12-28-sampling-temperature-seed.md) | 知識 |  | 2026-12-28 |
 | [git apply がパッチから書き換える道を決める読み方](2026-12-26-git-apply.md) | 実装 | `src/harness/git-apply.ts` | 2026-12-26 |
 | [node の試験の既定の出し方（reporter）は、版で変わる](2026-12-26-node-reporter.md) | 実装 | `scripts/run-tests.mjs` | 2026-12-26 |
 | [npm が dependencies の scripts を走らせる条件と、npm explore](2026-12-26-npm-dependencies-scripts-npm-explore.md) | 実装 | `src/harness/package-calls.ts` | 2026-12-26 |

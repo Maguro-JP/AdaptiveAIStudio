@@ -280,6 +280,83 @@ describe('問いの中の式は、この機械で計算する', () => {
     assert.equal(arithmeticBlock('こんにちは'), '');
     assert.equal(arithmeticIn('1 / 0').length, 0);
   });
+  test('桁の多い値も、丸めずにそのまま出す（B-119: 123456789 × 987654321 に 121932631112635260 を載せていた）', async () => {
+    const { arithmeticIn, arithmeticBlock } = await import('../src/core/arithmetic.ts');
+    // 16 桁を超える整数（倍精度の数では運べない）
+    assert.equal(arithmeticIn('123456789 × 987654321 は?')[0]!.value, '121932631112635269');
+    assert.equal(arithmeticIn('99999999999 × 99999999999')[0]!.value, '9999999999800000000001');
+    assert.equal(arithmeticIn('9007199254740993 + 1')[0]!.value, '9007199254740994');
+    // 小数で書き切れる値は、12 桁を超えても丸めない
+    assert.equal(arithmeticIn('1234567.891 × 1234567.891')[0]!.value, '1524157877488.187881');
+    assert.deepEqual(arithmeticIn('0.1 + 0.2'), [{ expr: '0.1 + 0.2', value: '0.3' }]);
+    assert.deepEqual(arithmeticIn('1 ÷ 8'), [{ expr: '1 ÷ 8', value: '0.125' }]);
+    assert.equal(arithmeticIn('3 - 10')[0]!.value, '-7');
+    // 割り切れない割り算だけは 12 桁で丸め、丸めた値だと言って載せる（正しい値とは言わない）
+    assert.deepEqual(arithmeticIn('10 ÷ 3'), [{ expr: '10 ÷ 3', value: '3.33333333333', rounded: true }]);
+    assert.equal(arithmeticIn('2 ÷ 3')[0]!.value, '0.666666666667');
+    assert.equal(arithmeticIn('1 ÷ 3000')[0]!.value, '0.000333333333333');
+    assert.equal(arithmeticIn('7006652 ÷ 3')[0]!.value, '2335550.66667');
+    // 丸めた値の末尾に並ぶ 0 は落とす（1.99999999999999966… は、12 桁に丸めると 2）
+    assert.deepEqual(arithmeticIn('5999999999999999 ÷ 3000000000000000'), [{ expr: '5999999999999999 ÷ 3000000000000000', value: '2', rounded: true }]);
+    assert.match(arithmeticBlock('10 ÷ 3 は?'), /- 10 ÷ 3 = 3\.33333333333（小数で書き切れないので、丸めた値）/);
+    assert.doesNotMatch(arithmeticBlock('10 ÷ 4 は?'), /丸めた/);
+  });
+  test('数字やカンマが長く並ぶ貼り付けで、固まらない（B-121: 2 万個の数の配列で 55 秒かかっていた）', async () => {
+    const { arithmeticIn } = await import('../src/core/arithmetic.ts');
+    // どれも式ではない。前は、並びのどの字からも試し直していたので、長さの 2 乗の時間がかかった
+    const pasted = [
+      JSON.stringify(Array.from({ length: 10_000 }, (_, i) => i * 7)),
+      Array.from({ length: 5_000 }, (_, i) => (i * 1.25).toFixed(2)).join(','),
+      '3141592653'.repeat(10_000),
+      '('.repeat(50_000),
+      `1 +${' '.repeat(50_000)}x`,
+    ];
+    const began = performance.now();
+    for (const text of pasted) assert.deepEqual(arithmeticIn(text), [], text.slice(0, 20));
+    const took = performance.now() - began;
+    // 直したあとは合わせて数ミリ秒。直す前は、合わせて 1 分ほどかかる長さにしてある（時間で見る試験なので、桁が 2 つ以上違う長さを選んだ）
+    assert.ok(took < 5000, `${Math.round(took)} ミリ秒かかった`);
+    // 長い並びの後ろに在る式は、今までどおり拾う
+    assert.deepEqual(arithmeticIn(`${'7'.repeat(50_000)} と、12 × 12 は?`), [{ expr: '12 × 12', value: '144' }]);
+  });
+  test('桁の多い式をいくつも並べても、計算の手間は、長さがいっぱいの式 1 つ分で止まる（B-121）', async () => {
+    const { arithmeticIn } = await import('../src/core/arithmetic.ts');
+    // 50 桁の数 300 個の掛け算（1 万 5 千字ほど）。1 つは読めるが、2 つめからは、手間の上限を超えるので飛ばす
+    const operand = (head: number) => `${head}${'9'.repeat(49)}`;
+    const heavy = (head: number) => Array.from({ length: 300 }, () => operand(head)).join(' × ');
+    const got = arithmeticIn(`${heavy(1)} と ${heavy(2)} と ${heavy(3)} と、12 × 12 は?`);
+    // 読んだ 1 つめの値（1 万 4 千桁ほど）は、べき乗で計算した値と、1 桁も違わない
+    assert.deepEqual(got, [
+      { expr: heavy(1), value: (BigInt(operand(1)) ** 300n).toString() },
+      { expr: '12 × 12', value: '144' },
+    ]);
+  });
+  test('式を拾う形は、前の正規表現と同じ（種を固定した乱数の文で比べる）', async () => {
+    const { expressionsIn } = await import('../src/core/arithmetic.ts');
+    // 前に式を拾っていた正規表現。短い文でだけ使う（長い並びでは、長さの 2 乗の時間がかかる。B-121）
+    const before = /[(（]*\s*-?\d[\d,.]*(?:\s*[)）]*\s*[+\-−×xX*＊÷/／]\s*[(（]*\s*-?\d[\d,.]*\s*[)）]*)+/g;
+    const letters = ['0', '1', '2', '5', '9', '10', '3', '7', '+', '-', '−', '×', 'x', 'X', '*', '＊', '÷', '/', '／', '(', '（', ')', '）', ' ', ' ', ' ', '\n', '\t', '　', ',', '.', '-', 'a', 'は', '?', '=', '１'];
+    let seed = 20261228;
+    const next = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor(seed / 0x80000000 * n); };
+    let found = 0;
+    for (let k = 0; k < 20_000; k++) {
+      let text = '';
+      for (let i = next(40); i > 0; i--) text += letters[next(letters.length)];
+      const want = [...text.matchAll(before)].map((m) => m[0].trim());
+      assert.deepEqual(expressionsIn(text), want, JSON.stringify(text));
+      found += want.length;
+    }
+    assert.ok(found > 1000, `式の在る文が少なすぎる（${found}）`);
+  });
+  test('括弧を深く重ねた式で、例外を投げない（B-122）', async () => {
+    const { arithmeticIn } = await import('../src/core/arithmetic.ts');
+    const nested = (depth: number) => `${'('.repeat(depth)}1 + 2${')'.repeat(depth)} × 3`;
+    assert.deepEqual(arithmeticIn(nested(100)), [{ expr: nested(100), value: '9' }]);
+    // 深すぎる式は読まない（前は、3000 段ほどで RangeError になった）
+    assert.deepEqual(arithmeticIn(nested(101)), []);
+    assert.deepEqual(arithmeticIn(nested(3000)), []);
+    assert.deepEqual(arithmeticIn(nested(100_000)), []);
+  });
   test('ネットワークの送り口が、計算した値を system に載せる', async () => {
     const systems: string[] = [];
     const inner: ChatProvider = {
@@ -292,6 +369,29 @@ describe('問いの中の式は、この機械で計算する', () => {
     registry.register(inner);
     registry.register(new NetworkProvider(registry, () => ['fake:m'], { lister: { list: async () => [] } }));
     for await (const _ of new ChatOrchestrator(registry).run({ candidates: ['network:network'], messages: [{ role: 'user', content: '1234 × 5678 は?' }] }, new AbortController().signal)) { /* */ }
+    assert.ok(systems.some((s) => s.includes('1234 × 5678 = 7006652')), systems.join('|'));
+  });
+  /** 偽の送り口に渡った system を集める。 */
+  async function systemsFor(messages: Message[]): Promise<string[]> {
+    const systems: string[] = [];
+    const inner: ChatProvider = {
+      id: 'fake', locality: 'local',
+      async health() { return { ok: true }; },
+      async listModels() { return [{ id: 'fake:m', providerId: 'fake', model: 'm', displayName: 'm', locality: 'local' }]; },
+      async *chat(req): AsyncIterable<ProviderChunk> { systems.push(String(req.system ?? '')); yield { type: 'done', finishReason: 'stop' }; },
+    };
+    const registry = new ProviderRegistry();
+    registry.register(inner);
+    registry.register(new NetworkProvider(registry, () => ['fake:m'], { lister: { list: async () => [] } }));
+    for await (const _ of new ChatOrchestrator(registry).run({ candidates: ['network:network'], messages }, new AbortController().signal)) { /* */ }
+    return systems;
+  }
+  test('押し戻しの回にも、その前の利用者の一言の式の値を system に載せる', async () => {
+    const systems = await systemsFor([
+      { role: 'user', content: '1234 × 5678 は?' },
+      { role: 'assistant', content: '7001052 です。' },
+      { role: 'user', content: '確かめてから、答え直してください。', nudge: true },
+    ]);
     assert.ok(systems.some((s) => s.includes('1234 × 5678 = 7006652')), systems.join('|'));
   });
 });
