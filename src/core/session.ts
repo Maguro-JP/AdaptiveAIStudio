@@ -95,6 +95,7 @@ import { ProjectRules } from '../agent/project-rules.ts';
 import type { Counter } from '../agent/tokenizer.ts';
 import { resolveCounting, type Counting } from './counting.ts';
 import { BeforeWork } from '../agent/before-work.ts';
+import { askedCommand } from '../agent/ask-commands.ts';
 import { describeNet } from '../runtime/net-why.ts';
 import { steadyNow } from './clock.ts';
 
@@ -141,7 +142,8 @@ export const DEFAULT_SYSTEM = `あなたはソフトウェア開発の作業者�
 - 推測でファイルを書かない。まず read_file / list_files / search_text で現状を確認する。
 - write_file には必ずファイルの全内容を渡す。一部だけ渡すと残りが消える。
 - 変更したら run_command でテストやビルドを実行し、結果を確認する。
-- 作業が終わったら、何をしたかを簡潔に日本語で報告する。ツールは呼ばない。
+- 作業が終わったら、何をしたかを簡潔に日本語で報告し、最後に TASK_DONE だけの行を書く。ツールは呼ばない。
+- TASK_DONE は終わりの合図で、ファイルではない（ツールで書かない）。まだ途中なら書かない。
 - 分からないことは推測せず、質問して止まる。
 - **訊かれただけのときは、ツールを使わずにそのまま答える。**作業として扱わない。
 - 分からないときは、調べてから答える。調べられなかったら、何を試して何が足りないかを書く。
@@ -1970,7 +1972,15 @@ export class Session {
       });
 
       const verifyOn = verifyCfg.enabled !== false;
-      const command = verifyOn ? await this.verifyCommand() : undefined;
+      const own = verifyOn ? await this.verifyCommand() : undefined;
+      /*
+       * 設定にも作業場にも確かめの命令が無ければ、頼みに書いてある命令（「node stack.test.js が通るように」）を使う。
+       * 拾うのは利用者が打った分だけで、こちらが組み立てた文の回（段取りの一段など）では使わない（元の依頼の命令は、途中の段では
+       * まだ通らないのが普通で、段ごとに落ちた扱いになる）。
+       */
+      const asked = verifyOn && !own && opts.fromUser !== false
+        ? await askedCommand(opts.said ?? instruction, this.root) : undefined;
+      const command = own ?? asked;
 
       /*
        * 作業前の状態（テストの控えと、作業前の成否）。
@@ -1998,7 +2008,8 @@ export class Session {
         // 記録を使うのは、確かめる命令があるときだけ（無ければ比べても走らせない）。
         ...(command ? { stamp: () => workspaceStamp(this.root) } : {}),
         measure: async () => {
-          if (!command || verifyCfg.baseline === false) return;
+          // 頼みから拾った命令は、通ることが頼みそのもの。作業前と同じ失敗でも「元から」で終えないので、作業前は測らない
+          if (!command || asked || verifyCfg.baseline === false) return;
           /*
            * **外のツールが先に作業場を変えていたら、ここで測るのは「作業前」ではない。**
            *
@@ -2148,7 +2159,7 @@ export class Session {
         }
       }.bind(this);
 
-      yield* run(await this.#agent({ chat, conv, deniedCommands }));
+      yield* run(await this.#agent({ chat, conv, deniedCommands, ask: opts.said ?? instruction, verifies: Boolean(command) }));
 
       /*
        * 実測を溜める。次回以降の自動選択がこれで変わる。
@@ -2190,7 +2201,7 @@ export class Session {
           // 差し戻しはハーネスが足したもので、人の依頼ではない（コンテキストウィンドウに収めるとき、今の依頼として守らせない）
           // 確かめが通らなかった差し戻しには、その合図を付ける（大きいモデルに回すかを、送り口がこれで決める）
           conv.history.push({ role: 'user', content: feedback, nudge: true, verifyFailed: true });
-          for await (const ev of (await this.#agent({ chat, conv, deniedCommands })).run(conv.history, sig)) {
+          for await (const ev of (await this.#agent({ chat, conv, deniedCommands, ask: opts.said ?? instruction, verifies: true })).run(conv.history, sig)) {
             if (ev.type === 'thinking') events.push({ type: 'text', delta: ev.delta });
             // 大きいモデルに回した・回さなかった、を画面に出す
             else if (ev.type === 'fallback') events.push({ type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason });
@@ -2313,7 +2324,8 @@ export class Session {
         } else if (paths.length > 0 && !ac.signal.aborted) {
           yield { type: 'outsideChanged', paths };
           // 覚えている「前」は、走らせる前に引く。走らせた後に引くと、確かめの長さで期限の境目が動く。
-          const kept = this.baselineProbe.remembered(command);
+          // 頼みから拾った命令は、前と比べない（元から落ちていても、通すのが頼み）
+          const kept = asked ? undefined : this.baselineProbe.remembered(command);
           keptBefore = kept?.result;
           yield { type: 'verify', event: { type: 'running', round: 1, command } };
           const r = await runVerification(
@@ -2354,7 +2366,7 @@ export class Session {
             if (kept?.result && !kept.result.passed && digestFailure(kept.result.output) === digest) {
               checked = 'preexisting';
               yield { type: 'verify', event: { type: 'preexisting', digest } };
-            } else if (kept?.result) {
+            } else if (kept?.result || asked) {
               keep = false; checked = 'failed';
               yield { type: 'verify', event: { type: 'failed', round: 1, digest } };
             } else {
@@ -2561,7 +2573,7 @@ export class Session {
   }
 
   /** 一人で全部やる作業者。気質も権限も既定のもの。 */
-  async #agent(opts: { chat?: boolean; conv?: Conversation; deniedCommands?: Set<string> } = {}): Promise<Agent> {
+  async #agent(opts: { chat?: boolean; conv?: Conversation; deniedCommands?: Set<string>; ask?: string; verifies?: boolean } = {}): Promise<Agent> {
     const counter = await this.#count();
     const conv = opts.conv ?? this.#conv;
     return new Agent(this.orchestrator, {
@@ -2572,6 +2584,9 @@ export class Session {
       // 作業の頼みは、ツールを使わずに止まっても済んだことにしない（コードを文で返して終わっていた）
       expectsWork: !opts.chat,
       ...(opts.deniedCommands ? { deniedCommands: opts.deniedCommands } : {}),
+      // 終わりの合図の前に、頼みと作業場を照らす（src/agent/finish-check.ts）。頼みは利用者が打った分で読み、本体が試験を回す回は、動かしたかを見ない
+      ...(opts.ask !== undefined ? { askText: opts.ask } : {}),
+      ...(opts.verifies ? { verifiesItself: true } : {}),
       root: this.root,
       maxTurns: this.config.agent?.maxTurns ?? 40,
       temperature: this.config.temperature,
