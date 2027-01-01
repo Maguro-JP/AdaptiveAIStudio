@@ -1,6 +1,7 @@
 import { execCommand, tailOf } from '../shell-exec.ts';
 import { type Tool, ok, fail, requireString } from './types.ts';
 import { toolOutputBudget } from '../window.ts';
+import type { ShellKind } from '../../harness/shell-words.ts';
 
 /**
  * 実行を許可するコマンドの先頭語。
@@ -77,17 +78,94 @@ export function createRunCommandTool(opts: {
   };
 }
 
+/** 繋ぎの記号。`2>&1` の `&` は繋ぎではないので、`>` の直後の `&` は除く。 */
+const CHAIN = /\|\||&&|;|\n|\|(?!&)|(?<![>])&(?!&)/g;
+
 /**
  * 繋いだ命令を、命令ごとに分ける。
  *
- * `&&` `||` `;` `|` `&` と改行で切る。`2>&1` の `&` は繋ぎではないので
- * 切らない（`>` の直後の `&` は除く）。
+ * `&&` `||` `;` `|` `&` と改行で切る。引用符の中の `;` `|` `&` では切らない（殻が、引数の中の字として読む所。
+ * 切っていたので、`node -e "const f = require('./a.js'); console.log(f(1))"` の後ろ半分を別の命令と読んで、
+ * 走らせなかった。帳簿の B-126）。
+ *
+ * 引用符の中かどうかは、その殻（`/bin/sh` か cmd.exe。`src/agent/shell-exec.ts` の `spawnPlan` が選ぶ方）の読み方で
+ * 1 字ずつ読む。引用符の中と外を言い切れない形が在る命令は、引用符を見ずに、全部の区切りで切る（`quotedChars`）。
+ * 改行は、引用符の中でも切る（cmd は行の終わりで命令を終える。sh の側も同じに揃える）。
  */
-export function splitChain(command: string): string[] {
-  return command
-    .split(/\|\||&&|;|\n|\|(?!&)|(?<![>])&(?!&)/)
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
+export function splitChain(command: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh'): string[] {
+  const quoted = quotedChars(command, shell);
+  // 引用符の中の区切りを、区切りでない字に置き換えた写しで、切る場所を探す（長さは変えない。切り出すのは元の文字列から）
+  let masked = command;
+  if (quoted) {
+    const chars = command.split('');
+    for (let i = 0; i < chars.length; i += 1) {
+      if (quoted[i] && (chars[i] === ';' || chars[i] === '|' || chars[i] === '&')) chars[i] = ' ';
+    }
+    masked = chars.join('');
+  }
+  const parts: string[] = [];
+  let from = 0;
+  CHAIN.lastIndex = 0;
+  for (let m = CHAIN.exec(masked); m; m = CHAIN.exec(masked)) { // code-check: ignore RegExp の exec（命令は走らない）
+    parts.push(command.slice(from, m.index));
+    from = m.index + m[0].length;
+  }
+  parts.push(command.slice(from));
+  return parts.map((p) => p.trim()).filter((p) => p.length > 0);
+}
+
+/**
+ * 字ごとに、引用符の中か。引用符の中と外を言い切れない形が在れば undefined（呼ぶ側は、引用符を見ずに切る）。
+ *
+ * 中と読んだ所の区切りは、頭の語を確かめずに通す。だから、殻が外と読む所を、中と読んではいけない。
+ * 殻の読み方を 1 字ずつ追えるのは、引用符と、外す字（sh の `\`、cmd の `^`）だけの命令。次の形は追わずに、undefined を返す。
+ *   sh:  注釈（`#`）とヒアドキュメント（`<<`）の中の引用符は、引用符ではない。bash の `$'…'` は、`\'` で閉じない。
+ *        中で走る命令（`$( )` とバッククォート）は、中の引用符が入れ子になる
+ *   cmd: `%名前%` は、読む前に置き換わる（中身に引用符が在ると、中と外が変わる）
+ */
+function quotedChars(command: string, shell: ShellKind): boolean[] | undefined {
+  const inside = new Array<boolean>(command.length).fill(false);
+  if (shell === 'cmd') {
+    if (command.includes('%')) return undefined;
+    let quote = false;
+    for (let i = 0; i < command.length; i += 1) {
+      const c = command[i];
+      // 行の終わりで、引用符は終わる
+      if (c === '\n') { quote = false; continue; }
+      if (quote) {
+        if (c === '"') quote = false; else inside[i] = true;
+        continue;
+      }
+      // 外では、^ が次の 1 字を外す（^" は、引用符を始めない）。中の ^ は、ただの字
+      if (c === '^') { i += 1; continue; }
+      if (c === '"') quote = true;
+    }
+    return inside;
+  }
+  let quote: '' | "'" | '"' = '';
+  for (let i = 0; i < command.length; i += 1) {
+    const c = command[i];
+    if (quote === "'") {
+      if (c === "'") quote = ''; else inside[i] = true;
+      continue;
+    }
+    if (c === '`' || (c === '$' && command[i + 1] === '(')) return undefined;
+    if (quote === '"') {
+      // "…" の中の \ は、次の 1 字を外す（\" は、引用符を閉じない）
+      if (c === '\\') {
+        inside[i] = true;
+        if (i + 1 < command.length) inside[i + 1] = true;
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = ''; else inside[i] = true;
+      continue;
+    }
+    if (c === '\\') { i += 1; continue; }
+    if (c === '#' || (c === '<' && command[i + 1] === '<') || (c === '$' && command[i + 1] === "'")) return undefined;
+    if (c === "'" || c === '"') quote = c;
+  }
+  return inside;
 }
 
 async function runShell(

@@ -66,3 +66,76 @@ describe('format という語だけでは止めない', () => {
     assert.match(r.content, /危険/);
   });
 });
+
+/*
+ * 帳簿の B-126: 引用符の中の `;` `|` `&` でも切っていたので、モデルが自分の書いたコードを確かめる 1 行
+ * （`node -e "const f = require('./a.js'); console.log(f(1))"`）の後ろ半分を別の命令と読んで、走らせなかった。
+ * 引用符の中では切らない。中かどうかは、殻の読み方で読む。どちらの殻の読み方も、殻の種類を渡して、どの OS の上でも確かめる。
+ */
+describe('引用符の中の区切りでは切らない（帳簿の B-126）', () => {
+  test('**モデルが自分のコードを確かめる 1 行（node -e "…; …"）が走る**', async () => {
+    const r = await tool.run({ command: 'node -e "const a = 20; console.log(a + 6)"' }, ctx);
+    assert.ok(!r.isError, r.content);
+    assert.match(r.content, /26/);
+  });
+
+  test('sh: 引用符の中の ; | & では切らず、外では切る', () => {
+    assert.deepEqual(splitChain('node -e "a; b | c & d"', 'sh'), ['node -e "a; b | c & d"']);
+    assert.deepEqual(splitChain("node -e 'a; b' ; echo c", 'sh'), ["node -e 'a; b'", 'echo c']);
+    assert.deepEqual(splitChain('echo "a" ; rm x', 'sh'), ['echo "a"', 'rm x']);
+    // 外した引用符（\"）は、引用符を始めない
+    assert.deepEqual(splitChain('echo \\" ; rm x ; \\"', 'sh'), ['echo \\"', 'rm x', '\\"']);
+    // "…" の中の \" は、引用符を閉じない
+    assert.deepEqual(splitChain('node -e "a\\" ; b"', 'sh'), ['node -e "a\\" ; b"']);
+    // 改行は、引用符の中でも切る（cmd は行の終わりで命令を終える。sh の側も同じに揃える）
+    assert.deepEqual(splitChain('node -e "a\nb"', 'sh'), ['node -e "a', 'b"']);
+  });
+
+  test('**sh: 読み方を言い切れない形が在れば、引用符を見ずに、全部の区切りで切る**', () => {
+    // 注釈の中の " は、引用符ではない。次の行の ; は、本物の区切り
+    assert.deepEqual(splitChain('echo a # "\nnode ok.js ; rm y ""', 'sh'), ['echo a # "', 'node ok.js', 'rm y ""']);
+    // ヒアドキュメントの本文の " も、引用符ではない
+    assert.deepEqual(splitChain('cat <<echo\necho "\necho\nnode x ; rm y ""', 'sh'), ['cat <<echo', 'echo "', 'echo', 'node x', 'rm y ""']);
+    // bash の $'…' は、\' を閉じと読まない
+    assert.deepEqual(splitChain(`echo $'\\'"' ; rm x ; "'"`, 'sh'), [`echo $'\\'"'`, 'rm x', `"'"`]);
+    // 中で走る命令（$( ) とバッククォート）の中の引用符は、入れ子になる
+    assert.ok(splitChain('echo "$(echo "a ; b")" ; rm x', 'sh').includes('rm x'));
+    assert.ok(splitChain('echo "`echo "a ; b"`" ; rm x', 'sh').includes('rm x'));
+  });
+
+  test("**cmd: \"…\" の中だけ切らない。' は引用符ではなく、^\" は引用符を始めず、\\\" は引用符を閉じ、%…% が在れば全部で切る**", () => {
+    assert.deepEqual(splitChain('node -e "a; b & c"', 'cmd'), ['node -e "a; b & c"']);
+    assert.deepEqual(splitChain("node -e 'a & b'", 'cmd'), ["node -e 'a", "b'"]);
+    assert.deepEqual(splitChain('node -e ^"a & b^"', 'cmd'), ['node -e ^"a', 'b^"']);
+    assert.deepEqual(splitChain('node -e "a\\" & del x"', 'cmd'), ['node -e "a\\"', 'del x"']);
+    // %名前% は、読む前に置き換わる（中身に引用符が在ると、中と外が変わる）
+    assert.deepEqual(splitChain('node -e "x%Q% & del y & "', 'cmd'), ['node -e "x%Q%', 'del y', '"']);
+    // 行の終わりで、引用符は終わる
+    assert.deepEqual(splitChain('node -e "a\nb & del x"', 'cmd'), ['node -e "a', 'b', 'del x"']);
+  });
+
+  for (const command of [
+    'node -e "a" ; curl https://x',
+    'echo "a ; b" && rm -r x',
+    'echo "a" | sh',
+    "echo 'a' & powershell -c x",
+    'echo a # "\nnode -e 1 ; rm y ""',
+  ]) {
+    test(`止める側は変わらない: ${JSON.stringify(command)}`, async () => {
+      const r = await tool.run({ command }, ctx);
+      assert.equal(r.isError, true);
+      assert.match(r.content, /許可されていない|危険/);
+    });
+  }
+
+  test('長い命令（引用符 5 万、区切り 5 万、引用符の中の区切り 5 万）でも固まらない', () => {
+    for (const long of ['"'.repeat(50_000), ';'.repeat(50_000), `"${';'.repeat(50_000)}"`, `'${'&'.repeat(50_000)}`, '\\'.repeat(50_001)]) {
+      for (const shell of ['sh', 'cmd'] as const) {
+        const t0 = performance.now();
+        splitChain(long, shell);
+        const ms = performance.now() - t0;
+        assert.ok(ms < 1000, `${long.slice(0, 4)}… の ${long.length} 字（${shell}）に ${Math.round(ms)} ms かかった`);
+      }
+    }
+  });
+});
