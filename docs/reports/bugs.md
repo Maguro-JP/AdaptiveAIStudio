@@ -1703,13 +1703,13 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 
 ## B-126 run_command が、引用符の中の ; | & でも命令を切るので、モデルが自分の書いたコードを確かめる 1 行（node -e "const f = require('./a.js'); console.log(f(1))"）を「許可されていないコマンドです: console.log(…」と断る。小さいモデルは同じ命令を 3 回繰り返して、確かめられないまま終える
 - 重さ: 重い
-- 状態: 修正中
+- 状態: 修正済み
 - 見つけた日: 2027-01-01 09:22
 - 知った所: 物差し（scripts/check-code.mjs）の Qwen3.5-4B の会話の記録（2027-01-01、code-write-slug）
 - Issue: #392
 - 症状: run_command が、引用符の中の ; | & でも命令を切るので、モデルが自分の書いたコードを確かめる 1 行（node -e "const f = require('./a.js'); console.log(f(1))"）を「許可されていないコマンドです: console.log(…」と断る。小さいモデルは同じ命令を 3 回繰り返して、確かめられないまま終える
 - 再現の手順: createRunCommandTool({}) の run に { command: 'node -e "const a = 1; console.log(a)"' } を渡すと、isError が true で「許可されていないコマンドです: console.log(a)"」が返る（src/agent/tools/shell.ts の splitChain が、引用符を見ずに正規表現で切る）
-- 直したコミット:
+- 直したコミット: dd4c4d05
 - 修正版:
-- 直した日:
+- 直した日: 2027-01-01 09:47
 - 担当: 親のセッション（2027-01-01 09:22）

@@ -67,6 +67,10 @@
 | 範囲（offset・limit）を付けて読んでも、先頭から終わりまで全部が返ったなら、全文を書く前の確かめで「全部を読んだ」と数える | `src/agent/tools/fs.ts`（`whole`）・`src/harness/harness.ts` |
 | 「JSON だけを返して」「囲みを書かないで」と頼まれた答えが 1 つの囲み（```）だけなら、囲みを剥がして出す（ファイルの名前の .json は数えない） | `src/core/network-provider.ts`（`wantsBareJson`・`peelJsonFence`） |
 | 押し戻しが続いたら、さらに大きいモデルに回す | `src/core/network-provider.ts`（`escalate`） |
+| モデルが終わりの合図を出しても、頼みと作業場の今の姿を照らして、残り（構文が壊れたまま、1 つも変わっていない、古い名前が残っている、頼みのファイルに触っていない、書いたコードを 1 回も動かしていない）が在れば、返して続けさせる（1 回の頼みで 3 回まで） | `src/agent/finish-check.ts`・`src/agent/loop.ts` |
+| 頼みに書いてある確かめの命令（「`node test.js` が通るように」）を、本体が自分で回し、落ちたら結果を返して直させる | `src/agent/ask-commands.ts`・`src/core/session.ts` |
+| 引用符の中の `;` `|` `&` では命令を切らない（`node -e "…; …"` で、書いたコードをその場で動かせる） | `src/agent/tools/shell.ts`（`splitChain`） |
+| 一人で作業するときの system の文で、終わりの合図を最初から教える（合図を求める押し戻しの 1 往復を無くす） | `src/core/session.ts`（`DEFAULT_SYSTEM`） |
 
 ## コードを書く力を測る（check-code）
 
