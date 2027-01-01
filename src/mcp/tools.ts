@@ -13,6 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import { slimJson } from './slim.ts';
+import { dropEmptyOptional, nullableOptional } from './optional-args.ts';
 import { type Tool, ok, fail } from '../agent/tools/types.ts';
 import { inspectInbound, inspectOutbound, describeVerdict, frameOutside } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
@@ -60,37 +61,6 @@ export function toolName(server: string, tool: string): string {
  * 呼び出しの引数は、相手が出してきた schema をそのまま渡す。
  * こちらで作り直すと、相手が受け付ける形からずれる。
  */
-/** 値が空か（空の文字列・空白だけの文字列・空の並び・空の入れ物・null）。0 と false は値。 */
-function isEmptyValue(value: unknown): boolean {
-  if (value === null || value === undefined) return true;
-  if (typeof value === 'string') return value.trim() === '';
-  if (Array.isArray(value)) return value.length === 0;
-  return typeof value === 'object' && Object.keys(value).length === 0;
-}
-
-/**
- * 外のツールに渡す引数から、付けなくてよい引数の空の値を落とす。
- *
- * 手元のモデルは、ツールの引数を文法で縛って書き、その文法は、引数の名前を全部必須として扱う（node-llama-cpp 3.22）。
- * 付けなくてよい引数にも値を書くしかないので、思い付かない引数は、空の文字列・空の並びで埋める。そのまま渡すと、形を確かめる相手に
- * 断られる（本物の GitHub で、list_issues の `since: ""` が「Invalid datetime for since」。同じ呼び出しを 3 回繰り返して止まった）。
- *
- * 落とすのは、相手が必須の並び（`required`）を出していて、そこに無い名前の、空の値だけ。必須の引数は、空でもそのまま渡す
- * （落とすと、足りない引数を相手が言えなくなる）。0 と false は値として残す。必須の並びを出していない相手では、何も落とさない
- */
-export function dropEmptyOptional<T>(args: T, schema: Record<string, unknown> | undefined): T {
-  if (args === null || typeof args !== 'object' || Array.isArray(args)) return args;
-  const required = schema?.required;
-  if (!Array.isArray(required)) return args;
-  const must = new Set(required.filter((k): k is string => typeof k === 'string'));
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (!must.has(key) && isEmptyValue(value)) continue;
-    out[key] = value;
-  }
-  return out as T;
-}
-
 export function wrapTool(
   client: McpClient,
   spec: { name: string; description?: string; inputSchema?: Record<string, unknown> },
@@ -102,10 +72,11 @@ export function wrapTool(
       description: spec.description
         ? `[${client.name}] ${spec.description}`
         : `[${client.name}] ${spec.name}`,
-      parameters: objectSchema(spec.inputSchema),
+      // 付けなくてよい引数は、null を書ける形で見せる（手元のモデルは、引数を全部書くので、付けない引数に書く値が要る）
+      parameters: nullableOptional(objectSchema(spec.inputSchema)),
     },
     async run(written, ctx) {
-      // 付けなくてよい引数の空の値は、付けていないものとして落とす。見るのも、許可を求めるのも、渡すのも、落としたあとの同じ形
+      // 付けなくてよい引数の、null と空の値は、付けていないものとして落とす。見るのも、許可を求めるのも、渡すのも、落としたあとの同じ形
       const args = dropEmptyOptional(written, spec.inputSchema);
       /*
        * 渡す引数は、外へ出ていくもの。持ち出しの検問を通す（fetch_url と同じ）。
