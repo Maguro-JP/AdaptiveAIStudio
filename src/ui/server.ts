@@ -24,6 +24,7 @@ import { UnfinishedWork, type Unfinished, resumePrompt, whyText, MAX_OPEN } from
 import { githubLaunch } from '../core/github-mcp.ts';
 import { CATALOG, BUILTIN, findEntry, specFrom, needsNpx } from '../mcp/catalog.ts';
 import { connectService, disconnectService, probeService, connectHint, connectedTest, type ConnectTest } from '../core/mcp-connect.ts';
+import { isStarting } from '../core/mcp-setup.ts';
 import { stat } from 'node:fs/promises';
 import { Goals, progressOf, isSettled, type Goal } from '../core/goals.ts';
 import { StrideBook, strideText } from '../agent/stride.ts';
@@ -3544,6 +3545,8 @@ export class UiServer {
           // 遠くに繋ぐものは、立ち上げるものが要らない。
           canRun: spec.url !== undefined || (spec.command !== undefined && canRun(spec.command)),
           running: client?.running ?? false,
+          // 立ち上げの途中（繋がったか・繋がらなかったかが、まだ決まっていない）。無いと、その間を「つながりませんでした: 理由は不明」と出す
+          starting: client !== undefined && isStarting(client),
           // 配る数で数える（検問所で止めたツールは配らない。繋がり具合の表示と同じ数にする）
           tools: client ? deliverableCount(client) : 0,
           // 既定の組・設定の `tools` で絞って、配っていない数

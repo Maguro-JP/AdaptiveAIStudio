@@ -12,6 +12,39 @@
 import type { AasConfig } from '../config.ts';
 import { McpClient, type McpServerSpec } from '../mcp/client.ts';
 import { deliverableCount } from '../mcp/tools.ts';
+import { redactSecrets } from './redact.ts';
+
+/**
+ * 立ち上げの途中の相手と、その終わり（B-130）。
+ *
+ * 待たずに起こすので、起こしてから、繋がったか・繋がらなかったかが決まるまでの間が在る。その間は、ツールが 0 件で、
+ * 繋がらなかった理由も無い。「繋がっている」でも「繋がらなかった」でもないので、別に持つ。本体は、その相手を指す頼みを
+ * 繋がるまで待たせ、画面は途中と言う。持たなかった間は、本体を組んだ直後の頼みが、その相手のツール無しで始まっていた。
+ */
+const starting = new WeakMap<McpClient, Promise<void>>();
+
+/** 立ち上げの途中か（起こしてから、繋がったか・繋がらなかったかが決まるまで）。 */
+export function isStarting(client: McpClient): boolean {
+  return starting.has(client);
+}
+
+/**
+ * 立ち上げが終わるのを待つ。繋がっても、繋がらなくても返る（長さは、相手の立ち上げの時間切れまで）。
+ * ここで起こしていない相手と、もう終わった相手は、すぐ返る。`signal` で止めたら、終わる前でも返る。
+ */
+export function whenStarted(client: McpClient, signal?: AbortSignal): Promise<void> {
+  const done = starting.get(client);
+  if (done === undefined || signal?.aborted) return Promise.resolve();
+  if (signal === undefined) return done;
+  return new Promise<void>((resolve) => {
+    const finish = (): void => {
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    signal.addEventListener('abort', finish, { once: true });
+    void done.then(finish);
+  });
+}
 
 export async function startMcpServers(
   config: AasConfig,
@@ -28,14 +61,21 @@ export async function startMcpServers(
 
   // 起こすだけ起こして、**待たずに返す。**
   for (const c of clients) {
-    void c.start().then((okay) => {
+    // 途中の合図は、繋がったツールを本体に足した（`onReady`）あとに外す。先に外すと、待っていた頼みが、ツールを足す前に始まる。
+    // どう終わっても外す（外れないと、その相手を指す頼みが、いつまでも始まらない）
+    const settled = (): void => { starting.delete(c); };
+    const done = c.start().then((okay) => {
       if (okay) {
         log?.('info', `外のツールに繋がりました: ${c.name}（${deliverableCount(c)} 件）`);
         onReady?.();
       } else {
         log?.('warn', `外のツールに繋がりませんでした: ${c.name} — ${c.failure ?? '理由は不明'}`);
       }
-    }).catch(() => undefined);
+    }).catch((e: unknown) => {
+      // `start()` は投げない作り。それでも落ちたとき（ツールを本体に足す所など）に、黙って「繋がっていない」だけを残さない
+      log?.('warn', `外のツールを起こす途中で落ちました: ${c.name} — ${redactSecrets(e instanceof Error ? e.message : String(e))}`);
+    }).then(settled, settled);
+    starting.set(c, done);
   }
 
   return clients;

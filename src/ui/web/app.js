@@ -13,6 +13,7 @@ import { doingText } from './doing.js';
 import { isPlainEnter } from './keys.js';
 import { willRestore, wontRestore, undoWhen } from './undo-scope.js';
 import { sizeText } from './size.js';
+import { mcpStateText } from './mcp-state.js';
 import { placementAlternatives, placementChoices } from './placement.js';
 import { openPicker } from './color.js';
 
@@ -973,12 +974,18 @@ function listen() {
 
 /* ---------- 外の道具（MCP） ---------- */
 
+/** つないでいる途中の相手が在るあいだの、読み直しの予約（一つだけ持つ）。 */
+let mcpAgain;
+/** 途中の相手が在るときに、読み直すまでの間（ミリ秒）。 */
+const MCP_AGAIN_MS = 1500;
+
 /**
  * 繋がり具合を出す。**合言葉の値は決して出さない。**
  * 出すのは「入っているか」と「立ち上がったか」と「道具の数」だけ。
  */
 async function loadMcp() {
   const box = $('mcpRows');
+  clearTimeout(mcpAgain);
   box.replaceChildren();
   let d;
   try {
@@ -1013,16 +1020,17 @@ async function loadMcp() {
     k.className = 'mono';
     k.textContent = s.name;
     const v = document.createElement('span');
-    const state = !s.enabled ? '切ってあります'
-      : !s.canRun ? `その命令がありません: ${s.command.split(' ')[0]}`
-      : s.running ? `つながっています（ツール ${s.tools} 件${s.withheld > 0 ? `。ほか ${s.withheld} 件は渡していません` : ''}）`
-      : s.tried ? `つながりませんでした: ${s.failure ?? '理由は不明'}${s.hint ? `（${s.hint}）` : ''}`
-      : '次の依頼のときに立ち上がります';
+    const state = mcpStateText(s);
     const secrets = (s.secrets ?? []).map((x) => `${x.name}: ${x.set ? 'あり' : 'まだ'}`).join(' / ');
     v.textContent = secrets ? `${state}  ｜  ${secrets}` : state;
-    v.className = s.running ? 'good' : s.enabled ? 'dim' : 'dim';
+    v.className = s.running && !s.starting ? 'good' : 'dim';
     row.append(k, v);
     box.append(row);
+  }
+  // つないでいる途中の相手は、つながったか・つながらなかったかが、すぐ決まる。開いたまま待っている人に、押し直させない。
+  // 見えている間だけ読み直す（閉じた設定の裏で、読み続けない）
+  if (d.servers.some((s) => s.starting)) {
+    mcpAgain = setTimeout(() => { if (box.offsetParent !== null) void loadMcp(); }, MCP_AGAIN_MS);
   }
 }
 
