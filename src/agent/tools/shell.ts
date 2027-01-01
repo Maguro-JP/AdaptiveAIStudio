@@ -87,9 +87,11 @@ export type ChainShell = ShellKind | 'unknown';
  * Windows は、Node が `COMSPEC`（無ければ cmd.exe）に渡し、cmd.exe のときだけ `/d /s /c "命令"` の形にする
  * （Node 22.24.0 の lib/child_process.js の normalizeSpawnArguments）。`COMSPEC` がほかの殻を指していたら 'unknown'。
  */
-function shellHere(): ChainShell {
-  if (process.platform !== 'win32') return 'sh';
-  return /^(?:.*\\)?cmd(?:\.exe)?$/i.test(process.env.comspec || 'cmd.exe') ? 'cmd' : 'unknown';
+export function shellHere(
+  platform: NodeJS.Platform = process.platform, comspec: string | undefined = process.env.comspec,
+): ChainShell {
+  if (platform !== 'win32') return 'sh';
+  return /^(?:.*\\)?cmd(?:\.exe)?$/i.test(comspec || 'cmd.exe') ? 'cmd' : 'unknown';
 }
 
 /** 繋ぎの記号。`2>&1` の `&` は繋ぎではないので、`>` の直後の `&` は除く。 */

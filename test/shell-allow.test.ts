@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
-import { createRunCommandTool, splitChain } from '../src/agent/tools/shell.ts';
+import { createRunCommandTool, splitChain, shellHere } from '../src/agent/tools/shell.ts';
 import type { ToolContext } from '../src/agent/tools/types.ts';
 
 const tool = createRunCommandTool({ allowed: ['echo', 'node', 'git'] });
@@ -155,6 +155,23 @@ describe('引用符の中の区切りでは切らない（帳簿の B-126）', (
  * 本物の殻（/bin/sh と、在れば bash）に同じ命令を渡して、突き合わせる。命令は、使い捨てのフォルダの中で touch するだけ。
  *   守ること: 殻が touch を走らせた命令は、切った並びの中に、頭の語が touch の物が必ず在る
  */
+describe('命令を渡す殻の見分け（OS と COMSPEC を渡して、この機械で全部の形を見る）', () => {
+  test('Windows でなければ sh。Windows は、COMSPEC が cmd.exe のときだけ cmd', () => {
+    assert.equal(shellHere('linux', undefined), 'sh');
+    assert.equal(shellHere('darwin', 'C:\\Windows\\System32\\cmd.exe'), 'sh');
+    assert.equal(shellHere('win32', undefined), 'cmd');
+    assert.equal(shellHere('win32', ''), 'cmd');
+    assert.equal(shellHere('win32', 'C:\\Windows\\System32\\cmd.exe'), 'cmd');
+    assert.equal(shellHere('win32', 'CMD.EXE'), 'cmd');
+  });
+
+  test('**Windows で COMSPEC が cmd.exe でない殻は、読み方を言い切らない**（全部の区切りで切る側に倒す）', () => {
+    assert.equal(shellHere('win32', 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'), 'unknown');
+    assert.equal(shellHere('win32', 'C:\\tools\\notcmd.exe'), 'unknown');
+    assert.deepEqual(splitChain('echo "a & b"', 'unknown'), ['echo "a', 'b"']);
+  });
+});
+
 describe('本物の殻の読み方と、切り方を突き合わせる（帳簿の B-126）', { skip: process.platform === 'win32' ? 'sh の無い機械' : false }, () => {
   /** [命令, 切らずに 1 つの命令と読むはずか] */
   const cases: Array<[string, boolean]> = [
