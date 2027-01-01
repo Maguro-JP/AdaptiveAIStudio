@@ -71,6 +71,8 @@
 | 頼みに書いてある確かめの命令（「`node test.js` が通るように」）を、本体が自分で回し、落ちたら結果を返して直させる | `src/agent/ask-commands.ts`・`src/core/session.ts` |
 | 引用符の中の `;` `|` `&` では命令を切らない（`node -e "…; …"` で、書いたコードをその場で動かせる） | `src/agent/tools/shell.ts`（`splitChain`） |
 | 一人で作業するときの system の文で、終わりの合図を最初から教える（合図を求める押し戻しの 1 往復を無くす） | `src/core/session.ts`（`DEFAULT_SYSTEM`） |
+| 同じ呼び出し（名前も引数も同じ）を 2 回続けたら、2 回目の結果に続けて、繰り返さずに次の手へ進むよう知らせる（3 回目で止まる前に言う） | `src/agent/work-style.ts`（`repeatNote`）・`src/agent/loop.ts` |
+| 本文に書いたコードをファイルへ書き起こすのは、頼みがファイルを変えることを求めているときだけ（訊いただけの頼みの答えを、ファイルに書かない） | `src/agent/loop.ts`・`src/agent/work-style.ts`（`asksToChange`） |
 
 ## コードを書く力を測る（check-code）
 
