@@ -95,6 +95,7 @@ import { ProjectRules } from '../agent/project-rules.ts';
 import type { Counter } from '../agent/tokenizer.ts';
 import { resolveCounting, type Counting } from './counting.ts';
 import { BeforeWork } from '../agent/before-work.ts';
+import { askedCommand } from '../agent/ask-commands.ts';
 import { describeNet } from '../runtime/net-why.ts';
 import { steadyNow } from './clock.ts';
 
@@ -1970,7 +1971,15 @@ export class Session {
       });
 
       const verifyOn = verifyCfg.enabled !== false;
-      const command = verifyOn ? await this.verifyCommand() : undefined;
+      const own = verifyOn ? await this.verifyCommand() : undefined;
+      /*
+       * 設定にも作業場にも確かめの命令が無ければ、頼みに書いてある命令（「node stack.test.js が通るように」）を使う。
+       * 拾うのは利用者が打った分だけで、こちらが組み立てた文の回（段取りの一段など）では使わない（元の依頼の命令は、途中の段では
+       * まだ通らないのが普通で、段ごとに落ちた扱いになる）。
+       */
+      const asked = verifyOn && !own && opts.fromUser !== false
+        ? await askedCommand(opts.said ?? instruction, this.root) : undefined;
+      const command = own ?? asked;
 
       /*
        * 作業前の状態（テストの控えと、作業前の成否）。
@@ -1998,7 +2007,8 @@ export class Session {
         // 記録を使うのは、確かめる命令があるときだけ（無ければ比べても走らせない）。
         ...(command ? { stamp: () => workspaceStamp(this.root) } : {}),
         measure: async () => {
-          if (!command || verifyCfg.baseline === false) return;
+          // 頼みから拾った命令は、通ることが頼みそのもの。作業前と同じ失敗でも「元から」で終えないので、作業前は測らない
+          if (!command || asked || verifyCfg.baseline === false) return;
           /*
            * **外のツールが先に作業場を変えていたら、ここで測るのは「作業前」ではない。**
            *
@@ -2313,7 +2323,8 @@ export class Session {
         } else if (paths.length > 0 && !ac.signal.aborted) {
           yield { type: 'outsideChanged', paths };
           // 覚えている「前」は、走らせる前に引く。走らせた後に引くと、確かめの長さで期限の境目が動く。
-          const kept = this.baselineProbe.remembered(command);
+          // 頼みから拾った命令は、前と比べない（元から落ちていても、通すのが頼み）
+          const kept = asked ? undefined : this.baselineProbe.remembered(command);
           keptBefore = kept?.result;
           yield { type: 'verify', event: { type: 'running', round: 1, command } };
           const r = await runVerification(
@@ -2354,7 +2365,7 @@ export class Session {
             if (kept?.result && !kept.result.passed && digestFailure(kept.result.output) === digest) {
               checked = 'preexisting';
               yield { type: 'verify', event: { type: 'preexisting', digest } };
-            } else if (kept?.result) {
+            } else if (kept?.result || asked) {
               keep = false; checked = 'failed';
               yield { type: 'verify', event: { type: 'failed', round: 1, digest } };
             } else {
