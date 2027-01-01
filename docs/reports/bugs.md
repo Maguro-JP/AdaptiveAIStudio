@@ -1700,3 +1700,16 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直した日: 2026-12-31 23:03
 - 担当: 親のセッション（2026-12-28 17:31）
 - 根拠: 再現の試験（test/weather.test.ts の「式の前後の句読点と、片方だけの括弧は、式に入れない」）が、直す前のコードで落ち、直したあとは式の試験 41 本が Node 22 と Node 24 で通った
+
+## B-126 run_command が、引用符の中の ; | & でも命令を切るので、モデルが自分の書いたコードを確かめる 1 行（node -e "const f = require('./a.js'); console.log(f(1))"）を「許可されていないコマンドです: console.log(…」と断る。小さいモデルは同じ命令を 3 回繰り返して、確かめられないまま終える
+- 重さ: 重い
+- 状態: 修正中
+- 見つけた日: 2027-01-01 09:22
+- 知った所: 物差し（scripts/check-code.mjs）の Qwen3.5-4B の会話の記録（2027-01-01、code-write-slug）
+- Issue: #392
+- 症状: run_command が、引用符の中の ; | & でも命令を切るので、モデルが自分の書いたコードを確かめる 1 行（node -e "const f = require('./a.js'); console.log(f(1))"）を「許可されていないコマンドです: console.log(…」と断る。小さいモデルは同じ命令を 3 回繰り返して、確かめられないまま終える
+- 再現の手順: createRunCommandTool({}) の run に { command: 'node -e "const a = 1; console.log(a)"' } を渡すと、isError が true で「許可されていないコマンドです: console.log(a)"」が返る（src/agent/tools/shell.ts の splitChain が、引用符を見ずに正規表現で切る）
+- 直したコミット:
+- 修正版:
+- 直した日:
+- 担当: 親のセッション（2027-01-01 09:22）
