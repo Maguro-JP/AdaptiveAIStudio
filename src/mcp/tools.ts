@@ -18,7 +18,7 @@ import { type Tool, ok, fail } from '../agent/tools/types.ts';
 import { inspectInbound, inspectOutbound, describeVerdict, frameOutside } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
 import { EXTERNAL_SEPARATOR } from '../agent/tools/write-kind.ts';
-import { toolOutputBudget, cutToTokens } from '../agent/window.ts';
+import { toolOutputBudget, cutToTokens, headOf } from '../agent/window.ts';
 import type { McpClient } from './client.ts';
 
 /**
@@ -94,7 +94,7 @@ export function wrapTool(
       // 相手が何をするかはこちらからは分からないので、黙って呼ばない。
       const approved = await ctx.approve({
         kind: 'command',
-        command: `${client.name} / ${spec.name}  ${JSON.stringify(args).slice(0, 200)}`,
+        command: `${client.name} / ${spec.name}  ${shownArgs(args)}`,
       });
       if (!approved) return fail(`${client.name}/${spec.name} は許可されませんでした。`);
 
@@ -192,6 +192,31 @@ function objectSchema(schema: Record<string, unknown> | undefined): Record<strin
   return schema && typeof schema === 'object' && !Array.isArray(schema) && schema.type === 'object'
     ? schema
     : { type: 'object', properties: {}, additionalProperties: true };
+}
+
+/** 許可を求める文に出す引数の長さ（字）。 */
+export const SHOWN_ARGS_CHARS = 200;
+/** 許可を求める文で、先に並べる値の長さ（JSON にした字数）。これより長い値は、後ろに回す。 */
+const SHORT_VALUE_CHARS = 40;
+
+/**
+ * 許可を求める文に出す引数。短い値（どのリポジトリの・何番の）を先に、長い値（一覧・本文）を後ろに並べてから、長さで切る。
+ *
+ * 書かれた順のまま切っていたので、長い一覧（`fields`）が先に書かれた呼び出しは、`repo` の値の途中で切れて、
+ * どこへの呼び出しかが見えなかった（B-131）。相手に渡す引数は、並べ替えない（変えるのは、見せる文だけ）。
+ */
+export function shownArgs(args: unknown, limit = SHOWN_ARGS_CHARS): string {
+  if (args === undefined || args === null) return '{}';
+  if (typeof args !== 'object' || Array.isArray(args)) return headOf(JSON.stringify(args) ?? '', limit);
+  const short: string[] = [];
+  const long: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    const text = JSON.stringify(value);
+    // JSON に書けない値（undefined・関数）は、相手にも渡らない
+    if (text === undefined) continue;
+    (text.length <= SHORT_VALUE_CHARS ? short : long).push(`${JSON.stringify(key)}:${text}`);
+  }
+  return headOf(`{${[...short, ...long].join(',')}}`, limit);
 }
 
 /** 立ち上がっているサーバのツールを、まとめて配れる形にする。検問所で止まったツールは配らない（`describeServers` が言う）。 */

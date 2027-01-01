@@ -12,7 +12,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { wrapTool } from '../src/mcp/tools.ts';
+import { wrapTool, shownArgs, SHOWN_ARGS_CHARS } from '../src/mcp/tools.ts';
 import { dropEmptyOptional, nullableOptional } from '../src/mcp/optional-args.ts';
 import type { McpClient } from '../src/mcp/client.ts';
 import type { ToolContext, ApprovalRequest } from '../src/agent/tools/types.ts';
@@ -214,5 +214,61 @@ describe('外のツールは、見せる形と渡す形を組にする', () => {
   test('引数の形を出していない相手には、今までどおり、何でも書ける形を見せる（対）', () => {
     const tool = wrapTool(clientOf([]), { name: 'anything' });
     assert.deepEqual(tool.schema.parameters, { type: 'object', properties: {}, additionalProperties: true });
+  });
+});
+
+describe('許可を求める文は、どこへの呼び出しかが切れない形で出す', () => {
+  const ctxOf = (asked: string[]): ToolContext => ({
+    root: '.', signal: new AbortController().signal,
+    approve: async (req: ApprovalRequest) => { asked.push(req.kind === 'command' ? req.command : ''); return true; },
+  } as unknown as ToolContext);
+  const clientOf = (got: unknown[]): McpClient => ({
+    name: 'github',
+    call: async (_name: string, args: unknown) => { got.push(args); return { text: '[]', isError: false }; },
+  } as unknown as McpClient);
+  // 本物の回（2027-01-02）で、公式のサーバーの PR の一覧に、手元のモデルが書いた引数
+  const WRITTEN = {
+    direction: 'asc',
+    fields: ['number', 'title', 'state', 'head', 'base', 'created_at', 'updated_at', 'merged_at', 'draft', 'merged', 'comments'],
+    owner: 'octo-check', page: 1, perPage: 100, repo: 'hello-world-demo', state: 'open',
+  };
+
+  test('**長い一覧が先に書かれていても、owner と repo が切れない**（本物の回の PR の一覧）', async () => {
+    const asked: string[] = [];
+    const got: unknown[] = [];
+    const tool = wrapTool(clientOf(got), { name: 'list_pull_requests' });
+    await tool.run(WRITTEN, ctxOf(asked));
+    assert.match(asked[0]!, /"owner":"octo-check"/, `許可の文で、owner が切れている: ${asked[0]}`);
+    assert.match(asked[0]!, /"repo":"hello-world-demo"/, `許可の文で、repo が切れている: ${asked[0]}`);
+    // 相手に渡す引数は、書かれたまま（並べ替えるのは、見せる文だけ）
+    assert.deepEqual(got, [WRITTEN]);
+    assert.deepEqual(Object.keys(got[0] as object), Object.keys(WRITTEN));
+  });
+
+  test('短い値を先に、長い値を後ろに並べる。それぞれの中では、書かれた順のまま', () => {
+    assert.equal(shownArgs({ body: 'あ'.repeat(60), owner: 'o', labels: ['bug', 'help wanted', 'good first issue', 'question'], repo: 'r', title: '題' }, 1000),
+      `{"owner":"o","repo":"r","title":"題","body":"${'あ'.repeat(60)}","labels":["bug","help wanted","good first issue","question"]}`);
+  });
+
+  test('長い本文が先に書かれた書き込みでも、どこへ・何を、が先に見える', () => {
+    const text = shownArgs({ body: '本文'.repeat(400), owner: 'octo-check', repo: 'hello', title: '挨拶の文を直す' });
+    assert.ok(text.length <= SHOWN_ARGS_CHARS, `長さの上限を超えている: ${text.length}`);
+    assert.match(text, /^\{"owner":"octo-check","repo":"hello","title":"挨拶の文を直す","body":"本文/, text);
+  });
+
+  test('短い値だけの引数は、書かれたままの文（対）', () => {
+    const args = { owner: 'o', repo: 'r', issue_number: 7, draft: false };
+    assert.equal(shownArgs(args), JSON.stringify(args));
+  });
+
+  test('入れ物でない引数・渡せない値でも、落ちない（対）', () => {
+    assert.equal(shownArgs(undefined), '{}');
+    assert.equal(shownArgs(null), '{}');
+    assert.equal(shownArgs([1, 2]), '[1,2]');
+    assert.equal(shownArgs({ a: undefined, b: 1 }), '{"b":1}');
+  });
+
+  test('上限は、渡した長さで切る', () => {
+    assert.equal(shownArgs({ owner: 'octo-check', repo: 'hello' }, 10), '{"owner":"');
   });
 });
