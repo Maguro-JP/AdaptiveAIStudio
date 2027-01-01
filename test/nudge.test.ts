@@ -64,9 +64,13 @@ async function scripted(script: Step[]) {
   };
 }
 
-async function run(script: Step[], maxNudges?: number, expectsWork?: boolean, ask = 'a.txt を書き換えて', tools: Tool[] = [readFileTool, writeFileTool]) {
+async function run(
+  script: Step[], maxNudges?: number, expectsWork?: boolean, ask = 'a.txt を書き換えて',
+  tools: Tool[] = [readFileTool, writeFileTool], more: Record<string, string> = {},
+) {
   const root = await tempDir('aas-nudge-');
   await writeFile(join(root, 'a.txt'), 'もとの中身\n');
+  for (const [name, body] of Object.entries(more)) await writeFile(join(root, name), body);
   const fake = await scripted(script);
   const registry = new ProviderRegistry();
   registry.register(new OpenAiCompatibleProvider({
@@ -832,5 +836,118 @@ describe('「書いてある」「作ってある」は、今の様子を言う�
     ];
     for (const ask of no) assert.equal(asksToChange(ask), false, ask);
     for (const ask of yes) assert.equal(asksToChange(ask), true, ask);
+  });
+});
+
+/*
+ * 訊かれて、ツールで調べて、答えた。頼みがファイルを変えることを求めていないなら、答えの文が出た所で終わる。
+ *
+ * 本物の GitHub と Qwen3.5-4B で通した回（2027-01-02）。「issue 393 の題と、open か closed かを教えて」に、get_issue を呼んで
+ * 正しく答えたあと、合図を求める押し戻し（終わっていなければ、次の一手を実行するよう求める文）を受けて、読んだ issue に
+ * 書いてあるバグを自分の仕事だと読み、作業場の検索とコマンドを 7 分続けて、答えでない文で終わった（帳簿の B-128）。
+ */
+describe('訊かれて、ツールで調べて答えたら、合図が無くても、押し戻さずに済んだとする', () => {
+  /** 外のツール（MCP）の見立て。名前に区切り（__）が在る。 */
+  const issueTool: Tool = {
+    schema: {
+      name: 'github__get_issue',
+      description: 'issue を 1 件読む',
+      parameters: { type: 'object', properties: { issue_number: { type: 'number' } }, required: ['issue_number'] },
+    },
+    run: () => Promise.resolve({ content: '{"number":393,"title":"落ちるテストがある。直してください","state":"open"}' }),
+  };
+
+  test('**外のツールで調べて答えた返事を、押し戻さない**（合図を求めると、読んだ資料の中身を仕事だと読んで動き出す）', async () => {
+    const r = await run([
+      { tool: 'github__get_issue', args: { issue_number: 393 } },
+      { text: 'issue 393 の題は「落ちるテストがある。直してください」で、状態は open です。' },
+      { tool: 'read_file', args: { path: 'a.txt' } },
+    ], undefined, true, 'GitHub の issue 393 の題と、open か closed かを教えて', [readFileTool, writeFileTool, issueTool]);
+    try {
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '答えた返事を押し戻している');
+      assert.ok(!r.asked.some((a) => a.includes(`まだ ${DONE_MARK} がありません`)), '答えたあとに、合図を求めている');
+      assert.equal(r.events.filter((e) => e.type === 'toolStart').length, 1, '答えたあとに、ツールを呼ばせている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed', `答えた回を、済んだとしていない: ${JSON.stringify(last)}`);
+    } finally { await r.close(); }
+  });
+
+  test('作業場のファイルを読んで答えた返事も、押し戻さない', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: 'a.txt には「もとの中身」と書いてあります。' },
+    ], undefined, true, 'a.txt に何が書いてあるか教えて');
+    try {
+      assert.ok(!r.events.some((e) => e.type === 'nudged'), '答えた返事を押し戻している');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('**これからやることを言っただけの返事は、訊いただけの頼みでも、今までどおり押し戻す**（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: 'a.txt を開きました。次に中身を確認します。' },
+      { text: 'a.txt には「もとの中身」と書いてあります。' },
+    ], undefined, true, 'a.txt に何が書いてあるか教えて');
+    try {
+      assert.equal(r.events.filter((e) => e.type === 'nudged').length, 1, '途中で手を止めた返事を、答えとして受け取っている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('**ファイルを変える頼みでは、読んだあとの文を答えとして受け取らず、今までどおり押し戻す**（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: 'a.txt には「もとの中身」と書いてあります。' },
+      { tool: 'write_file', args: { path: 'a.txt', content: '書き換えました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を書き換えて');
+    try {
+      assert.ok(r.events.some((e) => e.type === 'nudged'), '変える頼みで、読んだだけの返事を済んだとしている');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '書き換えました\n');
+    } finally { await r.close(); }
+  });
+
+  test('**頼みに出てきたファイルを見残したまま答えたら、済んだとせず、見残したファイルを 1 回返す**（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: 'a.txt には「もとの中身」と書いてあります。' },
+      { tool: 'read_file', args: { path: 'b.txt' } },
+      { text: 'a.txt は「もとの中身」で、b.txt は「べつの中身」です。' },
+    ], undefined, true, 'a.txt と b.txt に何が書いてあるか教えて', [readFileTool, writeFileTool], { 'b.txt': 'べつの中身\n' });
+    try {
+      assert.ok(r.asked.some((a) => a.includes('頼みに b.txt が出てきますが')), '見残した b.txt を返していない');
+      assert.ok(!r.asked.some((a) => a.includes(`まだ ${DONE_MARK} がありません`)), '残りが分かっているのに、合図だけを求めた');
+      assert.equal(r.events.filter((e) => e.type === 'toolStart').length, 2);
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('**この場所のファイルを書いたあとの報告は、答えとして受け取らず、今までどおり終わりの前の確かめに回す**（対）', async () => {
+    // 頼みの語の見分け（asksToChange）は、「〜にしてください」の形の作業の頼みを拾わないことがある。書いた回は、語の見分けに頼らない
+    const r = await run([
+      { tool: 'write_file', args: { path: 'a.txt', content: '10%\n' } },
+      { text: 'a.txt を直しました。' },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt の税率を 10% にしてください');
+    try {
+      assert.ok(r.events.some((e) => e.type === 'nudged'), '書いたあとの報告を、訊かれた答えとして受け取っている');
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('空の返事は、答えとして受け取らない（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: '' },
+    ], undefined, true, 'a.txt に何が書いてあるか教えて');
+    try {
+      const last = r.events.at(-1);
+      assert.equal(last?.type === 'finished' && last.reason, 'noProgress', `空の返事を、済んだとしている: ${JSON.stringify(last)}`);
+    } finally { await r.close(); }
   });
 });

@@ -19,7 +19,7 @@ interface Seen { headers: Record<string, string | undefined>[]; deleted: boolean
  * 相手役。名乗り・道具の一覧・呼び出しに答える。
  * `sse` を立てると、流れ（text/event-stream）で返す。
  */
-async function startServer(opts: { sse?: boolean; sseSplit?: boolean; fail?: number; batch?: boolean; version?: string } = {}) {
+async function startServer(opts: { sse?: boolean; sseSplit?: boolean; fail?: number; failBody?: string; batch?: boolean; version?: string } = {}) {
   const seen: Seen = { headers: [], deleted: false };
   const server: Server = createServer((req, res) => {
     if (req.method === 'DELETE') {
@@ -37,7 +37,7 @@ async function startServer(opts: { sse?: boolean; sseSplit?: boolean; fail?: num
         version: req.headers['mcp-protocol-version'] as string | undefined,
       });
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id?: number; method?: string };
-      if (opts.fail) { res.writeHead(opts.fail, { 'content-type': 'text/plain' }); res.end('だめです'); return; }
+      if (opts.fail) { res.writeHead(opts.fail, { 'content-type': 'text/plain' }); res.end(opts.failBody ?? 'だめです'); return; }
 
       // 知らせ（id が無い）には、返す本文が無い。
       if (body.id === undefined) { res.writeHead(202); res.end(); return; }
@@ -173,6 +173,17 @@ describe('遠くの相手に繋ぐ', () => {
       assert.equal(await c.start(), false);
       assert.match(c.failure ?? '', /401|だめです/);
       assert.equal(c.running, false);
+    } finally { c.stop(); await s.close(); }
+  });
+
+  test('**断りの本文の末尾の改行は、理由の文に入れない**（本物の GitHub の相手は、本文を改行で終える）', async () => {
+    // 2027-01-02 に、公式の GitHub の MCP サーバーへ、形の違うトークンを出したときの本文（末尾に改行）
+    const s = await startServer({ fail: 400, failBody: 'bad request: Authorization header is badly formatted\n' });
+    const c = new McpClient('remote', { url: s.url });
+    try {
+      assert.equal(await c.start(), false);
+      // 改行が残ると、画面の「つながりませんでした: …」と次の手の間に、空の行が挟まる
+      assert.equal(c.failure, '400 Bad Request: bad request: Authorization header is badly formatted');
     } finally { c.stop(); await s.close(); }
   });
 

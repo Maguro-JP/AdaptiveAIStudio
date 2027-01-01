@@ -154,6 +154,9 @@ export class Agent {
     let claimNudged = false;
     // この依頼で、ファイルを変えうるツール（書く・直す・コマンド）が一度でも成功したか。「作成しました」の根拠に数えるのはこれだけ
     let wroteOk = false;
+    // この依頼で、この場所のファイルを変えるツール（書く・直す・コマンド）が一度でも成功したか。外のツール（MCP）は数えない
+    // （`wroteOk` は、分からない外のツールを「変えたかもしれない」側に数える。調べて答えただけの回を見分けるのには使えない）
+    let changedHere = false;
     // 書いていないのに「作成しました」と答えたのを押し戻したか（一度だけ。押し戻しても書かなければ、済んだとは言わない）
     let unwrittenNudged = false;
     let giveUpNudged = false;
@@ -476,12 +479,20 @@ export class Agent {
           history.push({ role: 'user', nudge: true, content: ANNOUNCE_NUDGE });
           continue;
         }
+        /*
+         * 訊かれて、ツールで調べて、答えた。頼みがファイルを変えることを求めておらず、この場所のファイルも変えていないなら、
+         * 答えの文が出た所で終わりにする（下で、頼みに出てきたファイルを見残していないかだけを確かめる）。
+         * 合図を求めて押し戻すと、小さいモデルは「次の一手」を探し、読んだ資料の中身（issue に書いてあるバグ）を自分の仕事だと読んで、
+         * 頼まれていない検索やコマンドを始める（本物の GitHub と Qwen3.5-4B で、正しく答えたあと 7 分、作業場を探し回って、
+         * 答えでない文で終わった。帳簿の B-128）。これからやることを言っただけの返事（「次に中身を確認します」）は、今までどおり押し戻す
+         */
+        const answeredAsk = usedTools && !wantsChange && !changedHere && text.trim() !== '' && !announcesAction(text);
         if (declaredDone || (!usedTools && !codeInsteadOfTool) || nudges >= maxNudges) {
           // 合図が出た / 一度も道具を使っていない（＝答えただけ） /
-          // 押し戻しを使い切った。**動かないものは、動かないと言う。**
+          // 押し戻しを使い切った。**動かないものは、動かないと言う。**（押し戻しを使い切った先で、調べた答えが出たなら、答えとして受け取る）
           // 押し戻しても書かないまま「作成しました」と言い続けたなら、合図が在っても済んだとは言わない
           const unwritten = unwrittenNudged && !wroteOk && claimsWritten(text);
-          const stalled = unwritten || (!declaredDone && (usedTools || pushedForCode));
+          const stalled = unwritten || (!declaredDone && !answeredAsk && (usedTools || pushedForCode));
           /*
            * 終わりの合図を、語だけで受け取らない。ツールを使った作業の頼みでは、頼みと作業場の今の姿を照らし、
            * 機械で確かめられる残り（壊れた構文、変わっていないファイル、残った古い名前、触っていないファイル、動かしていないコード）が
@@ -535,6 +546,12 @@ export class Agent {
           yield { type: 'nudged', left: maxNudges - nudges };
           history.push({ role: 'user', nudge: true, content: left.text });
           continue;
+        }
+        // 調べて答えた回は、合図を求めずに、ここで終える（残りを 1 回返しても同じ答えなら、残っていると添えて受け取る）
+        if (answeredAsk) {
+          if (left) yield { type: 'notice', text: `確かめ残し: ${left.summary}` };
+          yield { type: 'finished', reason: 'completed' };
+          return;
         }
         nudges += 1;
         yield { type: 'nudged', left: maxNudges - nudges };
@@ -632,6 +649,7 @@ export class Agent {
         answered.add(call.id);
         if (!isError && RUN_TOOLS.has(call.name)) ranOk = true;
         if (!isError && mayChangeFiles(call.name)) wroteOk = true;
+        if (!isError && (isWriteTool(call.name) || RUN_TOOLS.has(call.name))) changedHere = true;
         doneCalls.push({ name: call.name, args: call.args, ok: !isError });
         yield { type: 'toolEnd', call, result, isError };
       }

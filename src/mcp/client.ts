@@ -571,8 +571,9 @@ export class McpClient {
     if (res.status === 202 || res.status === 204) return; // 知らせだけ。返事は無い
     if (!res.ok) {
       // 伏せてから 300 字に切る（切ってから伏せると、端をまたいだキーの片方が残る）
-      const body = this.#hide(await readCapped(res, 4_096, true).catch(() => ''));
-      fail(`${res.status} ${res.statusText}${body ? `: ${body.slice(0, 300)}` : ''}`);
+      // 前後の空白と改行は落とす（本文を改行で終える相手がある。残すと、画面で、理由と次の手の間に空の行が挟まる）
+      const body = this.#hide(await readCapped(res, 4_096, true).catch(() => '')).trim();
+      fail(`${res.status} ${res.statusText}${body ? `: ${body.slice(0, 300).trimEnd()}` : ''}`);
       /*
        * 繋ぎの名前を付けた問いに 404 が返ったら、相手側の繋ぎは切れている（相手の再起動・期限切れ）。名乗り直しが要るので、
        * 動いていない扱いにする。そのままだと、以後の呼び出しが毎回 404 で失敗するのに、一覧では「動いている」と出ていた。
