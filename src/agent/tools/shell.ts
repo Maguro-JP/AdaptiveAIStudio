@@ -78,6 +78,20 @@ export function createRunCommandTool(opts: {
   };
 }
 
+/** 命令を読む殻。読み方を言い切れない殻は 'unknown'（引用符を見ずに、全部の区切りで切る）。 */
+export type ChainShell = ShellKind | 'unknown';
+
+/**
+ * この機械で run_command が命令を渡す殻（`src/agent/shell-exec.ts` の `spawnPlan`）。
+ *
+ * Windows は、Node が `COMSPEC`（無ければ cmd.exe）に渡し、cmd.exe のときだけ `/d /s /c "命令"` の形にする
+ * （Node 22.24.0 の lib/child_process.js の normalizeSpawnArguments）。`COMSPEC` がほかの殻を指していたら 'unknown'。
+ */
+function shellHere(): ChainShell {
+  if (process.platform !== 'win32') return 'sh';
+  return /^(?:.*\\)?cmd(?:\.exe)?$/i.test(process.env.comspec || 'cmd.exe') ? 'cmd' : 'unknown';
+}
+
 /** 繋ぎの記号。`2>&1` の `&` は繋ぎではないので、`>` の直後の `&` は除く。 */
 const CHAIN = /\|\||&&|;|\n|\|(?!&)|(?<![>])&(?!&)/g;
 
@@ -88,11 +102,11 @@ const CHAIN = /\|\||&&|;|\n|\|(?!&)|(?<![>])&(?!&)/g;
  * 切っていたので、`node -e "const f = require('./a.js'); console.log(f(1))"` の後ろ半分を別の命令と読んで、
  * 走らせなかった。帳簿の B-126）。
  *
- * 引用符の中かどうかは、その殻（`/bin/sh` か cmd.exe。`src/agent/shell-exec.ts` の `spawnPlan` が選ぶ方）の読み方で
+ * 引用符の中かどうかは、その殻（`/bin/sh` か cmd.exe。`shellHere`）の読み方で
  * 1 字ずつ読む。引用符の中と外を言い切れない形が在る命令は、引用符を見ずに、全部の区切りで切る（`quotedChars`）。
  * 改行は、引用符の中でも切る（cmd は行の終わりで命令を終える。sh の側も同じに揃える）。
  */
-export function splitChain(command: string, shell: ShellKind = process.platform === 'win32' ? 'cmd' : 'sh'): string[] {
+export function splitChain(command: string, shell: ChainShell = shellHere()): string[] {
   const quoted = quotedChars(command, shell);
   // 引用符の中の区切りを、区切りでない字に置き換えた写しで、切る場所を探す（長さは変えない。切り出すのは元の文字列から）
   let masked = command;
@@ -118,15 +132,18 @@ export function splitChain(command: string, shell: ShellKind = process.platform 
  * 字ごとに、引用符の中か。引用符の中と外を言い切れない形が在れば undefined（呼ぶ側は、引用符を見ずに切る）。
  *
  * 中と読んだ所の区切りは、頭の語を確かめずに通す。だから、殻が外と読む所を、中と読んではいけない。
- * 殻の読み方を 1 字ずつ追えるのは、引用符と、外す字（sh の `\`、cmd の `^`）だけの命令。次の形は追わずに、undefined を返す。
+ * 殻の読み方を 1 字ずつ追えるのは、引用符と、sh の外す字（`\`）だけの命令。次の形は追わずに、undefined を返す。
  *   sh:  注釈（`#`）とヒアドキュメント（`<<`）の中の引用符は、引用符ではない。bash の `$'…'` は、`\'` で閉じない。
  *        中で走る命令（`$( )` とバッククォート）は、中の引用符が入れ子になる
- *   cmd: `%名前%` は、読む前に置き換わる（中身に引用符が在ると、中と外が変わる）
+ *   cmd: `%名前%` は、読む前に置き換わる（中身に引用符が在ると、中と外が変わる）。`^` は、引用符の外で次の 1 字を外す。
+ *        バッチファイル（npm や npx の入口）は、受け取った引数をもう 1 回読むので、1 回目に外した `^"` が 2 回目は引用符になり、
+ *        1 回目は中だった `&` が、2 回目は外になる（`npm run x ^" "a & 別の命令"`）。`^` の在る命令は追わない
  */
-function quotedChars(command: string, shell: ShellKind): boolean[] | undefined {
+function quotedChars(command: string, shell: ChainShell): boolean[] | undefined {
+  if (shell === 'unknown') return undefined;
   const inside = new Array<boolean>(command.length).fill(false);
   if (shell === 'cmd') {
-    if (command.includes('%')) return undefined;
+    if (command.includes('%') || command.includes('^')) return undefined;
     let quote = false;
     for (let i = 0; i < command.length; i += 1) {
       const c = command[i];
@@ -136,8 +153,6 @@ function quotedChars(command: string, shell: ShellKind): boolean[] | undefined {
         if (c === '"') quote = false; else inside[i] = true;
         continue;
       }
-      // 外では、^ が次の 1 字を外す（^" は、引用符を始めない）。中の ^ は、ただの字
-      if (c === '^') { i += 1; continue; }
       if (c === '"') quote = true;
     }
     return inside;

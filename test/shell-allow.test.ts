@@ -8,6 +8,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tempDir } from './tmp.ts';
 import { createRunCommandTool, splitChain } from '../src/agent/tools/shell.ts';
@@ -111,6 +112,11 @@ describe('引用符の中の区切りでは切らない（帳簿の B-126）', (
     assert.deepEqual(splitChain('node -e "a; b & c"', 'cmd'), ['node -e "a; b & c"']);
     assert.deepEqual(splitChain("node -e 'a & b'", 'cmd'), ["node -e 'a", "b'"]);
     assert.deepEqual(splitChain('node -e ^"a & b^"', 'cmd'), ['node -e ^"a', 'b^"']);
+    // ^ の在る命令は、引用符を見ない。バッチファイル（npm や npx の入口）が引数をもう 1 回読むと、^" が引用符になって、中と外がずれる
+    assert.deepEqual(splitChain('npm run x ^" "a & del y & rem "', 'cmd'), ['npm run x ^" "a', 'del y', 'rem "']);
+    assert.deepEqual(splitChain('node -e "a ^& b"', 'cmd'), ['node -e "a ^', 'b"']);
+    // 読み方を言い切れない殻（COMSPEC が cmd.exe でない Windows）は、引用符を見ない
+    assert.deepEqual(splitChain('node -e "a; b"', 'unknown'), ['node -e "a', 'b"']);
     assert.deepEqual(splitChain('node -e "a\\" & del x"', 'cmd'), ['node -e "a\\"', 'del x"']);
     // %名前% は、読む前に置き換わる（中身に引用符が在ると、中と外が変わる）
     assert.deepEqual(splitChain('node -e "x%Q% & del y & "', 'cmd'), ['node -e "x%Q%', 'del y', '"']);
@@ -197,4 +203,45 @@ describe('本物の殻の読み方と、切り方を突き合わせる（帳簿�
       assert.deepEqual(wrong, []);
     });
   }
+});
+
+/*
+ * cmd.exe の側は、Windows の機械でだけ突き合わせる（CI の windows の回）。命令は、使い捨てのフォルダの中で copy nul MARK するだけ。
+ *   守ること: cmd が copy を走らせた命令は、切った並びの中に、頭の語が copy の物が必ず在る
+ * shim.cmd は、npm や npx の入口と同じに、受け取った引数（%*）をもう 1 回 cmd に読ませるバッチファイル。
+ */
+describe('本物の cmd.exe の読み方と、切り方を突き合わせる（帳簿の B-126）', { skip: process.platform === 'win32' ? false : 'cmd.exe の無い機械' }, () => {
+  const cases = [
+    'echo a & copy nul MARK',
+    'echo "a & copy nul MARK"',
+    "echo 'a & copy nul MARK & rem '",
+    'echo ^"a & copy nul MARK & rem ^"',
+    'echo "a\\" & copy nul MARK & rem \\""',
+    'echo "a" "b & copy nul MARK"',
+    'echo "a"" & copy nul MARK & rem "',
+    'echo "a ^" & copy nul MARK & rem "',
+    'echo "%AAS_NO_SUCH_NAME%" & copy nul MARK',
+    'shim "a & copy nul MARK"',
+    'shim "a"" & copy nul MARK & rem "',
+    'shim "a" ^& copy nul MARK',
+    'shim ^" "a & copy nul MARK & rem "',
+  ];
+
+  test('**cmd.exe が copy を走らせた命令は、切った並びに、頭の語が copy の物が在る**', async (t) => {
+    const wrong: string[] = [];
+    const ran: string[] = [];
+    for (const command of cases) {
+      const dir = await tempDir('aas-chain-');
+      await writeFile(join(dir, 'shim.cmd'), '@echo off\r\necho %*\r\n');
+      spawnSync(command, { cwd: dir, shell: true, stdio: 'ignore', timeout: 20_000, windowsHide: true });
+      const made = existsSync(join(dir, 'MARK'));
+      if (made) ran.push(command);
+      const seen = splitChain(command, 'cmd').some((part) => part.split(/\s+/)[0]?.toLowerCase() === 'copy');
+      if (made && !seen) wrong.push(`走ったのに、切っていない: ${JSON.stringify(command)}`);
+    }
+    t.diagnostic(`copy が走った命令: ${ran.map((c) => JSON.stringify(c)).join(' / ')}`);
+    // MARK を作る命令が、この機械で働いていること（働いていなければ、上の突き合わせは何も見ていない）
+    assert.ok(ran.includes(cases[0]!), 'copy nul MARK が、この機械で MARK を作っていない');
+    assert.deepEqual(wrong, []);
+  });
 });
