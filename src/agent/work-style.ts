@@ -9,6 +9,7 @@
  * - 短い一言: 「続けて」「それも」だけの依頼は、前の依頼から読む形を渡す。
  *   聞き返させない（prompt-from-context）
  */
+import { DONE_MARK } from './done.ts';
 
 /**
  * 確かめたと言い切る言い回し。「完了」「終わりました」は入れない
@@ -103,6 +104,13 @@ const ASKS_HOW = new RegExp(
 );
 /** 何かを言い表すための受け身と「済み」（「追加された機能」「修正済みのバグ」「書き込まれた値」）。頼みは受け身で言わない。 */
 const DESCRIBES = /(?:追加|修正|変更|削除|更新|実装|作成|改名|追記)(?:され|済)|(?:置き換え|書き換え|書き直さ|書き足さ|書き込ま)(?:られ|れ)/g;
+/**
+ * 今の様子を言う形（「何が書いてあるか」「作ってあるファイル」「保存してあります」「書いている」）。頼みは、この形では言わない。
+ * 「書いて」の語だけで見ていたので、「a.txt に何が書いてあるか教えて」を、ファイルを変える頼みに数えていた（帳簿の B-127）。
+ * 「書いておいて」「書いていって」「書いてあげて」は頼みなので、外さない。
+ * 済んだことを訊く形（「だれが作ったか」「作ったのは」「作ったファイルを教えて」）も外す。「作ったら」は、作る頼みなので外さない。
+ */
+const STATES = /(?:書いて|作って|つくって|足して|加えて|直して|なおして|変えて|消して|保存して)(?:あ[るりっれ]|い(?:る|た|ない|ます|ません))|(?:作|つく)った(?:か|の|もの|物|人|ファイル|コード|関数|とき|時|理由|内容|日)/g;
 /** 要約・訳などを頼む文の後ろに付いた、その文そのもの（「次の文を要約して: …」の「…」）。 */
 const QUOTED_TAIL = /((?:次|以下|下)の(?:文|文章|一文|記事|メール|会話|段落|話)[^\n:：]*[:：])([\s\S]*)$/;
 /**
@@ -136,7 +144,7 @@ export function asksToChange(text: string): boolean {
   let rest = ask.replace(BRACKETS, ' ');
   // 書く先は、かぎかっこの中も見る（「「notes.md」に要約を書いて」）
   if (!HAS_DESTINATION.test(ask)) rest = rest.replace(WRITE_THE_ANSWER, answerOnly).replace(WRITE_THE_ANSWER_EN, ' ');
-  rest = rest.replace(ASKS_HOW, ' ').replace(DESCRIBES, ' ');
+  rest = rest.replace(ASKS_HOW, ' ').replace(DESCRIBES, ' ').replace(STATES, ' ');
   return ASKS_TO_CHANGE.test(rest);
 }
 
@@ -218,6 +226,20 @@ export function announcesAction(text: string): boolean {
 /** 本文が無いまま出力の上限で切れた（ツールの呼び出しを組みきれなかった）ときの押し戻し。 */
 export const EMPTY_CUTOFF_NUDGE = '返事が出力の上限で切れ、本文もツールの呼び出しも最後まで書けていません。'
   + '説明を書かずに、ツールを 1 つだけ呼んでください。ファイルを直すなら、要る中身だけを短く書いてください';
+
+/**
+ * 同じ呼び出し（名前も引数も同じ）を 2 回続けたときに、2 回目の結果に続けて返す知らせ。
+ *
+ * 物差し（docs/CODING.md）の 4B は、読んだファイルを同じ引数で読み直し続け、3 回目で「同じ操作を3回繰り返しました」と
+ * 止められて、1 字も書かずに終えた。止める前に 1 回、同じ呼び出しを繰り返さないことと、次の手を言う。
+ */
+export function repeatNote(opts: { sameResult: boolean; writeTools: readonly string[]; unwritten: boolean }): string {
+  const next = opts.unwritten && opts.writeTools.length > 0
+    ? `まだファイルを変えていません。頼まれた変更を、ファイルを書くツール（${opts.writeTools.join(' か ')}）で書いてください。`
+    : `作業が済んでいるなら、${DONE_MARK} だけの行を書いて終えてください。`;
+  return `（本体から: 同じ呼び出しを 2 回続けました。${opts.sameResult ? '結果は 1 回目と同じです。' : ''}`
+    + `同じ呼び出しを繰り返さずに、次の手に進んでください。${next}もう 1 回同じ呼び出しをすると、作業はここで止まります）`;
+}
 
 /** やると言っただけで止まったときの押し戻し（一度だけ）。 */
 export const ANNOUNCE_NUDGE = 'やると言っただけで、まだ何もしていません。説明を書かずに、いまツールを呼んで実行してください'

@@ -23,3 +23,8 @@ sweep-reopen-probe.txt
 # Python のフックが走るたびに書き直す。管理すると作業ツリーが毎回汚れ、pre-push が止まる
 __pycache__/
 *.pyc
+
+# 鍵や接続先を書くファイル。置いても、git には入れない（見本の .env.example だけは入れてよい）。
+.env
+.env.*
+!.env.example
