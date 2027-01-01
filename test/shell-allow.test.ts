@@ -6,6 +6,10 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { tempDir } from './tmp.ts';
 import { createRunCommandTool, splitChain } from '../src/agent/tools/shell.ts';
 import type { ToolContext } from '../src/agent/tools/types.ts';
 
@@ -138,4 +142,59 @@ describe('引用符の中の区切りでは切らない（帳簿の B-126）', (
       }
     }
   });
+});
+
+/*
+ * 切り方は、殻の読み方を写した物。写し間違えて、殻が外と読む所を中と読むと、頭の語を確かめていない命令が走る。
+ * 本物の殻（/bin/sh と、在れば bash）に同じ命令を渡して、突き合わせる。命令は、使い捨てのフォルダの中で touch するだけ。
+ *   守ること: 殻が touch を走らせた命令は、切った並びの中に、頭の語が touch の物が必ず在る
+ */
+describe('本物の殻の読み方と、切り方を突き合わせる（帳簿の B-126）', { skip: process.platform === 'win32' ? 'sh の無い機械' : false }, () => {
+  /** [命令, 切らずに 1 つの命令と読むはずか] */
+  const cases: Array<[string, boolean]> = [
+    ['echo "a ; touch MARK"', true],
+    ["echo 'a ; touch MARK'", true],
+    ['echo "a | touch MARK" "b & touch MARK" "c && touch MARK"', true],
+    ['echo "a\\" ; touch MARK ; \\""', true],
+    [`echo 'it'"'"'s ; touch MARK'`, true],
+    ['echo \\\\" ; touch MARK ; echo "', true],
+    ['echo $"a ; touch MARK"', true],
+    ['echo ${x:-"} ; touch MARK ; echo "}', true],
+    ['echo "a" ; touch MARK', false],
+    ['echo \\" ; touch MARK ; echo \\"', false],
+    ['echo "\\\\" ; touch MARK ; echo "\\\\"', false],
+    ["echo '\\' ; touch MARK ; echo '\\'", false],
+    [`echo "a'" ; touch MARK ; echo "'"`, false],
+    [`echo 'a"' ; touch MARK ; echo '"'`, false],
+    ['echo "a"\'b\' ; touch MARK', false],
+    ['echo "" ; touch MARK', false],
+    // 注釈・ヒアドキュメント・$'…'・中で走る命令・行の継ぎ足し
+    ['echo a # "\ntouch MARK ; echo ""', false],
+    ['echo "a"# " ; touch MARK ; echo "', false],
+    ['cat <<EOF\n"\nEOF\ntouch MARK ; echo ""', false],
+    ['cat <<echo\necho "\necho\ntouch MARK ; echo ""', false],
+    [`echo $'\\'"' ; touch MARK ; echo "'"`, false],
+    ['echo "$(echo "a ; touch MARK")"', false],
+    ['echo "${x:-"a ; touch MARK"}"', false],
+    ['echo a \\\n; touch MARK', false],
+    ['echo "a\nb ; touch MARK"', false],
+    ['echo "a ; touch MARK', false],
+  ];
+  const shells = ['/bin/sh', 'bash'].filter((sh) => spawnSync(sh, ['-c', 'true']).status === 0);
+
+  for (const sh of shells) {
+    test(`**${sh} が touch を走らせた命令は、切った並びに、頭の語が touch の物が在る**`, async () => {
+      const wrong: string[] = [];
+      for (const [command, whole] of cases) {
+        const dir = await tempDir('aas-chain-');
+        spawnSync(sh, ['-c', command], { cwd: dir, stdio: 'ignore', timeout: 10_000 });
+        const ran = existsSync(join(dir, 'MARK'));
+        const parts = splitChain(command, 'sh');
+        const seen = parts.some((part) => part.split(/\s+/)[0] === 'touch');
+        if (ran && !seen) wrong.push(`走ったのに、切っていない: ${JSON.stringify(command)}`);
+        if (whole && (ran || parts.length !== 1)) wrong.push(`1 つの命令のはず: ${JSON.stringify(command)}（走った: ${ran}、切った数: ${parts.length}）`);
+      }
+      assert.deepEqual(wrong, []);
+    });
+  }
 });
