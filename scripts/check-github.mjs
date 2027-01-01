@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { findAppBrowser } from '../src/core/app-window.ts';
 import { startFakeGithub } from './fake-github.mjs';
+import { GITHUB_TOOLS } from '../src/mcp/tool-sets.ts';
 
 const argv = process.argv.slice(2);
 const opt = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -128,6 +129,9 @@ await new Promise((r) => fakeModel.listen(0, '127.0.0.1', r));
 const modelUrl = `http://127.0.0.1:${fakeModel.address().port}/v1`;
 
 const github = await startFakeGithub({ token: GOOD, leaky: true });
+/** 偽の相手のツールのうち、本体がモデルに渡す分（よく使う組）と、渡さない分。偽の相手は、渡さないツールを 1 つ持っている。 */
+const OFFERED = github.tools.filter((name) => GITHUB_TOOLS.includes(name));
+const HELD = github.tools.filter((name) => !GITHUB_TOOLS.includes(name));
 
 writeFileSync(configFile, `${JSON.stringify({
   providers: [{ id: 'local', kind: 'openai-compatible', baseUrl: modelUrl, locality: 'local', models: ['check-model'] }],
@@ -164,6 +168,8 @@ let envSaved = false;
 let stateDir = '';
 let home = '';
 let configWhileConnected = '';
+/** 正しいトークンで繋いだときに、押した答えに出た文（絞って渡していることを言っているかを、あとで見る）。 */
+let connectedAnswer = '';
 async function shot(name) {
   // 写しは確かめの判定に使わないので、撮れなくても続ける。撮れなかったことと理由は残す（無いまま黙らない）
   if (shots) await page.screenshot({ path: join(shots, name) }).catch((e) => console.log(`  （画面の写し ${name} を撮れませんでした: ${String(e?.message ?? e).split('\n')[0]}）`));
@@ -312,9 +318,10 @@ const CHECKS = [
       const color = await page.locator('#ghNote').getAttribute('class');
       // 繋いである間の設定を写しておく（最後に、名前だけが書いてあって値が無いことを見る。外したあとは項目ごと消える）
       configWhileConnected = readFileSync(configFile, 'utf8');
+      connectedAnswer = got;
       // 答えは、押した札の中にも出て、動かさずに見えている（札の並びの下にだけ出ると、押しても何も起きないように見える）
       const inCard = await answerInCard('GitHub');
-      const ok = got.includes(`GitHub につながりました（ツール ${github.tools.length} 件）`) && reached && tags.includes('繋いであります') && /good/.test(color ?? '')
+      const ok = got.includes(`GitHub につながりました（ツール ${OFFERED.length} 件）`) && reached && tags.includes('繋いであります') && /good/.test(color ?? '')
         && inCard.text.includes('GitHub につながりました') && inCard.seen;
       return { ok, why: `出た: ${got.split('\n')[0]}（札のタグ: ${tags}。札の中の答えが見えている: ${inCard.seen}）` };
     },
@@ -344,6 +351,26 @@ const CHECKS = [
       const ok = made.length === 1 && made[0].name === 'get_issue' && made[0].args.issue_number === 7
         && got.said.includes(github.issue.title) && got.said.includes('日本語にしてください') && !got.said.includes(GOOD);
       return { ok, why: `相手に届いた呼び出し: ${made.map((m) => `${m.name} ${JSON.stringify(m.args)}`).join(',') || '無し'}。題が出た: ${got.said.includes(github.issue.title)}、トークンが出た: ${got.said.includes(GOOD)}` };
+    },
+  },
+  {
+    id: 'github-offers-common-tools-only',
+    what: '相手が持つツールのうち、モデルに渡すのは、よく使う組だけ。渡していない数は、押した答えと、設定の頁の繋がり具合に出る',
+    async run() {
+      // 直前の頼み（issue を読む）で、モデルに配られたツール
+      const toModel = lastOffered.filter((n) => n.startsWith('github__')).map((n) => n.slice('github__'.length));
+      const leaked = toModel.filter((n) => HELD.includes(n));
+      const missing = OFFERED.filter((n) => !toModel.includes(n));
+      const live = (await api('/api/mcp')).servers?.find((s) => s.name === 'github');
+      await openMcp();
+      const row = (await rows()).find((r) => r.startsWith('github ')) ?? '';
+      await shot('github-5b-narrowed.png');
+      await closeSettings();
+      const said = connectedAnswer.includes(`AI に渡すツールは、よく使う ${OFFERED.length} 件に絞っています（ほか ${HELD.length} 件）`)
+        && connectedAnswer.includes('["*"]');
+      const ok = HELD.length > 0 && leaked.length === 0 && missing.length === 0 && live?.tools === OFFERED.length && live?.withheld === HELD.length
+        && said && row.includes(`ツール ${OFFERED.length} 件。ほか ${HELD.length} 件は渡していません`);
+      return { ok, why: `モデルに渡った: ${toModel.join(',') || '無し'}（渡してはいけないのに渡った: ${leaked.join(',') || '無し'}、渡っていない: ${missing.join(',') || '無し'}）。押した答えが言った: ${said}。繋がり具合: ${row || '行が無い'}` };
     },
   },
   {
@@ -388,7 +415,7 @@ const CHECKS = [
       const before = github.calls.length;
       const got = await ask(ASK_REPOS);
       const ok = /つながりませんでした: 401/.test(wrong) && /トークンが違うか、期限が切れています/.test(wrong)
-        && right.includes(`GitHub につながりました（ツール ${github.tools.length} 件）`) && live?.running === true && live?.tools === github.tools.length
+        && right.includes(`GitHub につながりました（ツール ${OFFERED.length} 件）`) && live?.running === true && live?.tools === OFFERED.length
         && github.calls.length === before + 1 && got.said.includes('octo-check/hello');
       return { ok, why: `違うトークン: ${wrong.split('\n')[0]} ／ 正しいトークン: ${right.split('\n')[0]}（動いている: ${live?.running}、ツール ${live?.tools} 件。そのあとの頼みで届いた呼び出し ${github.calls.length - before} 件）` };
     },

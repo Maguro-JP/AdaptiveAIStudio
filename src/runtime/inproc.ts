@@ -1664,9 +1664,11 @@ export class InProcRuntime implements LocalRuntime {
     if (viaAux) this.#auxBegin(held);
     const pool = viaAux ? aux.lanes : held.lanes;
     const window = viaAux ? aux.window : held.window;
+    // 補助の呼び出しが会話の口に回るときは、会話が最後に使った口を避ける（`LanePool.acquire` の `cold`）
+    const cold = !viaAux && isAux(req.headers[AUX_HEADER]);
     let lane: ChatLane | undefined;
     try {
-      lane = await pool.acquire({ signal: gone.signal, priority });
+      lane = await pool.acquire({ signal: gone.signal, priority, cold });
     } finally {
       if (beat) clearInterval(beat);
     }
@@ -2172,6 +2174,8 @@ export class LanePool {
    * `#free` が一度も満ちず、`whenAllIdle` が永久に返らない（切り替えが固まる）。
    */
   #released = 0;
+  /** 会話の続きではない呼び出し（`acquire` の `cold`）に貸している口。返ってきたら、空きの頭に戻す。 */
+  readonly #coldLent = new Set<ChatLane>();
   /** いま動いているぶんが片づくのを待っている人（`target` 回まで返るのを待つ）。 */
   #drainWaiters: Array<{ target: number; resolve: () => void }> = [];
 
@@ -2214,17 +2218,24 @@ export class LanePool {
    * `undefined` を返す（借りない）。
    */
   acquire(
-    { signal, priority = DEFAULT_PRIORITY }: { signal?: AbortSignal; priority?: Priority } = {},
+    { signal, priority = DEFAULT_PRIORITY, cold = false }: { signal?: AbortSignal; priority?: Priority; cold?: boolean } = {},
   ): Promise<ChatLane | undefined> {
     if (this.#closed || signal?.aborted) return Promise.resolve(undefined);
     if (this.#free.length > 0 && this.#allowed(priority)) {
-      return Promise.resolve(this.#lend(this.#free.pop()!, priority));
+      /*
+       * 空きは、最後に返された口が末尾。会話の続きは末尾から借りる（前と同じ口に戻るので、読んだ分をそのまま使える）。
+       * `cold` は、会話の続きではない呼び出し（補助の口に入り切らなかった補助の呼び出し）。頭から借りて、返すときも頭に戻す。
+       * 末尾から貸していたので、会話が最後に使った口を上書きし、会話の次の回は全部を読み直していた
+       */
+      const lane = cold ? this.#free.shift()! : this.#free.pop()!;
+      if (cold) this.#coldLent.add(lane);
+      return Promise.resolve(this.#lend(lane, priority));
     }
     return new Promise<ChatLane | undefined>((resolve) => {
       const waiter: Waiter = {
         rank: priority,
         seq: this.#seq++,
-        give: (lane) => { cleanup(); resolve(lane); },
+        give: (lane) => { cleanup(); if (cold) this.#coldLent.add(lane); resolve(lane); },
         drop: () => { cleanup(); resolve(undefined); },
       };
       const onAbort = (): void => {
@@ -2249,6 +2260,8 @@ export class LanePool {
   release(lane: ChatLane): void {
     const rank = this.#lentTo.get(lane);
     this.#lentTo.delete(lane);
+    // 会話の続きではない呼び出しに貸した口は、空きの頭に戻す（会話が最後に使った口を、末尾に残す）
+    const wasCold = this.#coldLent.delete(lane);
     if (rank !== undefined && rank >= OPPORTUNISTIC) this.#lowHeld -= 1;
     // **一本返るたびに数える。**待っている切り替えは、この数で「片づいた」を見る。
     this.#released += 1;
@@ -2263,7 +2276,7 @@ export class LanePool {
       next!.give(this.#lend(lane, next!.rank));
       return;
     }
-    this.#free.push(lane);
+    if (wasCold) this.#free.unshift(lane); else this.#free.push(lane);
   }
 
   /**

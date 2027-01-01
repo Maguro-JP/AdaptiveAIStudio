@@ -19,6 +19,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { findOnPath } from '../core/which.ts';
 import { StringDecoder } from 'node:string_decoder';
 import { envForChild } from '../core/env.ts';
+import { defaultToolsFor, pickTools } from './tool-sets.ts';
 
 /**
  * 溜めてよい上限。
@@ -64,6 +65,11 @@ export interface McpServerSpec {
   envFrom?: Record<string, string>;
   /** 立ち上がりを待つ上限。既定10秒 */
   startupTimeoutMs?: number;
+  /**
+   * 配るツールの名前。書かなければ、相手ごとの既定の組（`defaultToolsFor`。GitHub は開発に使う組）で、既定も無ければ全部。
+   * `["*"]` と書けば全部を配る。
+   */
+  tools?: string[];
 }
 
 export interface McpToolSpec {
@@ -199,6 +205,8 @@ export class McpClient {
   #seq = 0;
   readonly #pending = new Map<number, Pending>();
   #tools: McpToolSpec[] = [];
+  /** 相手は持っているが、配っていないツールの名前（`tools` の組で外れたもの）。 */
+  #withheld: string[] = [];
   #serverVersion?: string;
   /** 立ち上げに失敗した理由。使う側が「なぜ無いのか」を言えるように残す。 */
   #failure?: string;
@@ -223,6 +231,17 @@ export class McpClient {
   }
 
   get tools(): readonly McpToolSpec[] { return this.#tools; }
+  get withheld(): readonly string[] { return this.#withheld; }
+  /** 相手が出した一覧から、配る組だけを残す。 */
+  #offer(listed: McpToolSpec[]): void {
+    const own = Array.isArray(this.#spec.tools) ? this.#spec.tools : undefined;
+    const picked = pickTools(listed, own ?? defaultToolsFor(this.name));
+    // 既定の組が 1 件も当たらない相手（ツールの名前を変えた新しい版）では、全部を配る。絞った結果が空で「繋がったのに使えない」にしない。
+    // 利用者が設定に書いた組は、当たらなくても広げない（書いた人の言い分のまま。繋がり具合で、当たらなかったと言う）
+    const fallBack = own === undefined && picked.offered.length === 0 && listed.length > 0;
+    this.#tools = fallBack ? listed : picked.offered;
+    this.#withheld = fallBack ? [] : picked.withheld;
+  }
   get failure(): string | undefined { return this.#failure === undefined ? undefined : this.#hide(this.#failure); }
 
   /** 渡した API キーを伏せる（`hideSpecSecrets`）。 */
@@ -323,7 +342,7 @@ export class McpClient {
 
       this.#notify('notifications/initialized', {});
 
-      this.#tools = await this.#listTools(timeout);
+      this.#offer(await this.#listTools(timeout));
       return true;
     } catch (e) {
       // 立ち上げている間に止めて立ち上げ直されていたら、今の相手には触らない（止めて、失敗を上書きすると、立ち上げ直した方まで落ちる）
@@ -495,7 +514,7 @@ export class McpClient {
       }, timeout) as { protocolVersion?: string };
       this.#serverVersion = init?.protocolVersion;
       this.#notify('notifications/initialized', {});
-      this.#tools = await this.#listTools(timeout);
+      this.#offer(await this.#listTools(timeout));
       return true;
     } catch (e) {
       this.#failure = (e as Error).message;

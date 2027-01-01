@@ -12,6 +12,7 @@
  * 持っていても、ぶつからないようにするため。
  */
 import { createHash } from 'node:crypto';
+import { slimJson } from './slim.ts';
 import { type Tool, ok, fail } from '../agent/tools/types.ts';
 import { inspectInbound, inspectOutbound, describeVerdict, frameOutside } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
@@ -92,7 +93,10 @@ export function wrapTool(
       });
       if (!approved) return fail(`${client.name}/${spec.name} は許可されませんでした。`);
 
-      const r = await client.call(spec.name, args, opts.timeoutMs, ctx.signal);
+      const got = await client.call(spec.name, args, opts.timeoutMs, ctx.signal);
+      // JSON の返りは、ほかの口の住所・空の値・字下げを落としてから扱う（`slimJson`）。判じるのも、切るのも、渡すのも、詰めたあとの文
+      // （詰める前の文を判じて、詰めた文を渡す、にしない。見せる分と渡す分を同じにする）
+      const r = { ...got, text: slimJson(got.text) };
 
       /*
        * 返ってきたものは、外から入ってきたもの。検問所を通す。
@@ -220,7 +224,13 @@ export function describeServers(clients: readonly McpClient[]): string {
       const stopped = blocked.length > 0
         ? `  ⚠ 説明が検問所で止まったので配っていないツール ${blocked.length} 件: ${blocked.slice(0, 5).map((b) => `${b.name}（${b.why}）`).join(', ')}`
         : '';
-      lines.push(`  ✓ ${c.name}  ツール ${c.tools.length - blocked.length} 件${missing}${stopped}`);
+      // 既定の組・設定の `tools` で外した数も言う（相手が何十件も持っているのに、数が少なく出ることを、黙って起こさない）
+      const held = c.withheld?.length ?? 0;
+      const narrowed = held === 0 ? ''
+        : c.tools.length === 0
+          ? `  ⚠ tools に書いた名前が、相手にありません（相手のツールは ${held} 件）`
+          : `（ほか ${held} 件は配っていません。全部を配るには、設定の mcp.servers.${c.name}.tools に ["*"] と書きます）`;
+      lines.push(`  ✓ ${c.name}  ツール ${c.tools.length - blocked.length} 件${narrowed}${missing}${stopped}`);
     } else {
       lines.push(`  ✗ ${c.name}  ${c.failure ?? '立ち上がっていません'}`);
     }

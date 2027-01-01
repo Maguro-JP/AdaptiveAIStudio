@@ -123,6 +123,8 @@ export interface McpConfig {
     /** 付ける見出し。**値ではなく名前で書く。** */
     headersFrom?: Record<string, string>;
     startupTimeoutMs?: number;
+    /** 配るツールの名前。書かなければ、相手ごとの既定の組（GitHub は開発に使う組）。`["*"]` は全部。 */
+    tools?: string[];
     /** false にすると、設定を消さずに切っておける。 */
     enabled?: boolean;
   }>;

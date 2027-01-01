@@ -90,8 +90,11 @@ export async function connectService(id: string, opts: ConnectOptions = {}): Pro
     const path = await saveMcpServer(entry.id, spec as Parameters<typeof saveMcpServer>[1],
       opts.onlyIfAbsent ? { onlyIfAbsent: (e) => { already = e; } } : {});
     if (already) return { ok: true, id: entry.id, path, already, missing: [], notes: [] };
+    // 返すのは、保存した形（手で足した項目を引き継いだもの）。札から組んだ形だけを返していたので、設定に書いた `tools` や
+    // `startupTimeoutMs` が、押した直後の確かめと、その場の繋ぎには効かず、立ち上げ直すまで、設定と食い違っていた
+    const saved = await savedMcpServer(entry.id);
     return {
-      ok: true, id: entry.id, path, spec: spec as McpServerSpec,
+      ok: true, id: entry.id, path, spec: { ...saved, ...spec } as McpServerSpec,
       missing: missingSecrets(entry).map((m) => ({ env: m.env, about: m.about, ...(m.where ? { where: m.where } : {}) })),
       notes: [
         ...notesFor(entry, prefer, launch),
@@ -146,6 +149,14 @@ export interface ConnectTest {
   failure?: string;
   /** 次の手。理由から分かるときだけ。 */
   hint?: string;
+  /** 既定の組・設定の `tools` で絞って、配らなかったツールの数（あるときだけ）。 */
+  withheld?: number;
+}
+
+/** 繋がったときの答え。配る数と、絞って配らなかった数を入れる（相手が何十件も持っているのに、数が少なく出る訳を、押した答えで言うため）。 */
+export function connectedTest(client: Pick<McpClient, 'tools' | 'withheld'>, remote: boolean): ConnectTest {
+  const held = client.withheld.length;
+  return { ok: true, tools: deliverableCount(client), remote, ...(held > 0 ? { withheld: held } : {}) };
 }
 
 /**
@@ -158,6 +169,11 @@ export interface ConnectTest {
 export function connectHint(failure: string, spec: Pick<McpServerSpec, 'url' | 'command'>): string | undefined {
   let host = '繋ぎ先';
   try { if (spec.url) host = new URL(spec.url).host; } catch { /* 読めない綴りは、名前を出さない */ }
+  // GitHub の遠くの相手は、トークンの形でない値（貼り付けで欠けた・別の値）には、401 でなく 400 を返す（2027-01-02 に本物で見た）
+  if (/^400\b/.test(failure) && /Authorization header is badly formatted/i.test(failure)) {
+    return '入れた値が、トークンの形ではありません（貼り付けで欠けた・前後に余分な字が入った・別の値を入れた）。'
+      + 'トークンを作り直して上の欄に入れ、「繋ぎ直す」を押してください。';
+  }
   if (/^401\b/.test(failure)) {
     return 'トークンが違うか、期限が切れています。作り直して上の欄に入れ、「繋ぎ直す」を押してください。';
   }
@@ -193,7 +209,7 @@ export async function probeService(id: string, spec: McpServerSpec): Promise<Con
       thrown = hideSpecSecrets(`立ち上げの途中で落ちました: ${e instanceof Error ? e.message : String(e)}`, spec);
       return false;
     });
-    if (up) return { ok: true, tools: deliverableCount(client), remote };
+    if (up) return connectedTest(client, remote);
     const failure = client.failure ?? thrown ?? '理由は不明';
     const hint = connectHint(failure, spec);
     return { ok: false, remote, failure, ...(hint ? { hint } : {}) };

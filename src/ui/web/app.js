@@ -1015,7 +1015,7 @@ async function loadMcp() {
     const v = document.createElement('span');
     const state = !s.enabled ? '切ってあります'
       : !s.canRun ? `その命令がありません: ${s.command.split(' ')[0]}`
-      : s.running ? `つながっています（ツール ${s.tools} 件）`
+      : s.running ? `つながっています（ツール ${s.tools} 件${s.withheld > 0 ? `。ほか ${s.withheld} 件は渡していません` : ''}）`
       : s.tried ? `つながりませんでした: ${s.failure ?? '理由は不明'}${s.hint ? `（${s.hint}）` : ''}`
       : '次の依頼のときに立ち上がります';
     const secrets = (s.secrets ?? []).map((x) => `${x.name}: ${x.set ? 'あり' : 'まだ'}`).join(' / ');
@@ -1052,6 +1052,10 @@ function connectAnswer(name, body) {
     lines.push(body.test.remote
       ? `${name} につながりました（ツール ${body.test.tools} 件）。次の依頼から使えます。`
       : `${name} のツールを起こせました（${body.test.tools} 件）。トークンが通るかは、最初に使うときに分かります。`);
+    // 絞って渡しているときは、そう言う（相手は何十件も持っているのに、数が少なく出る訳を、押した答えで分かるようにする）
+    if (body.test.withheld > 0) {
+      lines.push(`AI に渡すツールは、よく使う ${body.test.tools} 件に絞っています（ほか ${body.test.withheld} 件）。全部を渡すには、設定の mcp.servers の tools に ["*"] と書きます。`);
+    }
   } else if (body.test) {
     lines.push(`${name} につながりませんでした: ${body.test.failure ?? '理由は不明'}`);
     if (body.test.hint) lines.push(body.test.hint);
