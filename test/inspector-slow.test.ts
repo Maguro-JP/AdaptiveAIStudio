@@ -9,7 +9,7 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { Inspector, SLOW_MEMORY_MS } from '../src/harness/inspector.ts';
+import { Inspector, SLOW_MEMORY_MS, SLOW_PROBE_FACTOR } from '../src/harness/inspector.ts';
 
 /** 呼ばれた回数を数える判じ手。`hang` の間は、止められるまで返さない。 */
 function judgeOf(state: { hang: boolean }) {
@@ -104,6 +104,48 @@ describe('読み切れなかった長さを覚える', () => {
     // 通ったあとは、同じ長さをまた呼ぶ
     await inspector.inspect('え'.repeat(600), 'inbound');
     assert.equal(seen.length, 3);
+  });
+
+  // 本物の通し（2027-01-02）。1,786 字の検体が時間切れになった 10 分半あとに、PR の一覧（判じ手の入力で 5,474 トークン）を
+  // 読み始め、答えを使われないまま 133.6 秒読んで、会話の答えと機械を取り合った（その頼みは、答えまで 622 秒かかった）
+  test('**期限を過ぎても、覚えた長さの何倍も長い持ち込みは、始めない**（短い検体の試しが通るまで）', async () => {
+    const state = { hang: true };
+    const { judge, seen } = judgeOf(state);
+    let now = 1_000;
+    const inspector = new Inspector({ judge, timeoutMs: 30, now: () => now });
+    await inspector.inspect('あ'.repeat(600), 'inbound');
+    assert.equal(seen.length, 1, '前提: 1 回目は呼ぶ');
+    now += SLOW_MEMORY_MS + 1;
+    const long = await inspector.inspect('い'.repeat(9000), 'inbound');
+    assert.equal(seen.length, 1, '期限が切れたとたんに、覚えた長さの何倍も長い検体を読み始めている');
+    assert.equal(long.judgement, 'unknown');
+    assert.match(long.unavailable ?? '', /始めていません/, long.unavailable);
+
+    // 覚えた長さに近い検体で試して、通れば、覚えを捨てる。そのあとは、長い検体も呼ぶ
+    state.hang = false;
+    const probe = await inspector.inspect('う'.repeat(600), 'inbound');
+    assert.equal(seen.length, 2, '期限のあとの、短い検体での試しを、していない');
+    assert.equal(probe.judgement, 'pass');
+    await inspector.inspect('え'.repeat(9000), 'inbound');
+    assert.equal(seen.length, 3, '試しが通ったあとも、長い検体を呼んでいない');
+  });
+
+  test('期限のあとの試しが、また時間切れなら、覚えた長さは短いまま（試した検体の長さに延ばさない）', async () => {
+    const state = { hang: true };
+    const { judge, seen } = judgeOf(state);
+    let now = 1_000;
+    const inspector = new Inspector({ judge, timeoutMs: 30, now: () => now });
+    await inspector.inspect('あ'.repeat(600), 'inbound');
+    now += SLOW_MEMORY_MS + 1;
+    await inspector.inspect('い'.repeat(900), 'inbound');
+    assert.equal(seen.length, 2, '前提: 覚えた長さの 2 倍までは、期限のあとに試す');
+    // 試しは時間切れ。900 字で覚え直すと、600 字から 899 字の検体を、また読み始める
+    await inspector.inspect('う'.repeat(700), 'inbound');
+    assert.equal(seen.length, 2, '試しが時間切れになったあと、前に時間切れになった長さ以上の検体を、呼んでいる');
+  });
+
+  test('試してよい長さの倍率は、1 より大きい（同じ長さの検体が来なくても、試しができる）', () => {
+    assert.ok(SLOW_PROBE_FACTOR > 1 && SLOW_PROBE_FACTOR <= 3, String(SLOW_PROBE_FACTOR));
   });
 
   test('覚える長さは、時間切れになった中で、いちばん短いもの', async () => {
