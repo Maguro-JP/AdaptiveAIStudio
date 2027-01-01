@@ -13,6 +13,7 @@ import type { ChatOrchestrator, ChatEvent } from '../core/orchestrator.ts';
 import type { Tool, ToolContext, ApprovalRequest, ApprovalAnswer, RequestScope } from './tools/types.ts';
 import { ToolTextFilter } from './tool-text.ts';
 import { DoneMark, DONE_MARK } from './done.ts';
+import { finishProblem, type DoneCall, type FinishProblem } from './finish-check.ts';
 import { ANNOUNCE_NUDGE, CODE_CUTOFF_NUDGE, EMPTY_CUTOFF_NUDGE, UNWRITTEN_CLAIM_NUDGE, announcesAction, asksToChange, claimsVerified, claimsWritten, expandShortUtterance, giveUpNudge, givesUp, RUN_TOOLS, UNBACKED_CLAIM_NUDGE } from './work-style.ts';
 import { isWriteTool, mayChangeFiles } from './tools/write-kind.ts';
 import { fitToWindow, historyBudget, estimateTokens, trimSchemas, TOOL_SHARE, type Count } from './window.ts';
@@ -102,6 +103,15 @@ export interface AgentOptions {
   wrote?(relPath: string, diff: string, created: boolean): void;
   /** 依頼ごとの入れ物（会話ごとの規則の履歴・依頼文・協議）。ツールへそのまま渡す。 */
   request?: RequestScope;
+  /**
+   * 終わりの合図を受け取る前に、頼みと作業場を照らして、残っている物を返す回数の上限（src/agent/finish-check.ts）。既定 3 回。
+   * 0 にすると照らさない。作業の頼み（expectsWork）で、ツールを使ったあとの合図にだけ働く。
+   */
+  finishChecks?: number;
+  /** 呼ぶ側が、終わったあとに自分で試験を回すか。回すなら、「書いたあと 1 回も動かしていない」は見ない（同じ確かめを 2 回させない）。 */
+  verifiesItself?: boolean;
+  /** 利用者が打った頼みの文。渡さなければ、履歴の最後の頼みから読む（思い出した覚えを足した分は除く）。 */
+  askText?: string;
 }
 
 export class Agent {
@@ -147,6 +157,13 @@ export class Agent {
     // 書いていないのに「作成しました」と答えたのを押し戻したか（一度だけ。押し戻しても書かなければ、済んだとは言わない）
     let unwrittenNudged = false;
     let giveUpNudged = false;
+    // 終わりの合図の前に、頼みと作業場を照らして返した回数と、返した指摘（同じ指摘は 2 回返さない）
+    const maxFinishChecks = this.#opts.finishChecks ?? 3;
+    let finishChecks = 0;
+    const finishSeen = new Set<string>();
+    /** この頼みで実行した呼び出し（終わりの合図の前に、触ったファイルと、書いたあとに動かしたかを見る）。 */
+    const doneCalls: DoneCall[] = [];
+    const canRun = [...RUN_TOOLS].some((name) => this.#tools.has(name));
     // 「直します」と言っただけでツールを呼ばずに返したのを押し戻したか（一度だけ）
     let announceNudged = false;
     /*
@@ -168,6 +185,20 @@ export class Agent {
     const nowAsked = asked.length > 0 ? String(asked[asked.length - 1]!.content) : '';
     const wantsChange = asksToChange(nowAsked) || (reading !== undefined && asksToChange(String(asked[asked.length - 2]!.content)));
     const pushToWrite = Boolean(this.#opts.expectsWork) && wantsChange && [...this.#tools.keys()].some((name) => isWriteTool(name));
+    /** 頼みと作業場を照らして、残っている物（src/agent/finish-check.ts）。ツールを使った作業の頼みでだけ見る。 */
+    const leftToFinish = async (declared: boolean): Promise<FinishProblem | undefined> => {
+      if (!usedTools || !this.#opts.expectsWork || maxFinishChecks <= 0) return undefined;
+      return finishProblem({
+        root: this.#opts.root,
+        ask: this.#opts.askText ?? nowAsked.split('\n\n---\n')[0]!,
+        calls: doneCalls,
+        wantsChange: pushToWrite,
+        changed: wroteOk,
+        selfCheck: !this.#opts.verifiesItself && canRun,
+        declared,
+        signal,
+      });
+    };
     /*
      * **狭いコンテキストウィンドウでは、ツールの説明を一文に削る。**説明だけで 1400 トークン
      * あり、4k のコンテキストウィンドウでは 34% を占める。決まりと学びを足すと、
@@ -446,6 +477,28 @@ export class Agent {
           // 押し戻しても書かないまま「作成しました」と言い続けたなら、合図が在っても済んだとは言わない
           const unwritten = unwrittenNudged && !wroteOk && claimsWritten(text);
           const stalled = unwritten || (!declaredDone && (usedTools || pushedForCode));
+          /*
+           * 終わりの合図を、語だけで受け取らない。ツールを使った作業の頼みでは、頼みと作業場の今の姿を照らし、
+           * 機械で確かめられる残り（壊れた構文、変わっていないファイル、残った古い名前、触っていないファイル、動かしていないコード）が
+           * 在れば、どこの何が残っているかを返して続けさせる（src/agent/finish-check.ts）
+           */
+          if (!stalled && declaredDone) {
+            const problem = await leftToFinish(true);
+            if (signal.aborted) { yield { type: 'finished', reason: 'aborted' }; return; }
+            if (problem && finishChecks < maxFinishChecks && !finishSeen.has(problem.key)) {
+              finishSeen.add(problem.key);
+              finishChecks += 1;
+              yield { type: 'nudged', left: maxFinishChecks - finishChecks };
+              history.push({ role: 'user', nudge: true, content: problem.text });
+              continue;
+            }
+            // 返しても残った。壊れた構文は、済んだとは言わない。ほかは、残っていると添えて受け取る
+            if (problem?.hard) {
+              yield { type: 'finished', reason: 'noProgress', detail: `${DONE_MARK} は出ましたが、${problem.summary}。` };
+              return;
+            }
+            if (problem) yield { type: 'notice', text: `確かめ残し: ${problem.summary}` };
+          }
           yield {
             type: 'finished',
             reason: stalled ? 'noProgress' : 'completed',
@@ -463,6 +516,20 @@ export class Agent {
               : {}),
           };
           return;
+        }
+        /*
+         * 合図が無いまま手を止めた。残っている物が機械で分かるなら、「合図がありません」ではなく、どこの何が残っているかを返す
+         * （物差しの 4B は、書いたあと「作成しました」で止まり、合図を求められても、同じコードを本文に書き直した）
+         */
+        const left = await leftToFinish(false);
+        if (signal.aborted) { yield { type: 'finished', reason: 'aborted' }; return; }
+        if (left && finishChecks < maxFinishChecks && !finishSeen.has(left.key)) {
+          finishSeen.add(left.key);
+          finishChecks += 1;
+          nudges += 1;
+          yield { type: 'nudged', left: maxNudges - nudges };
+          history.push({ role: 'user', nudge: true, content: left.text });
+          continue;
         }
         nudges += 1;
         yield { type: 'nudged', left: maxNudges - nudges };
@@ -551,6 +618,7 @@ export class Agent {
         answered.add(call.id);
         if (!isError && RUN_TOOLS.has(call.name)) ranOk = true;
         if (!isError && mayChangeFiles(call.name)) wroteOk = true;
+        doneCalls.push({ name: call.name, args: call.args, ok: !isError });
         yield { type: 'toolEnd', call, result, isError };
       }
       } finally {

@@ -2148,7 +2148,7 @@ export class Session {
         }
       }.bind(this);
 
-      yield* run(await this.#agent({ chat, conv, deniedCommands }));
+      yield* run(await this.#agent({ chat, conv, deniedCommands, ask: opts.said ?? instruction, verifies: Boolean(command) }));
 
       /*
        * 実測を溜める。次回以降の自動選択がこれで変わる。
@@ -2190,7 +2190,7 @@ export class Session {
           // 差し戻しはハーネスが足したもので、人の依頼ではない（コンテキストウィンドウに収めるとき、今の依頼として守らせない）
           // 確かめが通らなかった差し戻しには、その合図を付ける（大きいモデルに回すかを、送り口がこれで決める）
           conv.history.push({ role: 'user', content: feedback, nudge: true, verifyFailed: true });
-          for await (const ev of (await this.#agent({ chat, conv, deniedCommands })).run(conv.history, sig)) {
+          for await (const ev of (await this.#agent({ chat, conv, deniedCommands, ask: opts.said ?? instruction, verifies: true })).run(conv.history, sig)) {
             if (ev.type === 'thinking') events.push({ type: 'text', delta: ev.delta });
             // 大きいモデルに回した・回さなかった、を画面に出す
             else if (ev.type === 'fallback') events.push({ type: 'fallback', from: ev.from, to: ev.to, reason: ev.reason });
@@ -2561,7 +2561,7 @@ export class Session {
   }
 
   /** 一人で全部やる作業者。気質も権限も既定のもの。 */
-  async #agent(opts: { chat?: boolean; conv?: Conversation; deniedCommands?: Set<string> } = {}): Promise<Agent> {
+  async #agent(opts: { chat?: boolean; conv?: Conversation; deniedCommands?: Set<string>; ask?: string; verifies?: boolean } = {}): Promise<Agent> {
     const counter = await this.#count();
     const conv = opts.conv ?? this.#conv;
     return new Agent(this.orchestrator, {
@@ -2572,6 +2572,9 @@ export class Session {
       // 作業の頼みは、ツールを使わずに止まっても済んだことにしない（コードを文で返して終わっていた）
       expectsWork: !opts.chat,
       ...(opts.deniedCommands ? { deniedCommands: opts.deniedCommands } : {}),
+      // 終わりの合図の前に、頼みと作業場を照らす（src/agent/finish-check.ts）。頼みは利用者が打った分で読み、本体が試験を回す回は、動かしたかを見ない
+      ...(opts.ask !== undefined ? { askText: opts.ask } : {}),
+      ...(opts.verifies ? { verifiesItself: true } : {}),
       root: this.root,
       maxTurns: this.config.agent?.maxTurns ?? 40,
       temperature: this.config.temperature,
