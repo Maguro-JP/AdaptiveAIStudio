@@ -1,7 +1,7 @@
 /**
  * 終わりの合図を受け取る前に、頼みと、作業場の今の姿を照らす（src/agent/finish-check.ts）。
  *
- * 小さいモデルは、終わっていないのに終わりの合図を出す。合図の語だけで「終わった」と読むと、JSON を壊したままの回、
+ * 小さいモデルは、終わっていないのに終わりの合図を出す。合図の語だけで「終わった」と読むと、JSON が壊れたままの回、
  * 2 つ直す頼みの 1 つだけ直した回、古い名前を残した回、動かさずに動きの違うコードを書いた回を、完了と出す。
  * ここは、機械で確かめられる残りを見つけたら、どこの何が残っているかをモデルに返して続けさせることを確かめる。
  */
@@ -21,6 +21,7 @@ import { createRunCommandTool } from '../src/agent/tools/shell.ts';
 import type { Tool } from '../src/agent/tools/types.ts';
 import { DONE_MARK } from '../src/agent/done.ts';
 import { exampleIn, finishProblem, namedFiles, renameIn, type DoneCall, type FinishInput } from '../src/agent/finish-check.ts';
+import { DEFAULT_SYSTEM } from '../src/core/session.ts';
 
 const never = new AbortController().signal;
 const wrote = (path: string): DoneCall => ({ name: 'write_file', args: { path, content: '' }, ok: true });
@@ -219,7 +220,7 @@ async function run(ask: string, files: Record<string, string>, script: Step[], m
 const done: Step = { text: `${DONE_MARK}\n` };
 
 describe('回しの中で、終わりの合図を語だけで受け取らない', () => {
-  test('JSON を壊したまま合図を出したら、どのファイルかを返し、直したあとの合図で完了にする', async () => {
+  test('JSON が壊れたまま合図を出したら、どのファイルかを返し、直したあとの合図で完了にする', async () => {
     const r = await run('settings.json に "retries": 3 を足してください', { 'settings.json': '{ "timeout": 10 }\n' }, [
       { tool: 'read_file', args: { path: 'settings.json' } },
       { tool: 'write_file', args: { path: 'settings.json', content: '{ "timeout": 10, "retries": 3, }\n' } },
@@ -341,5 +342,15 @@ describe('回しの中で、終わりの合図を語だけで受け取らない'
       assert.equal(r.asked.length, 1);
       assert.equal(r.finished?.type === 'finished' && r.finished.reason, 'completed');
     } finally { await r.close(); }
+  });
+});
+
+describe('一人で作業するときの system の文', () => {
+  // 回しは、終わりの合図が無いと押し戻す。system の文が「報告する」としか言っていなかったので、ツールを使った頼みは、
+  // 出来ていても毎回押し戻されていた（物差しの 4B は、押し戻されるたびに、同じコードを本文に書き直した）
+  test('終わりの合図を、最初から教える（合図はファイルではないことも）', () => {
+    assert.ok(DEFAULT_SYSTEM.includes(`${DONE_MARK} だけの行`), '終わりの合図を教えていない');
+    assert.match(DEFAULT_SYSTEM, /ファイルではない/);
+    assert.match(DEFAULT_SYSTEM, /まだ途中なら書かない/);
   });
 });
