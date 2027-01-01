@@ -118,3 +118,41 @@ describe('詰めた物を、判じ手にもモデルにも渡す', () => {
     assert.ok(judged[0]!.includes(slimJson(raw)));
   });
 });
+
+describe('返りの長さを、文脈の大きさに合わせる', () => {
+  const long = 'あ'.repeat(40_000);
+  const clientOf = (text: string): McpClient => ({
+    name: 'github-local', running: true, tools: [], failure: undefined,
+    async call() { return { text, isError: false }; },
+  } as unknown as McpClient);
+  const ctxOf = (extra: Partial<ToolContext>): ToolContext =>
+    ({ root: '.', signal: new AbortController().signal, approve: async () => true, ...extra } as unknown as ToolContext);
+
+  test('**文脈の大きさが渡っていれば、返りは、その取り分に入る長さまで**（組み込みのツールと同じ決め方）', async () => {
+    const judged: string[] = [];
+    const inspector = new Inspector({ judge: async (req) => { judged.push(req.user); return 'PASS'; } });
+    const tool = wrapTool(clientOf(long), { name: 'list_issues' }, { inspector });
+    // 履歴の取り分 4,000 トークンの半分（2,000）が、結果 1 つの上限。「あ」は 1 字 1 トークンと見積もる
+    const got = await tool.run({}, ctxOf({ contextTokens: 8192, historyTokens: 4000 }));
+    const body = got.content.match(/あ+/)?.[0] ?? '';
+    assert.ok(body.length > 1000 && body.length <= 2000, `渡した長さ: ${body.length} 字`);
+    assert.match(got.content, /以降 \d+ 字は長いので省きました/);
+    assert.match(got.content, /絞る引数/, '絞って呼び直せることを、言っていない');
+    // 判じ手が見るのも、渡す分だけ（渡さない分まで読ませない）
+    assert.equal(judged.length, 1);
+    assert.ok((judged[0]!.match(/あ+/)?.[0] ?? '').length <= 2000, '判じ手に、渡さない分まで見せている');
+  });
+
+  test('文脈の大きさが渡っていなければ、今までどおりの上限（対）', async () => {
+    const tool = wrapTool(clientOf(long), { name: 'list_issues' });
+    const got = await tool.run({}, ctxOf({}));
+    assert.equal((got.content.match(/あ+/)?.[0] ?? '').length, 40_000);
+  });
+
+  test('取り分に入る返りは、切らない（対）', async () => {
+    const tool = wrapTool(clientOf('あ'.repeat(1500)), { name: 'get_issue' });
+    const got = await tool.run({}, ctxOf({ contextTokens: 8192, historyTokens: 4000 }));
+    assert.equal((got.content.match(/あ+/)?.[0] ?? '').length, 1500);
+    assert.ok(!got.content.includes('省きました'));
+  });
+});

@@ -17,6 +17,7 @@ import { type Tool, ok, fail } from '../agent/tools/types.ts';
 import { inspectInbound, inspectOutbound, describeVerdict, frameOutside } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
 import { EXTERNAL_SEPARATOR } from '../agent/tools/write-kind.ts';
+import { toolOutputBudget, cutToTokens } from '../agent/window.ts';
 import type { McpClient } from './client.ts';
 
 /**
@@ -107,12 +108,17 @@ export function wrapTool(
        * 同じ文字列が、成功として返ってきたときは止まる——という食い違いだった。
        */
       // 渡すのは、判じ手が隙間なく見られる長さまで（見せる分と渡す分を同じにする。fetch_url と同じ）
-      const keep = opts.inspector ? Math.min(MCP_RESULT_MAX, opts.inspector.capacity) : MCP_RESULT_MAX;
+      const cap = opts.inspector ? Math.min(MCP_RESULT_MAX, opts.inspector.capacity) : MCP_RESULT_MAX;
+      // 文脈の大きさが分かっていれば、その取り分に入る長さまで（組み込みのツールと同じ決め方）。一覧の返り 1 つ（open の issue の一覧で
+      // 4 万字）が、会話の取り分を超え、手元の小さいモデルは、読むだけで何分も使っていた
+      const room = ctx.contextTokens ? toolOutputBudget(ctx.contextTokens, undefined, ctx.historyTokens) : undefined;
+      const kept = room === undefined ? r.text.slice(0, cap) : cutToTokens(r.text.slice(0, cap), room, ctx.count);
+      const byRoom = kept.length < Math.min(cap, r.text.length);
       let verdict = inspectInbound(r.text);
       if (verdict.passed && opts.inspector) {
         verdict = combine(
           verdict,
-          await opts.inspector.inspect(r.text.slice(0, keep), 'inbound', ctx.signal),
+          await opts.inspector.inspect(kept, 'inbound', ctx.signal),
           'inbound',
         );
       }
@@ -124,8 +130,8 @@ export function wrapTool(
         return fail(`${client.name}/${spec.name}\n${describeVerdict(verdict, 'inbound')}`);
       }
       // 長さで切る（切らずに渡していたので、大きな返りが全文のまま履歴と会話の保存に入った。fetch_url と同じ扱い）。失敗の文も切る
-      const cut = r.text.length > keep
-        ? `${r.text.slice(0, keep)}\n…（以降 ${r.text.length - keep} 字は長いので省きました）`
+      const cut = r.text.length > kept.length
+        ? `${kept}\n…（以降 ${r.text.length - kept.length} 字は長いので省きました${byRoom ? '。件数や範囲を絞る引数を付けて呼び直すと、全部を読めます' : ''}）`
         : r.text;
       // 外のツールの返りも囲んで渡す（fetch_url と同じ。中の指示に従わせない）
       const text = cut ? frameOutside(`外のツール ${client.name}/${spec.name}`, cut) : cut;
