@@ -706,3 +706,129 @@ describe('読んだあとにコードを本文に書いて止まったら、フ�
     } finally { await r.close(); }
   });
 });
+
+/*
+ * 物差し（check-code）の Qwen3.5-4B は、ファイルを読んだあと、同じ read_file をもう 1 回、さらにもう 1 回と呼び、
+ * 「同じ操作を3回繰り返しました」で止まって、1 字も書かずに終えた（code-read-and-add。code-fix-median も、同じ読み直しのまま時間が切れた）。
+ * 止める前に 1 回、2 回目の結果に続けて、同じ呼び出しを繰り返さずに次の手へ進むよう知らせる。
+ */
+describe('同じ呼び出しを 2 回続けたら、結果に続けて、次の手へ進むよう知らせる', () => {
+  const NOTE = '同じ呼び出しを 2 回続けました';
+
+  test('**同じ read_file の 2 回目の結果に、読み直さずに書くよう添え、その先で書ける**', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      const noted = r.asked.filter((a) => a.includes(NOTE));
+      assert.equal(noted.length, 1, '2 回目の結果に添えていない');
+      assert.ok(noted[0]!.includes('もとの中身'), '読んだ中身を落としている');
+      assert.ok(noted[0]!.includes('まだファイルを変えていません') && noted[0]!.includes('write_file'), '書くツールで書くよう言っていない');
+      assert.ok(!noted[0]!.includes('edit_file'), '渡していないツールの名前を言っている');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'completed');
+    } finally { await r.close(); }
+  });
+
+  test('1 回目の結果と、引数の違う読み直しには添えない（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { tool: 'read_file', args: { path: 'a.txt', offset: 1, limit: 5 } },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      assert.ok(!r.asked.some((a) => a.includes(NOTE)), '同じでない呼び出しに添えている');
+    } finally { await r.close(); }
+  });
+
+  test('知らせても 3 回目が同じなら、今までどおり止める（完了にしない）', async () => {
+    const r = await run([{ tool: 'read_file', args: { path: 'a.txt' } }], undefined, true);
+    try {
+      const last = r.events.at(-1);
+      assert.equal(last?.type, 'finished');
+      assert.equal(last.reason, 'noProgress');
+      assert.equal(r.asked.filter((a) => a.includes(NOTE)).length, 1);
+    } finally { await r.close(); }
+  });
+
+  test('読むだけの頼みでは、書くようには言わず、済んでいれば合図を書くよう言う（対）', async () => {
+    const r = await run([
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { tool: 'read_file', args: { path: 'a.txt' } },
+      { text: `a.txt には「もとの中身」と書いてあります。\n${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt に何が書いてあるか教えて');
+    try {
+      const noted = r.asked.filter((a) => a.includes(NOTE));
+      assert.equal(noted.length, 1);
+      assert.ok(!noted[0]!.includes('まだファイルを変えていません'), '読むだけの頼みで、書けと言っている');
+      assert.ok(noted[0]!.includes(`${DONE_MARK} だけの行`), '終え方を言っていない');
+    } finally { await r.close(); }
+  });
+
+  test('書いたあとに同じ書き込みを繰り返したら、書けとは言わず、済んでいれば合図を書くよう言う', async () => {
+    const r = await run([
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { tool: 'write_file', args: { path: 'a.txt', content: '直しました\n' } },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true);
+    try {
+      const noted = r.asked.filter((a) => a.includes(NOTE));
+      assert.equal(noted.length, 1);
+      assert.ok(!noted[0]!.includes('まだファイルを変えていません'), '書いたあとなのに、書けと言っている');
+      assert.ok(noted[0]!.includes(`${DONE_MARK} だけの行`), '終え方を言っていない');
+    } finally { await r.close(); }
+  });
+});
+
+/*
+ * 「a.txt に何が書いてあるか教えて」は、ファイルを変える頼みではない。「書いて」の語だけで見ていたので、変える頼みに数え、
+ * 答えに添えたコードの塊（ファイルの中身の写し）を、本体が a.txt に書き込んでいた（頼んでいないのに、ファイルの中身が、答えの写しに替わる）。
+ */
+describe('「書いてある」「作ってある」は、今の様子を言う語で、ファイルを変える頼みに数えない', () => {
+  for (const ask of ['a.txt に何が書いてあるか教えて', 'a.txt の中身を教えて']) {
+    test(`**「${ask}」の答えのコードの塊を、a.txt に書き込まない**`, async () => {
+      const r = await run([
+        { text: `a.txt には、次のように書いてあります。\n\`\`\`\nもとの\n\`\`\`\n${DONE_MARK}\n` },
+      ], undefined, true, ask);
+      try {
+        assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), 'もとの中身\n', 'a.txt が、答えの写しに替わった');
+        assert.ok(!r.events.some((e) => e.type === 'salvaged' || e.type === 'toolStart'), '訊かれただけなのに、書き込みを起こしている');
+        const last = r.events.at(-1);
+        assert.equal(last?.type, 'finished');
+        assert.equal(last.reason, 'completed');
+      } finally { await r.close(); }
+    });
+  }
+
+  test('ファイルを変える頼みでは、今までどおり、答えのコードの塊をそのファイルに書く（対）', async () => {
+    const r = await run([
+      { text: `書き換えた中身です。\n\`\`\`\n直しました\n\`\`\`\n` },
+      { text: `${DONE_MARK}\n` },
+    ], undefined, true, 'a.txt を書き換えて');
+    try {
+      assert.ok(r.events.some((e) => e.type === 'salvaged'), '前提: 変える頼みでは、書き起こす');
+      assert.equal(await readFile(join(r.root, 'a.txt'), 'utf8'), '直しました\n');
+    } finally { await r.close(); }
+  });
+
+  test('見分け: 今の様子を言う形は数えず、その後ろの頼みは数える', async () => {
+    const { asksToChange } = await import('../src/agent/work-style.ts');
+    const no = [
+      'a.txt に何が書いてあるか教えて', 'a.txt に何と書いてありますか', 'README に書いてある手順を教えて',
+      'ここに書いてあった内容を要約して', 'この関数が何を返すと書いているか教えて', '前に作ってあるファイルはどれですか',
+      '設定は、どこに保存してありますか', 'もう直してあるか見て',
+    ];
+    const yes = [
+      'a.txt に書いてある通りに、b.txt を直して', 'a.txt に「x」と書いてください', 'メモを a.txt に書いておいて',
+      'a.txt を書き換えて', '続きを書いていって', '作ってあるファイルに 1 行足して',
+    ];
+    for (const ask of no) assert.equal(asksToChange(ask), false, ask);
+    for (const ask of yes) assert.equal(asksToChange(ask), true, ask);
+  });
+});
