@@ -60,6 +60,37 @@ export function toolName(server: string, tool: string): string {
  * 呼び出しの引数は、相手が出してきた schema をそのまま渡す。
  * こちらで作り直すと、相手が受け付ける形からずれる。
  */
+/** 値が空か（空の文字列・空白だけの文字列・空の並び・空の入れ物・null）。0 と false は値。 */
+function isEmptyValue(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string') return value.trim() === '';
+  if (Array.isArray(value)) return value.length === 0;
+  return typeof value === 'object' && Object.keys(value).length === 0;
+}
+
+/**
+ * 外のツールに渡す引数から、付けなくてよい引数の空の値を落とす。
+ *
+ * 手元のモデルは、ツールの引数を文法で縛って書き、その文法は、引数の名前を全部必須として扱う（node-llama-cpp 3.22）。
+ * 付けなくてよい引数にも値を書くしかないので、思い付かない引数は、空の文字列・空の並びで埋める。そのまま渡すと、形を確かめる相手に
+ * 断られる（本物の GitHub で、list_issues の `since: ""` が「Invalid datetime for since」。同じ呼び出しを 3 回繰り返して止まった）。
+ *
+ * 落とすのは、相手が必須の並び（`required`）を出していて、そこに無い名前の、空の値だけ。必須の引数は、空でもそのまま渡す
+ * （落とすと、足りない引数を相手が言えなくなる）。0 と false は値として残す。必須の並びを出していない相手では、何も落とさない
+ */
+export function dropEmptyOptional<T>(args: T, schema: Record<string, unknown> | undefined): T {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return args;
+  const required = schema?.required;
+  if (!Array.isArray(required)) return args;
+  const must = new Set(required.filter((k): k is string => typeof k === 'string'));
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (!must.has(key) && isEmptyValue(value)) continue;
+    out[key] = value;
+  }
+  return out as T;
+}
+
 export function wrapTool(
   client: McpClient,
   spec: { name: string; description?: string; inputSchema?: Record<string, unknown> },
@@ -73,7 +104,9 @@ export function wrapTool(
         : `[${client.name}] ${spec.name}`,
       parameters: objectSchema(spec.inputSchema),
     },
-    async run(args, ctx) {
+    async run(written, ctx) {
+      // 付けなくてよい引数の空の値は、付けていないものとして落とす。見るのも、許可を求めるのも、渡すのも、落としたあとの同じ形
+      const args = dropEmptyOptional(written, spec.inputSchema);
       /*
        * 渡す引数は、外へ出ていくもの。持ち出しの検問を通す（fetch_url と同じ）。
        * 通していなかったので、読んだトークンや秘密鍵を引数に入れて外のツールへ渡せた。承認の画面は引数の頭 200 字しか
@@ -95,7 +128,7 @@ export function wrapTool(
       if (!approved) return fail(`${client.name}/${spec.name} は許可されませんでした。`);
 
       const got = await client.call(spec.name, args, opts.timeoutMs, ctx.signal);
-      // JSON の返りは、ほかの口の住所・空の値・字下げを落としてから扱う（`slimJson`）。判じるのも、切るのも、渡すのも、詰めたあとの文
+      // JSON の返りは、字下げと、API の口の住所を落としてから扱う（`slimJson`）。判じるのも、切るのも、渡すのも、詰めたあとの文
       // （詰める前の文を判じて、詰めた文を渡す、にしない。見せる分と渡す分を同じにする）
       const r = { ...got, text: slimJson(got.text) };
 
