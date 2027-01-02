@@ -114,8 +114,13 @@ describe('進み（何トークン目か）', () => {
     assert.match(server, /onProgress: \(tokens, input\) => this\.broadcast\(\{ type: 'progress', tokens, \.\.\.\(input === undefined \? \{\} : \{ input \}\) \}\)/);
   });
 
-  test('画面は、経過した時間の横に「何トークン目」を出し、手が空いたら消す', async () => {
-    const js = await readFile(join(import.meta.dirname, '..', 'src', 'ui', 'web', 'app.js'), 'utf8');
+  test('画面は、何をしているかの下の段に、時間と進みを出す（1 段に並べると、何をしているかが読めなくなる）。次のことを始めたら、前の進みを消す', async () => {
+    const web = join(import.meta.dirname, '..', 'src', 'ui', 'web');
+    const js = await readFile(join(web, 'app.js'), 'utf8');
+    const css = await readFile(join(web, 'style.css'), 'utf8');
+    assert.match(css, /\.run-time \{ grid-column: 2; grid-row: 2;/);
+    assert.match(js, /step\(text\) \{\n\s+this\.tokens = 0;\n\s+this\.input = 0;\n\s+this\.set\('busy', text\);/);
+    for (const begun of [/run\.step\('答えています'\)/, /run\.step\(doingText\(/, /run\.step\(WAITING_REPLY\)/]) assert.match(js, begun);
     assert.match(js, /e\.type === 'progress' && Number\.isFinite\(e\.tokens\)/);
     assert.match(js, /progressText\(this\.tokens, this\.input\)/);
     assert.match(js, /this\.since = 0;\n\s+this\.tokens = 0;\n\s+this\.input = 0;/);
