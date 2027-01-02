@@ -719,8 +719,8 @@ export const DEFAULT_SEQUENCES = 2;
 export const AUX_WINDOW = 1024;
 /** 前の回の形を保つために、上の層の形より余計に持ってよい長さ（文字）は、コンテキストウィンドウ（トークン）のこの分の 1 まで。 */
 export const CARRY_SHARE = 8;
-/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）。 */
-export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
+/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）、渡したツールの定義（`tools`）。 */
+export interface Carried { sent: ChatMessage[]; plain: ChatMessage[]; tools?: string }
 /**
  * 続けて頼まれた会話を、前の回に読ませた形の続きとして組む。
  *
@@ -734,8 +734,9 @@ export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
  * ツールを続けて呼ぶ回も同じに扱う。ツールの結果のあとには、続きを促す一言（`CONTINUE`）を読ませている。次の手の履歴に
  * それが無いと、そこで食い違い、会話の最初の入力の終わりまで戻って、前の手までの結果を毎回読み直す（実測: 4B で、手ごとに
  * 読む量が 128、191、254 … 840 トークンと増え、待ちが 7 秒から 47 秒になった）。だから `sent` には、その一言も入れて渡す。
- * 続きでない（履歴が刈られた・縮められた・別の会話）とき、余計に持つ長さが `capChars` を超えるときは、
- * `undefined` を返す（上の層の形のまま読む。読み直しになるだけで、答えは変わらない）。
+ * 消えた段落（短い一言の読み方、利用者が消した決まり）は、読ませたまま残るので、外れたことを、足す決まりの最初に書く（B-135）。
+ * 続きでない（履歴が刈られた・縮められた・別の会話）とき、最初の段落（だれとして答えるか）から違うとき（問いかけのあとの作業。
+ * B-134）、余計に持つ長さが `capChars` を超えるときは、`undefined` を返す（上の層の形のまま読む。読み直しになるだけ）。
  */
 export function carryOver(
   prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
@@ -752,7 +753,15 @@ export function carryOver(
   const now = incoming[0]!.content.split(/\n{2,}/);
   let same = 0;
   while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
-  const delta = now.slice(same).join('\n\n');
+  if (same === 0) return undefined;
+  const title = (p: string): string => [...p.trim().split('\n', 1)[0]!].slice(0, 40).join('');
+  const titles = new Set(now.map(title));
+  // 同じ見出しで書き直した段落は、後ろに足す分で分かるので、数えない
+  const gone = was.slice(same).map(title).filter((t) => t !== '' && !titles.has(t));
+  const delta = [
+    ...(gone.length > 0 ? [`前に渡した決まりのうち、次で始まる段落は外れました（いまの問いには当てはめないでください）: ${gone.map((t) => `「${t}」`).join('')}`] : []),
+    ...now.slice(same),
+  ].join('\n\n');
   // ツールの結果で終わる手では、問いが無い（続きを促す一言は、呼ぶ側が足す）。変わった決まりは結果の後ろに置く
   const changed = delta ? [{ role: 'system', content: delta }] : [];
   const added = incoming.slice(prev.plain.length);
@@ -1791,9 +1800,12 @@ export class InProcRuntime implements LocalRuntime {
     // 型が当てずっぽうでツールを本文で渡す回（下の `asText`）は、組み方が別なので当てない
     const asText = GUESSED_WRAPPERS.has(held.wrapper) && (body.tools?.length ?? 0) > 0;
     const keeps = this.#opts.carry !== false && !asText && lane.sequence?.needsCheckpoints === true;
-    const carried = keeps ? carryOver(lane.carried, messages, Math.floor(window / CARRY_SHARE)) : undefined;
+    // 渡すツールが変わった回は、定義の在る頭から読み直しになる。前の形を保っても得が無いので、上の層の形のまま読む
+    const tools = JSON.stringify(body.tools ?? []);
+    const before = lane.carried?.tools === tools ? lane.carried : undefined;
+    const carried = keeps ? carryOver(before, messages, Math.floor(window / CARRY_SHARE)) : undefined;
     const shown = carried?.messages ?? messages;
-    lane.carried = keeps ? { sent: fromUser ? shown : [...shown, { role: 'user', content: CONTINUE }], plain: messages } : undefined;
+    lane.carried = keeps ? { sent: fromUser ? shown : [...shown, { role: 'user', content: CONTINUE }], plain: messages, tools } : undefined;
     if (carried && carried.moved > 0) {
       this.#opts.onLog?.(`${ref}: 決まりの変わった分（${carried.moved} 字）を、会話の後ろに足しました（前の続きを読み直さないため）`);
     }
