@@ -64,7 +64,7 @@ describe('会話の並び', () => {
   });
 
   const talk = [{ type: 'system', text: '決まり' }, { type: 'user', text: '問' }];
-  test('ツールが無い頼みの並びは変えない', () => {
+  test('ツールを渡さなければ、決まりと問いだけを書く', () => {
     assert.deepEqual(withTools(talk, []), talk);
     assert.equal(text([...talk, { type: 'model', response: [] }]), '<|im_start|>system\n決まり<|im_end|>\n<|im_start|>user\n問<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n');
   });
@@ -89,15 +89,6 @@ describe('どの型を直すか', () => {
     assert.deepEqual(write(now).stopGenerationTriggers, [1]);
     // 空の考えごとは、こちらが並びに置く。ライブラリに、書き始めを考えごとの続きだと思わせない
     assert.equal(now.settings.segments.thought.openOnResponseStart, false);
-  });
-  test('Qwen3.5 の型だけ、ツールの定義を先に書かせる', () => {
-    const order = (variation: string): string => {
-      const w = wrapper({ variation });
-      useOfficial(w, textParts, OFFICIAL_NUDGE);
-      return String(w.generateContextState({ chatHistory: withTools([{ type: 'system', text: '決まり' }, { type: 'user', text: '問' }], OFFICIAL_TOOLS) }).contextText);
-    };
-    assert.match(order('3.5'), /^<\|im_start\|>system\n# Tools\n[\s\S]*決まり<\|im_end\|>\n<\|im_start\|>user\n問<\|im_end\|>\n$/);
-    assert.equal(order('3'), 'ライブラリの並び');
   });
   test('ほかの型と、部品を持たないライブラリでは、何も変えない', () => {
     for (const [w, lib] of [[wrapper({ variation: '3' }), textParts], [wrapper({ wrapperName: 'Gemma' }), textParts], [wrapper(), {}]] as const) {

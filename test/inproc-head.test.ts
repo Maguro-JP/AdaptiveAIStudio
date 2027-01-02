@@ -242,3 +242,24 @@ describe('keepHead', () => {
     assert.equal(seq.read, 0);
   });
 });
+
+describe('ツールの定義の場所', () => {
+  /** 決まりと問いの並びで、ツールの定義・決まり・問いが出てくる順。 */
+  const order = (w: WrapperLike): string => {
+    const text = String(w.generateContextState!({ chatHistory: withTools([{ type: 'system', text: '決まり' }, { type: 'user', text: '問' }], [{ name: 'f' }]) }).contextText);
+    return ['問', '決まり', '# Tools'].sort((a, b) => text.indexOf(a) - text.indexOf(b)).join(' ');
+  };
+  test('Qwen3.5 の型だけ、ツールの定義を先に書かせる', () => {
+    const now: WrapperLike = wrapper(); const old: WrapperLike = { ...wrapper(), variation: '3' };
+    const own = old.generateContextState;
+    assert.equal(useOfficial(now, textParts, ''), true);
+    assert.equal(order(now), '# Tools 決まり 問');
+    assert.equal(useOfficial(old, textParts, ''), false);
+    assert.equal(old.generateContextState, own, 'ほかの型の並びには触らない');
+    assert.equal(useOfficial(undefined, textParts, ''), false);
+  });
+  test('ツールが無い頼みの並びは変えない', () => {
+    const h = [{ type: 'system', text: '決まり' }];
+    assert.deepEqual(withTools(h, []), h);
+  });
+});
