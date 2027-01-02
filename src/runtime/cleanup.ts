@@ -20,7 +20,7 @@ import { join, resolve, sep } from 'node:path';
 import { execFile } from 'node:child_process';
 import { binDir, modelsDir, stateDir } from '../core/home.ts';
 import { INDEX_FORMAT } from '../agent/code-index.ts';
-import { staleHeads } from './head-store.ts';
+import { headFiles } from './head-store.ts';
 import { historyFile, readHistory } from './placement-history.ts';
 
 /**
@@ -286,7 +286,8 @@ export async function findRemovable(opts: {
 
   // 読んだツールの定義を残したファイル（`head-store.ts`。1 つ 100MB ほど）。本体は新しく使った 3 つまでしか残さないので、使わなくなった分だけ
   try {
-    for (const f of await staleHeads(join(stateDir(), 'heads'), now - maxLogAge)) {
+    for (const f of await headFiles(join(stateDir(), 'heads'))) {
+      if (now - f.at < maxLogAge) continue;
       found.push({ path: f.path, bytes: f.bytes, why: `${Math.floor((now - f.at) / 86_400_000)}日使っていない、読んだツールの定義（消しても、次の頼みで読み直すだけです）` });
     }
   } catch { /* 読めない所は挙げない（ほかの片づけは止めない） */ }

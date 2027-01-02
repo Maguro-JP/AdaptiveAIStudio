@@ -77,7 +77,7 @@ async function shelved(dir: string): Promise<{ whole: { base: string; at: number
   };
 }
 
-/** 新しい物から `KEEP_HEADS` 個だけ残す。途中で止まって残った物も、時間がたっていれば消す。 */
+/** 新しい物から `KEEP_HEADS` 個だけ残す。途中で止まって残った物も、時間がたっていれば消す（時計が戻って今より先の時刻になった物は、消さない）。 */
 async function prune(dir: string): Promise<string> {
   const { whole, partial } = await shelved(dir);
   const old = whole.sort((a, b) => b.at - a.at).slice(KEEP_HEADS).flatMap((h) => [h.base + STATE, h.base + NOTE]);
@@ -85,13 +85,13 @@ async function prune(dir: string): Promise<string> {
   return drop(...old, ...partial.filter((p, i) => Date.now() - times[i]! > (p.endsWith(TRYING) ? TRYING_MS : PARTIAL_MS)));
 }
 
-/** `before` より前に使ったきりのファイル（`npm run clean` が挙げる）。使うたびに新しくなるのは覚え書きの時刻なので、状態の古さもそちらで見る。 */
-export async function staleHeads(dir: string, before: number): Promise<{ path: string; bytes: number; at: number }[]> {
+/** 残してあるファイルと、最後に使った時刻（`npm run clean` が、使っていない物を挙げる）。使うたびに新しくなるのは覚え書きの時刻なので、状態の古さもそちらで見る。 */
+export async function headFiles(dir: string): Promise<{ path: string; bytes: number; at: number }[]> {
   const { whole, partial } = await shelved(dir);
   const all = [
     ...whole.flatMap((h) => [STATE, NOTE].map((end) => ({ path: h.base + end, at: h.at }))),
     ...await Promise.all(partial.map(async (path) => ({ path, at: await timeOf(path) }))),
-  ].filter((f) => f.at < before);
+  ];
   return Promise.all(all.map(async (f) => ({ ...f, bytes: await stat(f.path).then((s) => s.size).catch(orAbsent(0)) })));
 }
 

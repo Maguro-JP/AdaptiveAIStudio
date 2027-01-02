@@ -398,4 +398,17 @@ describe('読み書きの途中でプロセスごと落ちたあと', () => {
     await launch(state, models);
     assert.deepEqual(await files(), [...before, 'y.2.tmp'].sort(), '新しい物は、別の本体が書いている最中かもしれないので残す');
   });
+
+  test('時計が戻って、途中で止まったファイルの時刻が今より先でも、消さず、使わない（落ちた所を踏み直さない）', async () => {
+    const { state, models, files } = await dirs();
+    await launch(state, models);
+    const ahead = new Date(Date.now() + 2 * 60 * 60 * 1000);
+    await crashed(state, files, ahead);
+    await writeFile(join(state, 'heads', 'x.1.tmp'), '途中');
+    await utimes(join(state, 'heads', 'x.1.tmp'), ahead, ahead);
+    const before = await files();
+    const got = await launch(state, models);
+    assert.ok(got.answered && got.logs.some((l) => l.includes('途中で止まった')), got.logs.join('\n'));
+    assert.deepEqual(await files(), before);
+  });
 });

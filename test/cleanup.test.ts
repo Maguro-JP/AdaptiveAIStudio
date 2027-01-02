@@ -35,7 +35,8 @@ describe('片づけるもの・片づけないもの', () => {
     const heads = join(home, 'heads');
     await mkdir(heads);
     const old = new Date(Date.now() - 40 * 86_400_000);
-    for (const [name, at] of [['使う.state', old], ['使う.json', new Date()], ['古い.state', old], ['古い.json', old]] as const) {
+    const ahead = new Date(Date.now() + 86_400_000); // 時計が戻って、今より先になった時刻
+    for (const [name, at] of [['使う.state', old], ['使う.json', new Date()], ['先.state', old], ['先.json', ahead], ['古い.state', old], ['古い.json', old]] as const) {
       await writeFile(join(heads, name), 'x');
       await utimes(join(heads, name), at, at);
     }
