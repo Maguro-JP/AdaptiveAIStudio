@@ -13,6 +13,8 @@
  * - 前に読んだ並びと食い違う所（前の頼みと同じだった部分の終わり。次の頼みも、同じ所で食い違うことが多い）
  */
 
+import type { HeadStore } from './head-store.ts';
+
 /** これより短い読み直しは、チェックポイントを置くほどの得にならない（トークン。私の推測）。 */
 export const HEAD_MIN = 256;
 /** 一度に読ませる長さ（トークン）。この区切りごとに、止める合図を見る。ライブラリの 1 回の計算の大きさと同じ。 */
@@ -51,6 +53,12 @@ export interface SequenceLike {
   takeCheckpoint?: () => Promise<void>;
   /** 名前ごとに数を限るチェックポイント（ライブラリの公開していない口。3.22.4 で見た）。無ければ `takeCheckpoint` を使う。 */
   _takeNamedCheckpoint?: (name: string, max: number) => Promise<void>;
+  /** いま読んである並び。 */
+  contextTokens?: readonly unknown[];
+  clearHistory?: () => Promise<void>;
+  /** 読んだ所までの状態を、ファイルに書く・ファイルから戻す（`head-store.ts`）。 */
+  saveStateToFile?: (path: string) => Promise<unknown>;
+  loadStateFromFile?: (path: string, acceptRisk: { acceptRisk: true }) => Promise<void>;
 }
 
 export interface HeadLane {
@@ -85,9 +93,10 @@ function commonLength(a: Tokens, b: Tokens): number {
 /**
  * 頭を読ませて、チェックポイントを置く。置いた位置（トークンの数）を返す。要らない・できないときは、何もせずに空を返す。
  * `history` は問いの手前まで、`asked` は問い（ライブラリの `prompt` に渡す物と同じ）。
+ * `store` を渡すと、ツールの定義の分を、ファイルから戻し、ファイルに残す（立ち上げ直したあとの最初の頼みのため）。
  */
 export async function keepHead(
-  lane: HeadLane, history: readonly unknown[], asked: string, functions: unknown, signal: AbortSignal, contextSize: number,
+  lane: HeadLane, history: readonly unknown[], asked: string, functions: unknown, signal: AbortSignal, contextSize: number, store?: HeadStore,
 ): Promise<number[]> {
   const { sequence: seq, chatWrapper: wrapper } = lane;
   const tokenizer = lane.model?.tokenizer;
@@ -109,12 +118,17 @@ export async function keepHead(
   const placed: number[] = [];
   for (const mark of [tools, same < held ? same : 0].sort((a, b) => a - b)) {
     if (mark >= full.length || mark - (seq.nextTokenIndex ?? 0) < HEAD_MIN) continue;
+    // 何も読んでいない口で、ツールの定義を頭から読むときだけ、ファイルを使う
+    const shelf: HeadStore | undefined = mark === tools && (seq.nextTokenIndex ?? 0) === 0 ? store : undefined;
+    const restored = await shelf?.load(seq, full.slice(0, mark)) ?? false;
+    const began = performance.now();
     while ((seq.nextTokenIndex ?? 0) < mark) {
       if (signal.aborted) return placed;
       const at = seq.nextTokenIndex ?? 0;
       await seq.evaluateWithoutGeneratingNewTokens(full.slice(at, Math.min(mark, at + HEAD_STEP)));
       if ((seq.nextTokenIndex ?? 0) <= at) return placed; // 進まない相手で回り続けない
     }
+    if (!restored) await shelf?.save(seq, full.slice(0, mark), performance.now() - began);
     if (seq._takeNamedCheckpoint) await seq._takeNamedCheckpoint(HEAD_NAME, HEAD_CHECKPOINTS);
     else await seq.takeCheckpoint();
     placed.push(mark);

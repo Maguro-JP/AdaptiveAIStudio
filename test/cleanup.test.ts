@@ -7,8 +7,8 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { mkdir, writeFile, rm, readdir } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { mkdir, writeFile, rm, readdir, utimes } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { findRemovable, runningBinTags, binTagPattern } from '../src/runtime/cleanup.ts';
 import { spawn } from 'node:child_process';
@@ -30,6 +30,20 @@ async function scratch(name?: string): Promise<{ home: string; models: string; b
 }
 
 describe('片づけるもの・片づけないもの', () => {
+  test('読んだツールの定義は、30 日使っていない分だけ挙げる（状態の古さは、覚え書きの時刻で見る）', async () => {
+    const { home } = await scratch();
+    const heads = join(home, 'heads');
+    await mkdir(heads);
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    for (const [name, at] of [['使う.state', old], ['使う.json', new Date()], ['古い.state', old], ['古い.json', old]] as const) {
+      await writeFile(join(heads, name), 'x');
+      await utimes(join(heads, name), at, at);
+    }
+    const found = await findRemovable({ keepTag: 'b9999' });
+    assert.deepEqual(found.map((f) => basename(f.path)).sort(), ['古い.json', '古い.state']);
+    assert.match(found[0]!.why, /^40日使っていない/);
+  });
+
   test('GGUF は消さない', async () => {
     const { models } = await scratch();
     await writeFile(join(models, 'qwen2.5-3b-instruct-q4_k_m.gguf'), 'GGUF');

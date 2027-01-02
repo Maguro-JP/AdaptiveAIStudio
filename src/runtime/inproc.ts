@@ -24,7 +24,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AvailableModel, LoadedModel, LocalRuntime } from './local-runtime.ts';
 import { listenOrExplain } from '../core/listen.ts';
-import { alsoModelDirs, modelPath } from '../core/home.ts';
+import { alsoModelDirs, modelPath, stateDir } from '../core/home.ts';
 import { crossSiteReason } from '../ui/origin.ts';
 import { chunkReader } from '../core/text.ts';
 import { toolPrompt } from './tool-prompt.ts';
@@ -32,6 +32,7 @@ import { extractToolCalls, ToolTextFilter } from '../agent/tool-text.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
+import { headStore, type HeadStore } from './head-store.ts';
 import { keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
@@ -199,6 +200,8 @@ export interface LlamaLike {
   maxThreads?: number;
   /** JSON Schema から文法を作る（答えの形を縛る）。試験のモックには無いことがある（無ければ縛らない）。 */
   createGrammarForJsonSchema?: (schema: unknown) => Promise<unknown>;
+  /** 中の llama.cpp の版。試験のモックには無い。 */
+  llamaCppRelease?: { repo: string; release: string };
 }
 
 /** ライブラリが報じた CPU の素性。報じないものは持たない。 */
@@ -213,6 +216,8 @@ export interface LlamaLib {
   getLlama: (o?: { gpu?: false | 'auto' | 'cuda' | 'vulkan'; build?: 'never'; logLevel?: 'error' }) => Promise<LlamaLike>;
   LlamaChatSession: new (o: { contextSequence: unknown }) => unknown;
   InputLookupTokenPredictor?: new () => unknown;
+  /** ライブラリの版。試験のモックには無い。 */
+  getModuleVersion?: () => Promise<string>;
 }
 
 /**
@@ -383,6 +388,8 @@ export interface InProcOptions {
   carry?: boolean;
   /** 頼みの頭（ツールの定義と決まり）を、次の頼みのために残すか（`keep-head.ts`）。既定は残す。`false` で切る（対の試験に使う）。 */
   keepHead?: boolean;
+  /** 読んだツールの定義をファイルに残すのは、読むのにこれ以上かかったときだけ（ミリ秒）。既定 `SAVE_AFTER_MS`。試験で短くする。 */
+  headSaveAfterMs?: number;
   /**
    * 別のプロセス（inproc-host）で動かすときの、操作の口を開けるか。
    * `/control/*` で一覧・読み込み・降ろす・止めるを受ける。
@@ -1205,8 +1212,36 @@ export class InProcRuntime implements LocalRuntime {
       context, model: model as Held['model'], wrapper, window: contextSize, lanes: new LanePool(lanes), active: new Set(), placement,
       // 補助の口は、最初の補助の呼び出しで開く（補助を使わない間は、KV の分のメモリを使わない）
       openAux: () => this.#openAux(ref, lib, model, contextSize, facts.kvBytesPerToken),
+      ...await this.#headsFor(ref, at, lib, llama, kvType),
       measure: { model: facts, machine, plan: asPlanned.get(got.step) ?? got.step.plan },
     };
+  }
+
+  /**
+   * 読んだツールの定義を残すファイル（`head-store.ts`）。条件には、状態の形が変わりうる物を全部入れる（1 つでも違えば使わない）。
+   * 試験（node --test の中）では、フォルダを渡されたときだけ使う（`#history` と同じ）。
+   */
+  async #headsFor(ref: string, path: string, lib: LlamaLib, llama: LlamaLike, kvType: KvCacheType): Promise<{ heads?: HeadStore }> {
+    const root = this.#opts.stateDir ?? (process.env.NODE_TEST_CONTEXT === undefined ? stateDir() : undefined);
+    if (this.#opts.keepHead === false || root === undefined) return {};
+    try {
+      const file = await stat(path);
+      return {
+        heads: headStore({
+          dir: join(root, 'heads'),
+          conditions: {
+            ref, bytes: file.size, at: file.mtimeMs, kvType, gpu: llama.gpu ?? false,
+            lib: await lib.getModuleVersion?.(), llama: llama.llamaCppRelease,
+          },
+          ...(this.#opts.headSaveAfterMs === undefined ? {} : { saveAfterMs: this.#opts.headSaveAfterMs }),
+          onLog: (line) => this.#opts.onLog?.(`${ref}: ${line}`),
+        }),
+      };
+    } catch (e) {
+      // 残せなくても答えは作れる（起動のたびに、最初の頼みで読み直すだけ）
+      this.#opts.onLog?.(`${ref}: 読んだツールの定義を、次の起動のために残せません（${e instanceof Error ? e.message : String(e)}）`);
+      return {};
+    }
   }
 
   /** 補助の口。最初に要るときに 1 度だけ開く。開けなかったら、以後は開き直さない（毎回の呼び出しを遅くしない）。 */
@@ -1810,7 +1845,7 @@ export class InProcRuntime implements LocalRuntime {
     const readHead = async (): Promise<void> => {
       if (!useTools || this.#opts.keepHead === false) return;
       try {
-        const placed = await keepHead(lane, history, asked, functions, signal, window);
+        const placed = await keepHead(lane, history, asked, functions, signal, window, held.heads);
         if (placed.length > 0) this.#opts.onLog?.(`${ref}: 頼みの頭（${placed.at(-1)} トークンまで）を、次の頼みのために残しました`);
       } catch (e) {
         // 残せなくても答えは作れる（次の頼みで読み直しになるだけ）。黙らずに続ける
@@ -2373,6 +2408,8 @@ interface Held {
   active: Set<AbortController>;
   /** 実際に読めた配置の計画。 */
   placement?: PlacementPlan;
+  /** 読んだツールの定義を残すファイル。残さないときは無い。 */
+  heads?: HeadStore;
 }
 
 /** OpenAI の形の、道具の呼び出し一つ。 */
