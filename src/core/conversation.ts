@@ -91,8 +91,18 @@ export class Conversation {
   restore(messages: readonly ProviderMessage[]): void {
     this.history.length = 0;
     this.history.push(...messages);
+    this.lastTurn = undefined;
   }
 
-  /** 話の続きを切る。覚えたことは消えない。忘れるのは、いま話していた流れだけ。 */
-  reset(): void { this.history.length = 0; }
+  /**
+   * 話の続きを切る。覚えたことは消えない。忘れるのは、いま話していた流れだけ。
+   *
+   * **直前の回（`lastTurn`）も切る。**やりとりだけを空にしていたので、新しい会話・切り替えた会話の最初の一言が、
+   * 前の会話の最後の回への指摘として判じられ、指摘でない頼みが「二度としないこと」に覚えられた（B-129）。
+   * 直前の回は、その会話の物。積み直し（`restore`）でも切る（同じ会話を読み直したときも、立ち上げ直したあとと同じく、分からないと渡す）。
+   */
+  reset(): void {
+    this.history.length = 0;
+    this.lastTurn = undefined;
+  }
 }

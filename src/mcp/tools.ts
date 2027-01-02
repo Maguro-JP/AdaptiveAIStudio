@@ -12,10 +12,13 @@
  * 持っていても、ぶつからないようにするため。
  */
 import { createHash } from 'node:crypto';
+import { slimJson } from './slim.ts';
+import { dropEmptyOptional, nullableOptional } from './optional-args.ts';
 import { type Tool, ok, fail } from '../agent/tools/types.ts';
 import { inspectInbound, inspectOutbound, describeVerdict, frameOutside } from '../harness/gate.ts';
 import { type Inspector, combine } from '../harness/inspector.ts';
 import { EXTERNAL_SEPARATOR } from '../agent/tools/write-kind.ts';
+import { toolOutputBudget, cutToTokens, headOf } from '../agent/window.ts';
 import type { McpClient } from './client.ts';
 
 /**
@@ -69,9 +72,12 @@ export function wrapTool(
       description: spec.description
         ? `[${client.name}] ${spec.description}`
         : `[${client.name}] ${spec.name}`,
-      parameters: objectSchema(spec.inputSchema),
+      // 付けなくてよい引数は、null を書ける形で見せる（手元のモデルは、引数を全部書くので、付けない引数に書く値が要る）
+      parameters: nullableOptional(objectSchema(spec.inputSchema)),
     },
-    async run(args, ctx) {
+    async run(written, ctx) {
+      // 付けなくてよい引数の、null と空の値は、付けていないものとして落とす。見るのも、許可を求めるのも、渡すのも、落としたあとの同じ形
+      const args = dropEmptyOptional(written, spec.inputSchema);
       /*
        * 渡す引数は、外へ出ていくもの。持ち出しの検問を通す（fetch_url と同じ）。
        * 通していなかったので、読んだトークンや秘密鍵を引数に入れて外のツールへ渡せた。承認の画面は引数の頭 200 字しか
@@ -88,11 +94,14 @@ export function wrapTool(
       // 相手が何をするかはこちらからは分からないので、黙って呼ばない。
       const approved = await ctx.approve({
         kind: 'command',
-        command: `${client.name} / ${spec.name}  ${JSON.stringify(args).slice(0, 200)}`,
+        command: `${client.name} / ${spec.name}  ${shownArgs(args)}`,
       });
       if (!approved) return fail(`${client.name}/${spec.name} は許可されませんでした。`);
 
-      const r = await client.call(spec.name, args, opts.timeoutMs, ctx.signal);
+      const got = await client.call(spec.name, args, opts.timeoutMs, ctx.signal);
+      // JSON の返りは、字下げと、API の口の住所を落としてから扱う（`slimJson`）。判じるのも、切るのも、渡すのも、詰めたあとの文
+      // （詰める前の文を判じて、詰めた文を渡す、にしない。見せる分と渡す分を同じにする）
+      const r = { ...got, text: slimJson(got.text) };
 
       /*
        * 返ってきたものは、外から入ってきたもの。検問所を通す。
@@ -103,12 +112,17 @@ export function wrapTool(
        * 同じ文字列が、成功として返ってきたときは止まる——という食い違いだった。
        */
       // 渡すのは、判じ手が隙間なく見られる長さまで（見せる分と渡す分を同じにする。fetch_url と同じ）
-      const keep = opts.inspector ? Math.min(MCP_RESULT_MAX, opts.inspector.capacity) : MCP_RESULT_MAX;
+      const cap = opts.inspector ? Math.min(MCP_RESULT_MAX, opts.inspector.capacity) : MCP_RESULT_MAX;
+      // 文脈の大きさが分かっていれば、その取り分に入る長さまで（組み込みのツールと同じ決め方）。一覧の返り 1 つ（open の issue の一覧で
+      // 4 万字）が、会話の取り分を超え、手元の小さいモデルは、読むだけで何分も使っていた
+      const room = ctx.contextTokens ? toolOutputBudget(ctx.contextTokens, undefined, ctx.historyTokens) : undefined;
+      const kept = room === undefined ? r.text.slice(0, cap) : cutToTokens(r.text.slice(0, cap), room, ctx.count);
+      const byRoom = kept.length < Math.min(cap, r.text.length);
       let verdict = inspectInbound(r.text);
       if (verdict.passed && opts.inspector) {
         verdict = combine(
           verdict,
-          await opts.inspector.inspect(r.text.slice(0, keep), 'inbound', ctx.signal),
+          await opts.inspector.inspect(kept, 'inbound', ctx.signal),
           'inbound',
         );
       }
@@ -120,8 +134,8 @@ export function wrapTool(
         return fail(`${client.name}/${spec.name}\n${describeVerdict(verdict, 'inbound')}`);
       }
       // 長さで切る（切らずに渡していたので、大きな返りが全文のまま履歴と会話の保存に入った。fetch_url と同じ扱い）。失敗の文も切る
-      const cut = r.text.length > keep
-        ? `${r.text.slice(0, keep)}\n…（以降 ${r.text.length - keep} 字は長いので省きました）`
+      const cut = r.text.length > kept.length
+        ? `${kept}\n…（以降 ${r.text.length - kept.length} 字は長いので省きました${byRoom ? '。件数や範囲を絞る引数を付けて呼び直すと、全部を読めます' : ''}）`
         : r.text;
       // 外のツールの返りも囲んで渡す（fetch_url と同じ。中の指示に従わせない）
       const text = cut ? frameOutside(`外のツール ${client.name}/${spec.name}`, cut) : cut;
@@ -180,6 +194,31 @@ function objectSchema(schema: Record<string, unknown> | undefined): Record<strin
     : { type: 'object', properties: {}, additionalProperties: true };
 }
 
+/** 許可を求める文に出す引数の長さ（字）。 */
+export const SHOWN_ARGS_CHARS = 200;
+/** 許可を求める文で、先に並べる値の長さ（JSON にした字数）。これより長い値は、後ろに回す。 */
+const SHORT_VALUE_CHARS = 40;
+
+/**
+ * 許可を求める文に出す引数。短い値（どのリポジトリの・何番の）を先に、長い値（一覧・本文）を後ろに並べてから、長さで切る。
+ *
+ * 書かれた順のまま切っていたので、長い一覧（`fields`）が先に書かれた呼び出しは、`repo` の値の途中で切れて、
+ * どこへの呼び出しかが見えなかった（B-131）。相手に渡す引数は、並べ替えない（変えるのは、見せる文だけ）。
+ */
+export function shownArgs(args: unknown, limit = SHOWN_ARGS_CHARS): string {
+  if (args === undefined || args === null) return '{}';
+  if (typeof args !== 'object' || Array.isArray(args)) return headOf(JSON.stringify(args) ?? '', limit);
+  const short: string[] = [];
+  const long: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    const text = JSON.stringify(value);
+    // JSON に書けない値（undefined・関数）は、相手にも渡らない
+    if (text === undefined) continue;
+    (text.length <= SHORT_VALUE_CHARS ? short : long).push(`${JSON.stringify(key)}:${text}`);
+  }
+  return headOf(`{${[...short, ...long].join(',')}}`, limit);
+}
+
 /** 立ち上がっているサーバのツールを、まとめて配れる形にする。検問所で止まったツールは配らない（`describeServers` が言う）。 */
 export function collectTools(
   clients: readonly McpClient[],
@@ -220,7 +259,13 @@ export function describeServers(clients: readonly McpClient[]): string {
       const stopped = blocked.length > 0
         ? `  ⚠ 説明が検問所で止まったので配っていないツール ${blocked.length} 件: ${blocked.slice(0, 5).map((b) => `${b.name}（${b.why}）`).join(', ')}`
         : '';
-      lines.push(`  ✓ ${c.name}  ツール ${c.tools.length - blocked.length} 件${missing}${stopped}`);
+      // 既定の組・設定の `tools` で外した数も言う（相手が何十件も持っているのに、数が少なく出ることを、黙って起こさない）
+      const held = c.withheld?.length ?? 0;
+      const narrowed = held === 0 ? ''
+        : c.tools.length === 0
+          ? `  ⚠ tools に書いた名前が、相手にありません（相手のツールは ${held} 件）`
+          : `（ほか ${held} 件は配っていません。全部を配るには、設定の mcp.servers.${c.name}.tools に ["*"] と書きます）`;
+      lines.push(`  ✓ ${c.name}  ツール ${c.tools.length - blocked.length} 件${narrowed}${missing}${stopped}`);
     } else {
       lines.push(`  ✗ ${c.name}  ${c.failure ?? '立ち上がっていません'}`);
     }

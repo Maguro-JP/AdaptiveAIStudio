@@ -23,7 +23,8 @@ import { describeNet, withoutPlaces } from '../runtime/net-why.ts';
 import { UnfinishedWork, type Unfinished, resumePrompt, whyText, MAX_OPEN } from '../core/unfinished.ts';
 import { githubLaunch } from '../core/github-mcp.ts';
 import { CATALOG, BUILTIN, findEntry, specFrom, needsNpx } from '../mcp/catalog.ts';
-import { connectService, disconnectService, probeService, connectHint, type ConnectTest } from '../core/mcp-connect.ts';
+import { connectService, disconnectService, probeService, connectHint, connectedTest, type ConnectTest } from '../core/mcp-connect.ts';
+import { isStarting } from '../core/mcp-setup.ts';
 import { stat } from 'node:fs/promises';
 import { Goals, progressOf, isSettled, type Goal } from '../core/goals.ts';
 import { StrideBook, strideText } from '../agent/stride.ts';
@@ -3544,8 +3545,12 @@ export class UiServer {
           // 遠くに繋ぐものは、立ち上げるものが要らない。
           canRun: spec.url !== undefined || (spec.command !== undefined && canRun(spec.command)),
           running: client?.running ?? false,
+          // 立ち上げの途中（繋がったか・繋がらなかったかが、まだ決まっていない）。無いと、その間を「つながりませんでした: 理由は不明」と出す
+          starting: client !== undefined && isStarting(client),
           // 配る数で数える（検問所で止めたツールは配らない。繋がり具合の表示と同じ数にする）
           tools: client ? deliverableCount(client) : 0,
+          // 既定の組・設定の `tools` で絞って、配っていない数
+          withheld: client?.withheld.length ?? 0,
           failure: client?.failure ?? null,
           // 理由から分かる次の手（トークンを入れ直す・ネットワークを確かめる）。理由だけ出して、手は読む人に考えさせていた
           hint: client?.failure ? connectHint(client.failure, spec) ?? null : null,
@@ -3654,7 +3659,8 @@ export class UiServer {
         live = up === false ? '起こせませんでした（立ち上げ直すと繋がることがあります）' : undefined;
         if (verify && up === true) {
           const client = now.mcpClients.find((c) => c.name === entry.id);
-          test = { ok: true, tools: client ? deliverableCount(client) : 0, remote: (spec as McpServerSpec).url !== undefined };
+          const remote = (spec as McpServerSpec).url !== undefined;
+          test = client ? connectedTest(client, remote) : { ok: true, tools: 0, remote };
         } else if (verify && up === false) {
           // 足せなかった理由は、もう一度だけ起こして聞く（足す口は、繋がったかどうかしか返さない）
           test = await probeService(entry.id, spec as McpServerSpec);

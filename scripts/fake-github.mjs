@@ -45,6 +45,16 @@ const TOOLS = [
       required: ['owner', 'repo', 'title', 'head', 'base'],
     },
   },
+  // 本体が既定では配らないツール（src/mcp/tool-sets.ts の組に入っていない）。本物の相手は、配らないツールも持っている
+  {
+    name: 'merge_pull_request',
+    description: 'Merge a pull request in a GitHub repository.',
+    inputSchema: {
+      type: 'object',
+      properties: { owner: { type: 'string' }, repo: { type: 'string' }, pullNumber: { type: 'number' } },
+      required: ['owner', 'repo', 'pullNumber'],
+    },
+  },
 ];
 
 /**

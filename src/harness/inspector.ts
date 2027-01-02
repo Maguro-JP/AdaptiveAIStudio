@@ -82,8 +82,21 @@ export type Judge = (
   signal: AbortSignal,
 ) => Promise<string>;
 
+/** 読み切れなかった長さの覚えを、信じる長さ（ミリ秒）。過ぎたら、もう一度試す（機械が混んでいただけの回で、判じないままにしない）。 */
+export const SLOW_MEMORY_MS = 10 * 60_000;
+/**
+ * 期限が過ぎたあとに、もう一度試してよい検体の長さ（覚えた長さの何倍までか）。
+ *
+ * 期限が切れたとたんに、どんな長さでも読み始めていた。1,786 字で時間切れになった機械が、10 分半あとに、その何倍も長い検体を
+ * 133.6 秒読んで、会話の答えと機械を取り合った（本物の GitHub の PR の一覧。2027-01-02）。試すのは、覚えた長さに近い検体だけにする。
+ * 試しが通れば、覚えを捨てる（そのあとは、長い検体も読む）。通らなければ、覚えた長さのまま、次の期限まで待つ
+ */
+export const SLOW_PROBE_FACTOR = 2;
+
 export interface InspectorOptions {
   judge: Judge;
+  /** 今（ミリ秒。戻らない時計）。試験は、ここに別の時計を渡す。 */
+  now?: () => number;
   /** 一件にかけてよい時間。ここを越えたら「分からない」。既定8秒 */
   timeoutMs?: number;
   /** 検査官に渡す最大文字数（チャンクの大きさ）。越えたら分けて見る。既定12000 */
@@ -278,12 +291,23 @@ export class Inspector {
   readonly #maxChars: number;
   /** 見るチャンクの数の上限。長いものに、こちらの時間を無制限に使わせない。 */
   readonly #maxWindows: number;
+  readonly #now: () => number;
+  /**
+   * 持ち込みの判じが時間切れになった長さ（決まりの文を含む字数）と、その覚えを信じる期限。期限が過ぎても、長さは残す
+   * （試しが通るまで、その何倍も長い検体を始めないため。`SLOW_PROBE_FACTOR`）。
+   *
+   * 手元のモデルは、止めても読み込みを最後まで続ける（取り消しは、読み込みの途中には効かない）。時間切れになった判じは、答えを
+   * 使われないまま、会話の答えと機械を取り合う（GPU の無い機械で、8 秒で時間切れのあと、454 秒読み続けた）。持ち込みは、
+   * 分からなければ通す決まりなので、時間切れになった長さ以上の検体は、始めても始めなくても結果は同じ。始めない。
+   */
+  #tooLong?: { chars: number; until: number };
 
   constructor(opts: InspectorOptions) {
     this.#judge = opts.judge;
     this.#timeoutMs = opts.timeoutMs ?? 8_000;
     this.#maxChars = opts.maxChars ?? 12_000;
     this.#maxWindows = opts.maxWindows ?? 3;
+    this.#now = opts.now ?? (() => performance.now());
   }
 
   /**
@@ -305,16 +329,29 @@ export class Inspector {
   async #look(body: string, direction: Direction, signal?: AbortSignal): Promise<Inspection> {
     // 囲いの印は毎回変える。固定だと、荷物の側で囲いを閉じて外へ出られる。
     const fence = `===検体-${randomUUID().slice(0, 8)}===`;
+    const system = systemPrompt(direction, fence);
+    const user = `${fence}\n${body}\n${fence}`;
+    const size = system.length + user.length;
+    // 読み切れないと分かっている長さの持ち込みは、始めない。持ち出しは、分からなければ止める側なので、毎回試す。
+    // 期限の内は、覚えた長さ以上の全部。期限が過ぎたら、覚えた長さの `SLOW_PROBE_FACTOR` 倍を超える物だけ（それ以下の検体で、もう一度試す）
+    const slow = this.#tooLong;
+    const trusted = slow !== undefined && this.#now() < slow.until;
+    if (direction === 'inbound' && slow !== undefined && size >= slow.chars && (trusted || size > slow.chars * SLOW_PROBE_FACTOR)) {
+      return {
+        judgement: 'unknown',
+        unavailable: `${this.#timeoutMs}ms では読み切れない長さです（${slow.chars} 字の検体が時間切れになったので、始めていません）`,
+      };
+    }
 
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => ac.abort(), this.#timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, this.#timeoutMs);
     try {
-      const raw = await this.#judge(
-        { system: systemPrompt(direction, fence), user: `${fence}\n${body}\n${fence}` },
-        ac.signal,
-      );
+      const raw = await this.#judge({ system, user }, ac.signal);
+      // 覚えより長い検体を読み切れたなら、覚えは古い（期限のあとの試しで通った）
+      if (!ac.signal.aborted && this.#tooLong !== undefined && size >= this.#tooLong.chars) this.#tooLong = undefined;
       // 時間切れの後に返った答えは読まない（途中までを返す相手でも、切れた答えで通さない）
       if (ac.signal.aborted) return { judgement: 'unknown', unavailable: `${this.#timeoutMs}ms で答えが無い` };
       return readJudgement(raw);
@@ -326,6 +363,11 @@ export class Inspector {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      // 時間切れになった持ち込みの長さを覚える（利用者が止めた回は数えない）。覚えるのは、時間切れになった中でいちばん短い長さ
+      // （期限のあとの試しが時間切れになっても、試した検体の長さに延ばさない）
+      if (timedOut && direction === 'inbound') {
+        this.#tooLong = { chars: Math.min(size, this.#tooLong?.chars ?? size), until: this.#now() + SLOW_MEMORY_MS };
+      }
     }
   }
 }

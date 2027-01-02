@@ -10,3 +10,4 @@ github-reconnect-while-live
 github-local-starts-bundled
 github-disconnect-stops
 github-token-not-leaked
+github-offers-common-tools-only

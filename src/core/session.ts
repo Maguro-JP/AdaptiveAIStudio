@@ -39,7 +39,7 @@ import { createFetchUrlTool } from '../agent/tools/network.ts';
 import { watchSecurity, describeSecurityWatch, osvAccess, type OsvOptions } from '../agent/security-watch.ts';
 import { createDeliberateTool } from '../agent/tools/deliberate.ts';
 import { buildInspector } from './inspector-setup.ts';
-import { startMcpServers, connectInto } from './mcp-setup.ts';
+import { startMcpServers, connectInto, isStarting, whenStarted } from './mcp-setup.ts';
 import { loadJournals, saveJournals, type Journals } from './journals.ts';
 import { McpClient, type McpServerSpec } from '../mcp/client.ts';
 import { collectTools, deliverableCount } from '../mcp/tools.ts';
@@ -62,7 +62,7 @@ import { RoleRegistry } from '../roles/registry.ts';
 import type { Tool, ApprovalRequest, ApprovalAnswer, RequestScope } from '../agent/tools/types.ts';
 import { toolsFor } from '../roles/registry.ts';
 import { buildSystemPrompt, type Role } from '../roles/role.ts';
-import { looksLikeChat } from './intent.ts';
+import { looksLikeChat, pointsAtService } from './intent.ts';
 import { decompose, toWorkItems, type WorkPlan } from '../agent/pm.ts';
 import { findNewerFor, describeNewer } from '../runtime/model-updates.ts';
 import { catalogFamilies } from '../runtime/model-catalog.ts';
@@ -1951,6 +1951,21 @@ export class Session {
     };
 
     try {
+      /*
+       * 頼みが指している外の相手が、立ち上げの途中なら、繋がるのを待ってから始める（B-130）。
+       *
+       * 外の相手は待たずに起こすので（`mcp-setup.ts`）、本体を組んだ直後の頼みは、繋がる前に始まる。GitHub の issue を訊いた回が
+       * GitHub のツールを持たないまま始まり、モデルは `fetch_url` で見に行こうとして、「アクセスが許可されていない」と答えた。
+       * 待つのは、その相手を指している頼みだけ（打った分で読む）。長さは、相手の立ち上げの時間切れまで。■ で止めたら、待つのをやめる
+       */
+      const connecting = this.mcpClients.filter((c) => isStarting(c) && pointsAtService(opts.said ?? instruction, [c.name]));
+      if (connecting.length > 0) {
+        // 会話にも記録にも言う（黙って待つと、送ったのに何も起きないように見える。記録には、最初の答えが遅れた訳が残る）
+        const waiting = `${connecting.map((c) => c.name).join('・')} に繋いでいる途中です。繋がってから始めます`;
+        this.#opts.onLog?.('info', waiting);
+        yield { type: 'notice', text: waiting };
+        await Promise.all(connecting.map((c) => whenStarted(c, ac.signal)));
+      }
 
       // 関係することを思い出して添える。無関係なら何も足さない。
       // **「二度としないこと」はここでは足さない。**決まり（system）が載せる。

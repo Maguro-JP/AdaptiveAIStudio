@@ -27,6 +27,19 @@ describe('一つの会話が持つもの', () => {
     assert.deepEqual(c.history, []);
   });
 
+  test('**積み直す・切ると、前の会話の「直前の回」は残らない**（別の会話の回を、次の一言の相手にしない）', () => {
+    // 直前の回は、利用者の一言が指摘かどうかを判じる材料。会話を替えても残っていると、別の会話の回への指摘として判じる（B-129）
+    const turn = { instruction: 'issue を 1 件読んで', tools: ['github__get_issue'], changed: [], checked: 'notRun' };
+    const cut = new Conversation();
+    cut.lastTurn = { ...turn };
+    cut.reset();
+    assert.equal(cut.lastTurn, undefined, '切った会話に、前の会話の直前の回が残っている');
+    const switched = new Conversation();
+    switched.lastTurn = { ...turn };
+    switched.restore([{ role: 'user', content: '別の会話' }]);
+    assert.equal(switched.lastTurn, undefined, '積み直した会話に、前の会話の直前の回が残っている');
+  });
+
   test('走っているかは、止める手を持っているかで決まる', () => {
     const c = new Conversation();
     assert.equal(c.busy, false);

@@ -32,6 +32,7 @@ import { extractToolCalls, ToolTextFilter } from '../agent/tool-text.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
+import { keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -180,7 +181,7 @@ export interface LlamaLike {
       /** KV の型（node-llama-cpp 3.22.4 の名前。GgmlType の名前を文字で渡せる）。 */
       experimentalKvCacheKeyType?: 'Q8_0' | 'F16'; experimentalKvCacheValueType?: 'Q8_0' | 'F16';
     }) => Promise<{
-      getSequence: (o?: { tokenPredictor?: unknown }) => unknown; dispose?: () => Promise<void>;
+      getSequence: (o?: { tokenPredictor?: unknown; checkpoints?: { max?: number } }) => unknown; dispose?: () => Promise<void>;
     }>;
     /** GPU に載せた層の数。試験のモックには無い。 */
     gpuLayers?: number;
@@ -380,6 +381,8 @@ export interface InProcOptions {
    * 前の回に読ませた形を保つか（`carryOver`）。既定は保つ。`false` で切る（直す前の形。対の試験に使う）。
    */
   carry?: boolean;
+  /** 頼みの頭（ツールの定義と決まり）を、次の頼みのために残すか（`keep-head.ts`）。既定は残す。`false` で切る（対の試験に使う）。 */
+  keepHead?: boolean;
   /**
    * 別のプロセス（inproc-host）で動かすときの、操作の口を開けるか。
    * `/control/*` で一覧・読み込み・降ろす・止めるを受ける。
@@ -721,30 +724,36 @@ export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
  *
  * だから、前の回の続きである間は、前の回に読ませた形（決まりも含めて）をそのまま置き、そこからの履歴を足し、
  * 決まりの変わった分（段落で比べ、最初に違う段落から後ろ）を、いまの問いの直前に system として足す。
- * 続きでない（履歴が刈られた・別の会話・ツールが入っている）とき、余計に持つ長さが `capChars` を超えるときは、
+ * ツールを続けて呼ぶ回も同じに扱う。ツールの結果のあとには、続きを促す一言（`CONTINUE`）を読ませている。次の手の履歴に
+ * それが無いと、そこで食い違い、会話の最初の入力の終わりまで戻って、前の手までの結果を毎回読み直す（実測: 4B で、手ごとに
+ * 読む量が 128、191、254 … 840 トークンと増え、待ちが 7 秒から 47 秒になった）。だから `sent` には、その一言も入れて渡す。
+ * 続きでない（履歴が刈られた・縮められた・別の会話）とき、余計に持つ長さが `capChars` を超えるときは、
  * `undefined` を返す（上の層の形のまま読む。読み直しになるだけで、答えは変わらない）。
  */
 export function carryOver(
   prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
 ): { messages: ChatMessage[]; moved: number } | undefined {
   if (!prev || prev.plain.length < 2 || incoming.length < prev.plain.length + 2) return undefined;
-  const plainTalk = (m: ChatMessage | undefined, at: number): boolean => m !== undefined && !m.tool_calls?.length
-    && (at === 0 ? m.role === 'system' : m.role === 'user' || m.role === 'assistant');
-  if (!incoming.every(plainTalk) || !prev.plain.every(plainTalk)) return undefined;
+  if (incoming[0]!.role !== 'system' || prev.plain[0]!.role !== 'system') return undefined;
+  const face = (m: ChatMessage): string => JSON.stringify([m.role, m.content, m.tool_calls ?? [], m.tool_call_id ?? '']);
   for (let i = 1; i < prev.plain.length; i += 1) {
-    if (incoming[i]!.role !== prev.plain[i]!.role || incoming[i]!.content !== prev.plain[i]!.content) return undefined;
+    if (face(incoming[i]!) !== face(prev.plain[i]!)) return undefined;
   }
-  if (incoming[prev.plain.length]!.role !== 'assistant' || incoming.at(-1)!.role !== 'user') return undefined;
+  const last = incoming.at(-1)!;
+  if (incoming[prev.plain.length]!.role !== 'assistant' || (last.role !== 'user' && last.role !== 'tool')) return undefined;
   const was = prev.plain[0]!.content.split(/\n{2,}/);
   const now = incoming[0]!.content.split(/\n{2,}/);
   let same = 0;
   while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
   const delta = now.slice(same).join('\n\n');
-  const messages = [
-    ...prev.sent, ...incoming.slice(prev.plain.length, -1),
-    ...(delta ? [{ role: 'system', content: delta }] : []), incoming.at(-1)!,
-  ];
-  const chars = (ms: ChatMessage[]): number => ms.reduce((n, m) => n + m.content.length, 0);
+  // ツールの結果で終わる手では、問いが無い（続きを促す一言は、呼ぶ側が足す）。変わった決まりは結果の後ろに置く
+  const changed = delta ? [{ role: 'system', content: delta }] : [];
+  const added = incoming.slice(prev.plain.length);
+  const messages = last.role === 'user'
+    ? [...prev.sent, ...added.slice(0, -1), ...changed, last]
+    : [...prev.sent, ...added, ...changed];
+  // ツールを呼んだだけの返事は、本文を null で送る相手が居る（OpenAI の形）
+  const chars = (ms: ChatMessage[]): number => ms.reduce((n, m) => n + (m.content ?? '').length, 0);
   if (chars(messages) - chars(incoming) > capChars) return undefined;
   return { messages, moved: delta.length };
 }
@@ -1172,8 +1181,10 @@ export class InProcRuntime implements LocalRuntime {
     const lanes: ChatLane[] = [];
     try {
       for (let i = 0; i < sequences; i += 1) {
-        const sequence = context.getSequence();
-        lanes.push(new lib.LlamaChatSession({ contextSequence: sequence }) as ChatLane);
+        const sequence = context.getSequence({ checkpoints: { max: TURN_CHECKPOINTS } });
+        const lane = new lib.LlamaChatSession({ contextSequence: sequence }) as ChatLane;
+        if (this.#opts.keepHead !== false) toolsFirst(lane.chatWrapper);
+        lanes.push(lane);
       }
     } catch (e) {
       // context を作れた後で落ちても、context と重みを解いてから投げる（解かないと、読むたびに溜まる）
@@ -1664,9 +1675,11 @@ export class InProcRuntime implements LocalRuntime {
     if (viaAux) this.#auxBegin(held);
     const pool = viaAux ? aux.lanes : held.lanes;
     const window = viaAux ? aux.window : held.window;
+    // 補助の呼び出しが会話の口に回るときは、会話が最後に使った口を避ける（`LanePool.acquire` の `cold`）
+    const cold = !viaAux && isAux(req.headers[AUX_HEADER]);
     let lane: ChatLane | undefined;
     try {
-      lane = await pool.acquire({ signal: gone.signal, priority });
+      lane = await pool.acquire({ signal: gone.signal, priority, cold });
     } finally {
       if (beat) clearInterval(beat);
     }
@@ -1740,14 +1753,17 @@ export class InProcRuntime implements LocalRuntime {
     const fromUser = last?.role === 'user';
     const asked = fromUser ? last.content : CONTINUE;
     // KV を途中から消せないモデル（ライブラリの `needsCheckpoints`）では、前の回に読ませた形を保ち、変わった決まりは後ろに足す（`carryOver`）
-    const keeps = this.#opts.carry !== false && fromUser && (body.tools?.length ?? 0) === 0 && lane.sequence?.needsCheckpoints === true;
+    // 型が当てずっぽうでツールを本文で渡す回（下の `asText`）は、組み方が別なので当てない
+    const asText = GUESSED_WRAPPERS.has(held.wrapper) && (body.tools?.length ?? 0) > 0;
+    const keeps = this.#opts.carry !== false && !asText && lane.sequence?.needsCheckpoints === true;
     const carried = keeps ? carryOver(lane.carried, messages, Math.floor(window / CARRY_SHARE)) : undefined;
     const shown = carried?.messages ?? messages;
-    lane.carried = keeps ? { sent: shown, plain: messages } : undefined;
+    lane.carried = keeps ? { sent: fromUser ? shown : [...shown, { role: 'user', content: CONTINUE }], plain: messages } : undefined;
     if (carried && carried.moved > 0) {
       this.#opts.onLog?.(`${ref}: 決まりの変わった分（${carried.moved} 字）を、会話の後ろに足しました（前の続きを読み直さないため）`);
     }
-    lane.setChatHistory(toHistory(fromUser ? shown.slice(0, -1) : shown));
+    const history = toHistory(fromUser ? shown.slice(0, -1) : shown);
+    lane.setChatHistory(history);
 
     // 道具。**受け口の中で止めて、呼ぼうとしたことを持ち帰る。**
     // ライブラリは受け口の返り値を答えとして続きを作るが、実際に道具を
@@ -1758,8 +1774,7 @@ export class InProcRuntime implements LocalRuntime {
 
     // **型が当てずっぽうなら、道具は本文で渡す。**
     // ライブラリ経由で渡しても、その型ではモデルに何も届かない。
-    // 届かないので一度も呼ばず、「動いているが何もしない」だけが残る。
-    const asText = GUESSED_WRAPPERS.has(held.wrapper) && (body.tools?.length ?? 0) > 0;
+    // 届かないので一度も呼ばず、「動いているが何もしない」だけが残る（`asText`）。
     // 本文から拾う呼び出しは、渡したツールの名前だけ（説明文の中の例や、ツールに無い名前を呼び出しとして拾い、実行に回していた）
     const toolNames = new Set((body.tools ?? []).flatMap((t) => (t.function?.name ? [t.function.name] : [])));
     const knownTool = (name: string): boolean => toolNames.has(name);
@@ -1792,6 +1807,16 @@ export class InProcRuntime implements LocalRuntime {
     }
     const useTools = Object.keys(functions).length > 0;
     // 答えの形（JSON Schema）を文法で縛る。ツールを渡すときは縛らない（ライブラリは両方を一緒に受けない）。作れなければ縛らずに続ける
+    const readHead = async (): Promise<void> => {
+      if (!useTools || this.#opts.keepHead === false) return;
+      try {
+        const placed = await keepHead(lane, history, asked, functions, signal, window);
+        if (placed.length > 0) this.#opts.onLog?.(`${ref}: 頼みの頭（${placed.at(-1)} トークンまで）を、次の頼みのために残しました`);
+      } catch (e) {
+        // 残せなくても答えは作れる（次の頼みで読み直しになるだけ）。黙らずに続ける
+        this.#opts.onLog?.(`${ref}: 頼みの頭を残せませんでした（${e instanceof Error ? e.message : String(e)}）`);
+      }
+    };
     const grammar = useTools ? undefined : await this.#grammarFor(body.response_format, ref);
 
     // **窓に対して、出せる長さを決め直す。**
@@ -1852,6 +1877,7 @@ export class InProcRuntime implements LocalRuntime {
       let cutAt = -1;
       let paramsRunaway = false;
       try {
+        await readHead();
         ({ text, cutOff } = await askLane(lane, asked, {
           ...opts,
           onTextChunk: (t: string) => {
@@ -1976,6 +2002,7 @@ export class InProcRuntime implements LocalRuntime {
     try {
       chunk({ role: 'assistant' });
       let thought = 0;
+      await readHead();
       ({ cutOff } = await askLane(lane, asked, {
         ...opts,
         // 考えごとの分も含めて、最初の 1 トークンを測る。本文だけ見ていると、
@@ -2129,9 +2156,11 @@ export interface ChatLane {
   promptWithMeta?: (text: string, opts?: PromptOptions) => Promise<{ responseText: string; stopReason?: string }>;
   setChatHistory: (history: unknown[]) => void;
   /** ライブラリが選んだ型。試験の差し替えには無いので、あってもなくてもよい。 */
-  chatWrapper?: { wrapperName?: string };
+  chatWrapper?: WrapperLike;
   /** 読み終えた入力の数。試験のモックには無い。 */
-  sequence?: { nextTokenIndex?: number; tokenMeter?: { usedInputTokens?: number }; needsCheckpoints?: boolean };
+  sequence?: SequenceLike & { tokenMeter?: { usedInputTokens?: number } };
+  /** 読み込んだモデル（トークンに分けるため）。試験のモックには無い。 */
+  model?: { tokenizer?: unknown };
   /** この口が前の回に読ませた形（`carryOver`）。前の続きを使えるかを、次の回に見る。 */
   carried?: Carried;
 }
@@ -2172,6 +2201,8 @@ export class LanePool {
    * `#free` が一度も満ちず、`whenAllIdle` が永久に返らない（切り替えが固まる）。
    */
   #released = 0;
+  /** 会話の続きではない呼び出し（`acquire` の `cold`）に貸している口。返ってきたら、空きの頭に戻す。 */
+  readonly #coldLent = new Set<ChatLane>();
   /** いま動いているぶんが片づくのを待っている人（`target` 回まで返るのを待つ）。 */
   #drainWaiters: Array<{ target: number; resolve: () => void }> = [];
 
@@ -2214,17 +2245,24 @@ export class LanePool {
    * `undefined` を返す（借りない）。
    */
   acquire(
-    { signal, priority = DEFAULT_PRIORITY }: { signal?: AbortSignal; priority?: Priority } = {},
+    { signal, priority = DEFAULT_PRIORITY, cold = false }: { signal?: AbortSignal; priority?: Priority; cold?: boolean } = {},
   ): Promise<ChatLane | undefined> {
     if (this.#closed || signal?.aborted) return Promise.resolve(undefined);
     if (this.#free.length > 0 && this.#allowed(priority)) {
-      return Promise.resolve(this.#lend(this.#free.pop()!, priority));
+      /*
+       * 空きは、最後に返された口が末尾。会話の続きは末尾から借りる（前と同じ口に戻るので、読んだ分をそのまま使える）。
+       * `cold` は、会話の続きではない呼び出し（補助の口に入り切らなかった補助の呼び出し）。頭から借りて、返すときも頭に戻す。
+       * 末尾から貸していたので、会話が最後に使った口を上書きし、会話の次の回は全部を読み直していた
+       */
+      const lane = cold ? this.#free.shift()! : this.#free.pop()!;
+      if (cold) this.#coldLent.add(lane);
+      return Promise.resolve(this.#lend(lane, priority));
     }
     return new Promise<ChatLane | undefined>((resolve) => {
       const waiter: Waiter = {
         rank: priority,
         seq: this.#seq++,
-        give: (lane) => { cleanup(); resolve(lane); },
+        give: (lane) => { cleanup(); if (cold) this.#coldLent.add(lane); resolve(lane); },
         drop: () => { cleanup(); resolve(undefined); },
       };
       const onAbort = (): void => {
@@ -2249,6 +2287,8 @@ export class LanePool {
   release(lane: ChatLane): void {
     const rank = this.#lentTo.get(lane);
     this.#lentTo.delete(lane);
+    // 会話の続きではない呼び出しに貸した口は、空きの頭に戻す（会話が最後に使った口を、末尾に残す）
+    const wasCold = this.#coldLent.delete(lane);
     if (rank !== undefined && rank >= OPPORTUNISTIC) this.#lowHeld -= 1;
     // **一本返るたびに数える。**待っている切り替えは、この数で「片づいた」を見る。
     this.#released += 1;
@@ -2263,7 +2303,7 @@ export class LanePool {
       next!.give(this.#lend(lane, next!.rank));
       return;
     }
-    this.#free.push(lane);
+    if (wasCold) this.#free.unshift(lane); else this.#free.push(lane);
   }
 
   /**

@@ -79,6 +79,14 @@ describe('繋がらなかった理由から、次の手を言う', () => {
     assert.match(connectHint('10000ms で返事がありませんでした（initialize）。相手の側では実行されたかもしれません', remote) ?? '', /返事が来ませんでした/);
     assert.match(connectHint('その命令がありません: npx', { command: 'npx' }) ?? '', /起こせません/);
   });
+  test('**本物の相手が返した文で、トークンの形でない値と、通らないトークンを言い分ける**', () => {
+    // 2027-01-02 に、本物の https://api.githubcopilot.com/mcp/ へ、形の違う値と、形だけ合った作り物の値を出して、返った文
+    const malformed = '400 Bad Request: bad request: Authorization header is badly formatted';
+    const rejected = '401 Unauthorized: unauthorized: token authentication failed';
+    assert.match(connectHint(malformed, remote) ?? '', /トークンの形ではありません/);
+    assert.match(connectHint(rejected, remote) ?? '', /トークンが違うか、期限が切れています/);
+    assert.equal(connectHint('400 Bad Request: unknown tool', remote), undefined, '別の 400 にまで、トークンの手を言っている');
+  });
   test('分からない理由には、手を作らない', () => {
     assert.equal(connectHint('理由は不明', remote), undefined);
   });
@@ -109,8 +117,30 @@ describe('繋いだ直後に確かめる', () => {
     const got = await connect({ id: 'github', verify: true, secrets: { GITHUB_TOKEN: GOOD } });
     assert.equal(got.status, 200, got.raw);
     assert.deepEqual(got.body.missing, []);
-    assert.deepEqual(got.body.test, { ok: true, tools: fake.tools.length, remote: true });
+    // 偽の相手は 5 つ持っていて、そのうち 1 つ（merge_pull_request）は、本体が既定では配らない（src/mcp/tool-sets.ts）
+    assert.equal(fake.tools.length, 5);
+    assert.deepEqual(got.body.test, { ok: true, tools: 4, remote: true, withheld: 1 });
     assert.ok(!got.raw.includes(GOOD), '返事にトークンが出ている');
+  });
+
+  test('**設定に手で書いた tools は、繋ぎ直しても残り、その場の確かめにも効く**', async () => {
+    const path = process.env.AAS_CONFIG!;
+    type Saved = { mcp: { servers: Record<string, Record<string, unknown>> } };
+    const config = JSON.parse(await readFile(path, 'utf8')) as Saved;
+    config.mcp.servers.github!.tools = ['*'];
+    await writeFile(path, JSON.stringify(config, null, 2));
+    try {
+      const got = await connect({ id: 'github', verify: true, secrets: { GITHUB_TOKEN: GOOD } });
+      // `*` は全部。押した答えが「4 件に絞っています」と言うと、設定に書いたことと食い違う（効くのは立ち上げ直したあと、になる）
+      assert.deepEqual(got.body.test, { ok: true, tools: 5, remote: true }, '設定の tools が、押した答えの確かめに効いていない');
+      const saved = JSON.parse(await readFile(path, 'utf8')) as Saved;
+      assert.deepEqual(saved.mcp.servers.github!.tools, ['*'], '繋ぎ直しで、設定の tools が消えた');
+    } finally {
+      // あとの試験は、既定の組で見る
+      const back = JSON.parse(await readFile(path, 'utf8')) as Saved;
+      delete back.mcp.servers.github!.tools;
+      await writeFile(path, JSON.stringify(back, null, 2));
+    }
   });
 
   test('verify を付けなければ、今までどおり書くだけ（相手に届かない）', async () => {
