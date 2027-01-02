@@ -2128,14 +2128,16 @@ export class InProcRuntime implements LocalRuntime {
        * 上限で切れたこと、本文に出ない分（ツールの呼び出しを組んだ分）を残す。work（run 46225635501）で、出力 2 トークンに
        * 633 秒かかり、上限で切れたのか記録から言えなかった（呼び出しを組む分は onResponseChunk に来ない）
        */
+      const at = lane.sequence?.nextTokenIndex;
+      const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : 0;
       if (cutOff) {
-        const at = lane.sequence?.nextTokenIndex;
-        const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : undefined;
         this.#opts.onLog?.(`出力の上限（${capped} トークン）で切れました` + (hidden ? `（本文に出ない分 ${hidden} トークン。ツールの呼び出しを組んでいた分）` : ''));
       }
-      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated }));
+      // 出力の速さは、書いた全部で数える（本文の分だけだと、ツールを呼んだ回が「2 トークン・0.2 tok/s」になり、遅く見える）
+      const made = generated + hidden;
+      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated: made }));
       // 生成の速さを覚える（次の計画の目安を、実測で置き換える）。数トークンの生成は入れない
-      if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, generated, (ended - firstAt) / 1000);
+      if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, made, (ended - firstAt) / 1000);
       finish();
     } catch (e) {
       if (signal.aborted) { res.end(); return; }
