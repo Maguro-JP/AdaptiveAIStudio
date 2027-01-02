@@ -77,14 +77,15 @@ const PLAIN_TYPES: ReadonlySet<string> = new Set(['string', 'number', 'integer',
 /** 文字列の、長さや形の縛り。型を並びにすると、文法がこの縛りを読まなくなるので、null との二択で包む。 */
 const STRING_LIMITS: readonly string[] = ['minLength', 'maxLength', 'format', 'pattern'];
 
-/** その形が、もう null を書けるか。 */
-function allowsNull(prop: Record<string, unknown>): boolean {
+/** その形が、null を書けるか。 */
+export function allowsNull(prop: unknown): boolean {
+  if (!isRecord(prop)) return false;
   if (prop.type === 'null' || (Array.isArray(prop.type) && prop.type.includes('null'))) return true;
   if (Array.isArray(prop.enum) && prop.enum.includes(null)) return true;
   if ('const' in prop && prop.const === null) return true;
   for (const key of ['oneOf', 'anyOf']) {
     const list = prop[key];
-    if (Array.isArray(list) && list.some((s) => isRecord(s) && allowsNull(s))) return true;
+    if (Array.isArray(list) && list.some(allowsNull)) return true;
   }
   return false;
 }

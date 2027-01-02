@@ -11,6 +11,8 @@
  *
  * 直すのは、並びを作る所（`generateContextState`）1 つ。入力の長さを数える所（`inputTokens`）も、頭を残す所（`keepHead`）も、
  * ライブラリの生成も、同じ所を通る。渡す履歴の形は変えないので、型を直せない相手では、今までどおり一言が効く。
+ *
+ * Qwen3.5・3.6 は、会話を丸ごと公式の型で書くので、ここを通らない（`qwen-official.ts`）。通るのは、ライブラリの型で呼ばせる、ほかのモデル。
  */
 import type { WrapperLike } from './keep-head.ts';
 

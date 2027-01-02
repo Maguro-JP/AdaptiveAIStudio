@@ -9,7 +9,7 @@
  * ここでは、ライブラリに渡す前に、同じ並びを頭の終わりまで読ませて、そこにチェックポイントを置く。読む並びは変わらないので、
  * 答えは変わらない。置く所は、上の層に聞かずに決める。
  *
- * - ツールの定義の終わり（型がツールを先に書くモデルだけ。`toolsFirst`）
+ * - ツールの定義の終わり（型がツールの定義を決まりより先に書くモデルだけ。`qwen-official.ts`）
  * - 前に読んだ並びと食い違う所（前の頼みと同じだった部分の終わり。次の頼みも、同じ所で食い違うことが多い）
  */
 
@@ -41,8 +41,7 @@ export interface WrapperLike {
   /** Qwen の型の版（'3' / '3.5'）。 */
   variation?: string;
   generateContextState?: (o: { chatHistory: unknown[]; availableFunctions?: unknown }) => ContextState;
-  generateAvailableFunctionsSystemText?: (functions: unknown, o: { documentParams?: boolean }) => { toJSON: () => unknown };
-  addAvailableFunctionsSystemMessageToHistory?: (history: readonly unknown[], functions?: unknown, o?: { documentParams?: boolean }) => readonly unknown[];
+  settings?: { segments?: { thought?: { openOnResponseStart?: boolean } } };
   /** ツールの結果の文字を、JSON の文字列に直さずに書くか（`tool-turns.ts`。ライブラリの公開していない口。3.22.5 で見た）。 */
   _flatFunctionResultString?: boolean;
 }
@@ -71,23 +70,6 @@ export interface HeadLane {
   model?: { tokenizer?: unknown };
 }
 
-/**
- * Qwen3.5 の型で、ツールの定義を決まりより先に書かせる。書き換えたら true。
- *
- * モデルに入っている公式の型（GGUF の `tokenizer.chat_template`。2B・4B・9B で見た）は、ツールの定義を先、決まりを後に書く。
- * ライブラリ（3.22.4）の型は逆に書く。逆だと、決まりの末尾（作業場の様子・repo map）が変わるたびに、後ろのツールの定義まで
- * 読み直しになる。Qwen3 の公式の型は、決まりが先なので、そのままにする。
- */
-export function toolsFirst(wrapper: WrapperLike | undefined): boolean {
-  if (wrapper?.wrapperName !== 'Qwen' || wrapper.variation !== '3.5') return false;
-  if (!wrapper.generateAvailableFunctionsSystemText || !wrapper.addAvailableFunctionsSystemMessageToHistory) return false;
-  wrapper.addAvailableFunctionsSystemMessageToHistory = (history, functions, { documentParams = true } = {}) => {
-    if (!functions || Object.keys(functions).length === 0) return history;
-    return [{ type: 'system', text: wrapper.generateAvailableFunctionsSystemText!(functions, { documentParams }).toJSON() }, ...history];
-  };
-  return true;
-}
-
 function commonLength(a: Tokens, b: Tokens): number {
   let n = 0;
   while (n < a.length && n < b.length && a[n] === b[n]) n += 1;
@@ -110,7 +92,9 @@ export function inputTokens(lane: HeadLane, history: readonly unknown[], asked: 
  * `full` は、次に読ませる並び（`inputTokens`）。
  */
 export async function keepHead(lane: HeadLane, full: readonly unknown[], o: {
-  functions: unknown; signal: AbortSignal; contextSize: number;
+  /** ツールの定義は同じで、決まりと問いだけが違う並び（トークン）。`full` との共通の長さが、ツールの定義の終わりになる。 */
+  sample: readonly unknown[];
+  signal: AbortSignal; contextSize: number;
   /** ツールの定義の分を、ファイルから戻し、ファイルに残す（立ち上げ直したあとの最初の頼みのため）。 */
   store?: HeadStore | undefined;
   /** 一区切り読むごとに呼ぶ（画面の進みのため）。 */
@@ -123,7 +107,7 @@ export async function keepHead(lane: HeadLane, full: readonly unknown[], o: {
   if (full.length >= o.contextSize) return [];
   const at = (): number => seq.nextTokenIndex ?? 0;
   // ツールを先に書かない型では、見本と同じなのは始まりの数トークンだけなので、0 にする
-  const common = commonLength(full, inputTokens(lane, [{ type: 'system', text: '.' }], '.', o.functions) ?? []);
+  const common = commonLength(full, o.sample);
   const tools = common >= HEAD_MIN && common < full.length ? common : 0;
   const held = at();
   const same = seq.compareContextTokens([...full]).firstDifferentIndex;

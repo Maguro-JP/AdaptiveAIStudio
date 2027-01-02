@@ -92,6 +92,7 @@ export class Conversation {
     this.history.length = 0;
     this.history.push(...messages);
     this.lastTurn = undefined;
+    this.diffs.clear();
   }
 
   /**
@@ -104,5 +105,6 @@ export class Conversation {
   reset(): void {
     this.history.length = 0;
     this.lastTurn = undefined;
+    this.diffs.clear();
   }
 }

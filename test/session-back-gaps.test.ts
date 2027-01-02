@@ -3,6 +3,7 @@
  *
  * - 利用者が止めた回を、答えていたモデルの失敗として成績に付けた（止めることの多いモデルほど選ばれにくくなった）
  * - 立ち上げ直後の最初の依頼で下調べが 2 秒に間に合わないと、黙って確かめのコマンドを決めず、確かめを飛ばした
+ * - 拒んだ書き込みの差分が残り、同じファイルへの「変更なし」の書き込みの回に、変わった物として会話に出た（B-144）
  *
  * CLI の `/do` が提案文を利用者の言葉として判じ手に渡していた件と、前の回の「元から落ちていた」を「確かめていない」と写していた件は、
  * 端末を通す試験と判じ手の偽物が要るので書いていない（確かめていない）。
@@ -79,5 +80,32 @@ test('**下調べが 2 秒に間に合わなくても、確かめのコマンド
     }
   } finally {
     Prefetcher.prototype.snapshotWithin = original;
+  }
+});
+
+test('**拒んだ書き込みの差分を、あとの「変更なし」の回に、変わった物として出さない**', { timeout: 60_000 }, async () => {
+  const root = await tempDir('aas-session-back-denied-');
+  await writeFile(join(root, 'a.txt'), 'もと\n');
+  const write = (content: string) => ({ name: 'write_file', args: { path: 'a.txt', content } });
+  const fake = await startFakeServer({ kind: 'steps', calls: [{ name: 'read_file', args: { path: 'a.txt' } }, write('拒まれる中身\n'), write('もと\n')], then: '終わりました。' });
+  try {
+    const session = await Session.create({
+      providers: [{ id: 'p', kind: 'openai-compatible', baseUrl: fake.baseUrl, locality: 'local', models: ['m'] }],
+      candidates: ['p:m'],
+      runtime: { kind: 'none' },
+      agent: { root, approval: 'ask', verify: { enabled: false }, maxTurns: 6 },
+      initiative: { enabled: false },
+    } as never, { approve: (req) => Promise.resolve(req.kind !== 'write') });
+    const ends: string[] = [];
+    const diffs: unknown[] = [];
+    for await (const ev of session.send('a.txt を直して')) {
+      if (ev.type === 'toolEnd') ends.push(ev.summary);
+      if (ev.type === 'diff') diffs.push(ev);
+    }
+    await session.close();
+    assert.match(ends.join('\n'), /拒否しました[\s\S]*変更なし/, `前提: 拒まれたあとに、変更なしの書き込みが来ていない: ${ends}`);
+    assert.deepEqual(diffs, [], '書いていない中身を、変わった物として出した');
+  } finally {
+    await fake.close();
   }
 });

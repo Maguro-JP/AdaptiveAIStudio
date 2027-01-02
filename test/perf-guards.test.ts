@@ -121,6 +121,8 @@ test('起動で読む .ts の量は、上限の内', async () => {
   assert.ok(!seen.has(join(root, 'src/harness/command-boundary.ts')), '命令を読む部分（src/harness/command-boundary.ts）を、起動で読んでいます');
   // 清掃員の守りは、その役職のツールが最初に呼ばれたときに読み込む（守りは、命令を読む部分と package.json の読み方まで連れてくる）
   assert.ok(!seen.has(join(root, 'src/agent/cleanup.ts')), '清掃員の守り（src/agent/cleanup.ts）を、起動で読んでいます');
+  // 脆弱性の見回りは、暇なときに見回る回で読み込む
+  assert.ok(!seen.has(join(root, 'src/agent/security-watch.ts')), '脆弱性の見回り（src/agent/security-watch.ts）を、起動で読んでいます');
 });
 
 test('配置の計画は、補助の口の KV を数える', () => {

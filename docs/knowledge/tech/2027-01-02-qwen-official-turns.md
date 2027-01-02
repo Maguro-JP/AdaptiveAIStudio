@@ -1,7 +1,7 @@
 # 手元のモデルに読ませる会話は、GGUF に入っている公式の型の出力と、1 文字ずつ並べて確かめる
 
 - 日付: 2027-01-02
-- 語: Qwen3.5,node-llama-cpp,chat_template,並び,ツールの結果,tool_response,促しの一言,会話の型
+- 語: Qwen3.5,Qwen3.6,node-llama-cpp,chat_template,並び,ツールの結果,tool_response,ツールの引数,parameter,促しの一言,会話の型
 
 ## 情報
 
@@ -28,6 +28,25 @@
   - `prompt()` は人の言葉を必ず要るので、渡した一言が、利用者の回として結果のあとに入る
   - 履歴の、呼び出しで終わる返事を閉じるときに、空の返事の回（`<|im_start|>assistant\n<|im_end|>`）が入る
 - Jinja の型は、`@huggingface/jinja`（npm）の `Template` で、そのまま動かせる。ライブラリと一緒に入っている
+- 呼び出しは、公式では、引数を 1 つずつ、生の文字で書く。文字はそのまま、並びと入れ物は JSON、数と真偽は Python の `str()` の形（`20`、`True`）。本物の 4B も、自分で `True` と書く。JavaScript の Jinja で動かすと `true` になるので、見本は Python の jinja2 で作る
+- 公式の形で書く 4B は、付けなくてよい引数を、書かずに済ませる（GitHub のツールと同じ名前と引数の 4 つの頼みで、付けた引数は頼みに在る物だけ）。外のツールの付けない引数は「値か null」の形で見せているので、`null`・`None` と書いたときは、付けなかったのと同じに読む
+
+```
+<tool_call>
+<function=edit_file>
+<parameter=path>
+greet.js
+</parameter>
+<parameter=find>
+"Hello, "
+</parameter>
+</function>
+</tool_call>
+```
+
+- node-llama-cpp 3.22.5 の型（`QwenChatWrapper`、variation `3.5`）は、`<parameter=params>` の中に、引数を全部まとめた 1 つの JSON を書かせる。付けなくてよい引数も、全部書かせる（文法が、全部の名前を必須にするため）
+- ツールの定義の文も違う。公式は、決まり（system）の前に `# Tools` で始まる英語の文と、`<tools>` の中に 1 行 1 つの JSON を置く。ライブラリは、決まりの後に自分の文を置く
+- 型の版は 3 通り在った（2027-01-02 に、配布元の GGUF の先頭 26MB だけを取って比べた）。3.5 の 4B と 9B は同じ。3.5 の 27B と 35B-A3B は、考えごとを書くかの既定だけが逆。3.6 の 27B と 35B-A3B は、それに加えて、始めに 2 つ続く決まりを 1 つにまとめ、途中の決まりは断らずに黙って読み飛ばし（3.5 は断る）、前の返事の考えごとを残す指定（`preserve_thinking`）を持つ。ツールの定義・呼び出し・結果の書き方は、どれも同じ。ライブラリは、5 つとも `Qwen`・`3.5` と見分ける
 
 ## 知識
 

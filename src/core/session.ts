@@ -36,7 +36,6 @@ import { createShowFileTool, type ShowHook } from '../agent/tools/show.ts';
 import { createReplaceSelectionTool, type SelectionSource, type PatchHook } from '../agent/tools/patch.ts';
 import { createRunCommandTool } from '../agent/tools/shell.ts';
 import { createFetchUrlTool } from '../agent/tools/network.ts';
-import { watchSecurity, describeSecurityWatch, osvAccess, type OsvOptions } from '../agent/security-watch.ts';
 import { createDeliberateTool } from '../agent/tools/deliberate.ts';
 import { buildInspector } from './inspector-setup.ts';
 import { startMcpServers, connectInto, isStarting, whenStarted } from './mcp-setup.ts';
@@ -1239,18 +1238,6 @@ export class Session {
   }
 
   /**
-   * 脆弱性の見回りで、既知の脆弱性を照会してよいか（決まりは `osvAccess`。考えごとの外を読む決まりと揃える）。
-   * 設定と考えごとの選択肢を、そのまま渡す。
-   */
-  #osvAccess(signal: AbortSignal): OsvOptions | { skipped: string } {
-    return osvAccess({
-      network: this.config.network,
-      approval: this.config.agent?.approval,
-      approveThinking: this.#opts.approveThinking,
-    }, signal);
-  }
-
-  /**
    * 暇なときの思考。
    *
    * 何を考えるかはハーネス側のスケジューラが決める。
@@ -1342,8 +1329,15 @@ export class Session {
     // 検問を通した番号だけを渡す（安全担当に外へ出る道を持たせない。照会をやめる設定なら照会しない）
     if (mode.id === 'watch') {
       try {
-        const report = await watchSecurity(this.root, { osv: this.#osvAccess(ac.signal) });
-        context = `${context}\n\n${describeSecurityWatch(report)}`;
+        // 見回りの部分は、見回るときに読み込む（起動で読む量の上限は `test/perf-guards.test.ts`）
+        const { osvAccess, watchSecurity, describeSecurityWatch } = await import('../agent/security-watch.ts');
+        // 照会してよいかは、設定と考えごとの選択肢をそのまま渡して決める（考えごとの外を読む決まりと揃える）
+        const osv = osvAccess({
+          network: this.config.network,
+          approval: this.config.agent?.approval,
+          approveThinking: this.#opts.approveThinking,
+        }, ac.signal);
+        context = `${context}\n\n${describeSecurityWatch(await watchSecurity(this.root, { osv }))}`;
       } catch (e) {
         // 数えられなかったことを「何も無かった」と渡さない
         context = `${context}\n\n機械が事実を数えられませんでした（${e instanceof Error ? e.message : String(e)}）。依存・鍵の形・危ない呼び出しは、どれも確かめていません。`;
@@ -2556,11 +2550,12 @@ export class Session {
 
   /** 書き換えが通ったら、その差分を出来事にする。 */
   #diffFor(name: string, args: unknown, isError: boolean, conv: Conversation = this.#conv): (SessionEvent & PlanEvent & { type: 'diff' }) | undefined {
-    if (isError || !isWriteTool(name)) return undefined;
+    if (!isWriteTool(name)) return undefined;
     const path = (args as { path?: unknown }).path;
     if (typeof path !== 'string') return undefined;
+    // 通らなかった書き込みの分も、ここで手放す（残すと、同じファイルへの「変更なし」の回に、変わった物として出る。B-144）
     const found = this.#takeDiff(path, conv);
-    if (!found) return undefined;
+    if (isError || !found) return undefined;
     const { added, removed } = diffStat(found.diff);
     return { type: 'diff', path, diff: found.diff, added, removed, created: found.created };
   }

@@ -12,8 +12,11 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
 import { headStore, KEEP_HEADS } from '../src/runtime/head-store.ts';
-import { HEAD_STEP, inputTokens, keepHead, toolsFirst, type HeadLane, type SequenceLike } from '../src/runtime/keep-head.ts';
+import { HEAD_STEP, inputTokens, keepHead, type HeadLane, type SequenceLike } from '../src/runtime/keep-head.ts';
+import { useOfficial, withTools } from '../src/runtime/qwen-official.ts';
+import { textParts } from './llama-text.ts';
 import { tempDir } from './tmp.ts';
+import { until } from './until.ts';
 
 const running: InProcRuntime[] = [];
 afterEach(async () => { for (const r of running.splice(0)) await r.shutdown(); });
@@ -51,16 +54,10 @@ class Seq {
 }
 afterEach(() => { Seq.onLoad = (h) => h; Seq.onSave = () => undefined; Seq.onRead = () => undefined; });
 
-/** ライブラリの型の代わり。 */
+/** ライブラリの型の代わり。本体が、公式の並びに直して使う（ツールの定義が、決まりより先に来る）。 */
 const wrapper = () => ({
   wrapperName: 'Qwen', variation: '3.5',
-  generateAvailableFunctionsSystemText: (f: unknown) => ({ toJSON: () => `[${JSON.stringify(f)}]` }),
-  addAvailableFunctionsSystemMessageToHistory: (h: readonly unknown[], _f?: unknown): readonly unknown[] => h,
-  generateContextState(c: { chatHistory: unknown[]; availableFunctions?: unknown }) {
-    const text = (this.addAvailableFunctionsSystemMessageToHistory(c.chatHistory, c.availableFunctions) as Item[])
-      .map((i) => `<${i.type}>${i.text ?? (i.response ?? []).join('')}`).join('\n');
-    return { contextText: { tokenize: () => [...text].map((ch) => ch.codePointAt(0)!) as unknown[] } };
-  },
+  generateContextState: (c: { chatHistory: unknown[]; availableFunctions?: unknown }) => ({ contextText: textParts.LlamaText(JSON.stringify(c)) }),
 });
 
 const toolNamed = (name: string) => [{ type: 'function', function: { name, description: '説明。'.repeat(300), parameters: { type: 'object', properties: {} } } }];
@@ -78,6 +75,7 @@ async function boot(state: string, models: string, o: Launch = {}) {
         createContext: async () => ({ getSequence: () => { const q = new Seq(); seqs.push(q); return q; }, dispose }),
       }),
     }),
+    ...textParts,
     LlamaChatSession: class {
       readonly sequence: Seq;
       readonly model = { tokenizer: {} };
@@ -246,11 +244,11 @@ describe('ファイルを溜めない', () => {
 });
 
 describe('頼みが途中で止まる・重なるとき', () => {
-  const functions = (name: string) => ({ common: { description: '同じ説明。'.repeat(100) }, [name]: { description: '説明。'.repeat(300) } });
+  const tools = (name: string) => [{ name: 'common', description: '同じ説明。'.repeat(100) }, { name, description: '説明。'.repeat(300) }];
   /** 口 1 本と、立ち上げ 1 回ぶんの部品。`dir` を同じにすると、立ち上げ直しになる。 */
   const lane = (dir: string) => {
     const chatWrapper = wrapper();
-    toolsFirst(chatWrapper);
+    useOfficial(chatWrapper, textParts, '');
     const sequence = new Seq();
     const store = headStore({ dir, conditions: 'x', saveAfterMs: 0 });
     const at: HeadLane = { sequence: sequence as unknown as SequenceLike, chatWrapper, model: { tokenizer: {} } };
@@ -259,8 +257,8 @@ describe('頼みが途中で止まる・重なるとき', () => {
       /** ツール 1 組の頼みの頭を読む。読んだトークンの数を返す。 */
       ask: async (tool: string, signal = new AbortController().signal): Promise<number> => {
         const before = sequence.read;
-        const full = inputTokens(at, [{ type: 'system', text: '決' }], '問', functions(tool))!;
-        await keepHead(at, full, { functions: functions(tool), signal, contextSize: 8192, store });
+        const tokens = (rules: string, asked: string) => inputTokens(at, withTools([{ type: 'system', text: rules }], tools(tool)), asked, undefined)!;
+        await keepHead(at, tokens('決', '問'), { sample: tokens('.', '.'), signal, contextSize: 8192, store });
         return sequence.read - before;
       },
     };
@@ -315,11 +313,9 @@ describe('頼みが途中で止まる・重なるとき', () => {
     const { state, models } = await dirs();
     const { rt, ask, logs } = await boot(state, models);
     let release = (): void => undefined;
-    const started = new Promise<void>((begin) => {
-      Seq.onSave = () => { begin(); logs.push('書き始めました'); return new Promise<void>((r) => { release = () => { logs.push('書き終わりました'); r(); }; }); };
-    });
+    Seq.onSave = () => { logs.push('書き始めました'); return new Promise<void>((r) => { release = () => { logs.push('書き終わりました'); r(); }; }); };
     const answer = ask('get_issue').catch(() => '');
-    await started;
+    await until(() => logs.includes('書き始めました'), '書き始める', { timeoutMs: 8_000 });
     const down = rt.unload('a.gguf');
     await new Promise((r) => setTimeout(r, 120)); // 降ろす側の待つ長さ（20ms を 2 回）を過ぎるまで
     release();

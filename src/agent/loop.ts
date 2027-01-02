@@ -312,7 +312,7 @@ export class Agent {
         const rest = mark.push(filter.drain());
         if (rest) { text += rest; yield { type: 'thinking', delta: rest }; }
       } else {
-        const salvage = filter.end((name) => this.#tools.has(name));
+        const salvage = filter.end((name) => this.#tools.has(name), this.#opts.tools.map((t) => t.schema));
         if (salvage.calls.length > 0) mark.newLine();
         const passed = mark.push(salvage.text);
         if (passed) { text += passed; yield { type: 'thinking', delta: passed }; }
@@ -605,8 +605,9 @@ export class Agent {
         } else if (isRecord(call.args) && call.args.__parseError === true) {
           // 上限で切れて壊れたなら、同じ大きさで呼び直しても同じところで切れる。
           result = cutOff
-            ? 'ERROR: 出力の上限で、引数のJSONが途中で切れました。一度に書く量を減らし（小さく分けて）呼び直してください。'
-            : 'ERROR: 引数のJSONが壊れています。正しいJSONで呼び直してください。';
+            ? 'ERROR: 出力の上限で、引数が途中で切れました（実行していません）。一度に書く量を減らし（小さく分けて）呼び直してください。'
+            // 書く形はモデルによって違う（JSON、1 つずつの文字）。違う形を勧めない
+            : 'ERROR: 引数を読めませんでした（呼び出しの形が壊れています。実行していません）。ツールの定義にある形のとおりに、最後まで書いて呼び直してください。';
           isError = true;
         } else if (!isRecord(call.args)) {
           // 物でない引数（文字列に二重に包んだ JSON など）で `{}` として動かすと、「path が必要です」になり、本当の誤りが届かなかった

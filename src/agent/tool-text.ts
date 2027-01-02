@@ -17,6 +17,7 @@
  * 作法を守れないモデルを切り捨てるのではなく、こちらが合わせる。
  * 「モデルを自由に交換できる」は、行儀の悪いモデルも含めての話。
  */
+import { allowsNull, dropNullOptional } from '../mcp/optional-args.ts';
 
 export interface SalvagedCall {
   name: string;
@@ -135,42 +136,118 @@ export function sliceJsonObject(text: string, from: number): string | undefined 
   return undefined; // 閉じていない = まだ途中
 }
 
+/** ツールの定義のうち、引数を読むのに要る分。 */
+interface ToolShape { readonly name: string; readonly parameters?: unknown }
+
+/** 引数の形（JSON Schema）が受ける型。分からなければ空。 */
+function typesOf(shape: unknown): string[] {
+  if (!isRecord(shape)) return [];
+  const own = [shape.type].flat().filter((t): t is string => typeof t === 'string');
+  return [...own, ...[shape.oneOf, shape.anyOf].flat().flatMap(typesOf)];
+}
+
+/** 書かれた文字を、引数の型の値にする。読めなければ、文字のまま返す（何が違うかは、ツールが言う）。付けなかったのと同じなら undefined。 */
+function valueOf(raw: string, shape: unknown): unknown {
+  const types = typesOf(shape);
+  const text = raw.trim();
+  // 外のツールの付けない引数は、null を書ける形で見せている（`nullableOptional`）。文字の "null" として、相手に送らない
+  if ((text === 'null' || text === 'None') && allowsNull(shape)) return null;
+  if (types.includes('string')) return isRecord(shape) && Array.isArray(shape.enum) ? text : raw;
+  // 型の書いていない引数は、入れ物か並びに見えるときだけ JSON として読む
+  if (types.length === 0 && !(isRecord(shape) && /^[[{]/.test(text))) return raw;
+  if (text === '' || text === 'null' || text === 'None') return undefined;
+  if (types.includes('boolean') && /^(?:true|false)$/i.test(text)) return text.toLowerCase() === 'true';
+  const parsed = tryParse(text);
+  return parsed === undefined ? raw : parsed;
+}
+
+const XML_OPEN = /(?:<tool[_▁]call>\s*)?<function=([^>\n]+)>\n?/g;
+const XML_PARAMETER = /\s*<parameter=([^>\n]+)>\n?/y;
+/** 引数の終わり。次の引数か、呼び出しの終わりが続く物だけを見る（書き込む中身に、同じ綴りが在りうる）。引数だけを閉じ忘れた物も受ける。 */
+const XML_PARAMETER_END = /\n?<\/parameter>(?=\s*(?:<parameter=|<\/function>|<\/tool[_▁]call>|$))|(?=\n<\/function>\s*(?:<\/tool[_▁]call>|$))/g;
+const XML_CLOSE = /\s*(?:<\/function>\s*<\/tool[_▁]call>|<\/function>|<\/tool[_▁]call>)/y;
+
+/** `from` から読めれば、その結果と、読み終えた所を返す。 */
+function readAt(pattern: RegExp, text: string, from: number): { m: RegExpExecArray; end: number } | undefined {
+  pattern.lastIndex = from;
+  const m = pattern.exec(text);
+  return m ? { m, end: m.index + m[0].length } : undefined;
+}
+
+export interface XmlCall {
+  name: string;
+  /** 呼び出しの始まり、名前を読み終えた所、呼び出しを読み終えた所（文字の位置）。 */
+  start: number;
+  body: number;
+  end: number;
+  /** 引数。最後まで読めなかった呼び出しには無い。 */
+  args?: Record<string, unknown>;
+}
+
+/**
+ * Qwen の XML の形の呼び出し（`<tool_call><function=名前><parameter=鍵>値</parameter></function></tool_call>`）を、`from` から 1 つ読む。
+ *
+ * 値は、ツールの定義の型で読む。文字の引数は、書いたまま受ける（JSON として読むと、`"Hello, "` の引用符が外れ、`123` が数になって、
+ * 直す場所に当たらなかった）。`cut` は、言い終える前に切れたか（閉じていない呼び出しは、まだ続きが在りうる）。
+ */
+export function readXmlCall(text: string, tools: readonly ToolShape[], { from = 0, cut = false } = {}): XmlCall | undefined {
+  const open = readAt(XML_OPEN, text, from);
+  if (!open) return undefined;
+  const name = open.m[1]!.trim();
+  const unread: XmlCall = { name, start: open.m.index, body: open.end, end: text.length };
+  const given = tools.find((t) => t.name === name)?.parameters;
+  const schema = isRecord(given) ? given : undefined;
+  const shapes = isRecord(schema?.properties) ? schema.properties : {};
+  const args: Record<string, unknown> = {};
+  let at = open.end;
+  for (let p = readAt(XML_PARAMETER, text, at); p; p = readAt(XML_PARAMETER, text, at)) {
+    const end = readAt(XML_PARAMETER_END, text, p.end);
+    if (!end) return unread;
+    const key = p.m[1]!.trim();
+    const value = valueOf(text.slice(p.end, end.m.index), shapes[key]);
+    if (value !== undefined) args[key] = value;
+    at = end.end;
+  }
+  const close = readAt(XML_CLOSE, text, at);
+  // 閉じる記号を書き忘れて言い終えた物は、引数が全部そろっていれば受ける
+  if (!close && (cut || text.slice(at).trim() !== '')) return unread;
+  return { ...unread, end: close?.end ?? text.length, args: dropNullOptional(args, schema) };
+}
+
+/** XML の形の呼び出しを全部抜き出す。読めない物と、ツールに無い名前は、本文に残す。 */
+function extractXmlCalls(text: string, tools: readonly ToolShape[], known?: (name: string) => boolean): Salvage {
+  const calls: SalvagedCall[] = [];
+  let rest = '';
+  let at = 0;
+  for (let got = readXmlCall(text, tools); got; got = readXmlCall(text, tools, { from: at })) {
+    const taken = got.args && (!known || known(got.name)) ? { name: got.name, args: got.args } : undefined;
+    const next = taken ? got.end : got.body;
+    rest += text.slice(at, taken ? got.start : next);
+    if (taken) calls.push(taken);
+    at = next;
+  }
+  return { text: rest + text.slice(at), calls };
+}
+
 /**
  * 本文からツール呼び出しを抜き出す。
- * 抜き出せた分だけを本文から取り除き、残りは人に見せる。
+ * 抜き出せた分だけを本文から取り除き、残りは人に見せる。`tools` は、XML の形の引数を読むための定義。
  */
-export function extractToolCalls(text: string, known?: (name: string) => boolean): Salvage {
+export function extractToolCalls(text: string, known?: (name: string) => boolean, tools: readonly ToolShape[] = []): Salvage {
   /*
    * **考えの中は呼び出しではない。**`<think>` の中で「例えば … と書ける」と書いた形を本物の呼び出しとして拾い、実行に回していた。
    * 考えの部分（閉じないまま終わったものは終わりまで）は、呼び出しを探す前に外し、本文にも残さない
    */
   const thinking = /<think>[\s\S]*?(?:<\/think>|$)/g;
   if (thinking.test(text)) {
-    const inner = extractToolCalls(text.replace(thinking, ''), known);
+    const inner = extractToolCalls(text.replace(thinking, ''), known, tools);
     return { text: inner.calls.length > 0 ? inner.text : text.replace(thinking, '').trim(), calls: inner.calls };
   }
-  /*
-   * Qwen の XML の形（`<tool_call><function=名前><parameter=鍵>値</parameter></function></tool_call>`）。JSON の形しか読まず、
-   * 呼び出しにならないまま生の記述が本文に出ていた。値は JSON として読めればその値、読めなければ文字のまま
-   */
-  const xml = /<tool[_▁]call>\s*<function=([A-Za-z][\w-]*)>([\s\S]*?)<\/function>\s*(?:<\/tool[_▁]call>|$)/g;
-  if (xml.test(text)) {
-    xml.lastIndex = 0;
-    const found: SalvagedCall[] = [];
-    const rest = text.replace(xml, (whole, name: string, body: string) => {
-      if (known && !known(name)) return whole;
-      const args: Record<string, unknown> = {};
-      for (const m of body.matchAll(/<parameter=([A-Za-z_][\w-]*)>\n?([\s\S]*?)\n?<\/parameter>/g)) {
-        const raw = m[2]!;
-        try { args[m[1]!] = JSON.parse(raw); } catch { args[m[1]!] = raw; }
-      }
-      found.push({ name, args });
-      return '';
-    });
-    if (found.length > 0) {
-      const tail = extractToolCalls(rest, known);
-      return { text: tail.calls.length > 0 ? tail.text : tidy(rest), calls: [...found, ...tail.calls] };
-    }
+  // Qwen の XML の形。JSON の形しか読まず、呼び出しにならないまま生の記述が本文に出ていた
+  const xml = extractXmlCalls(text, tools, known);
+  if (xml.calls.length > 0) {
+    const tail = extractToolCalls(xml.text, known, tools);
+    return { text: tail.calls.length > 0 ? tail.text : tidy(xml.text), calls: [...xml.calls, ...tail.calls] };
   }
   const calls: SalvagedCall[] = [];
   let out = '';
@@ -263,15 +340,15 @@ export class ToolTextFilter {
     return combined.slice(0, at);
   }
 
-  /** 終わり。溜めた分から呼び出しを拾い、残った本文を返す。`known` を渡すと、ツールに在る名前だけを拾う。 */
-  end(known?: (name: string) => boolean): Salvage {
+  /** 終わり。溜めた分から呼び出しを拾い、残った本文を返す。`known` を渡すと、ツールに在る名前だけを拾う。`tools` は引数を読むための定義。 */
+  end(known?: (name: string) => boolean, tools?: readonly ToolShape[]): Salvage {
     const held = this.#held;
     this.#held = '';
     this.#holding = false;
     // 閉じないまま終わった考えは、捨てる
     this.#thinking = undefined;
     if (held === '') return { text: '', calls: [] };
-    return extractToolCalls(held, known);
+    return extractToolCalls(held, known, tools);
   }
 
   /** 溜めている分をそのまま吐き出す。拾わずに見せると決めたとき用。 */
