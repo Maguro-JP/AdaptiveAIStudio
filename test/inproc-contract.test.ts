@@ -14,8 +14,10 @@ import { join } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { installRoot } from '../src/core/home.ts';
-import { toolsFirst, type WrapperLike } from '../src/runtime/keep-head.ts';
+import type { WrapperLike } from '../src/runtime/keep-head.ts';
+import { useOfficial, withTools, type TextParts } from '../src/runtime/qwen-official.ts';
 import { shapeToolTurns } from '../src/runtime/tool-turns.ts';
+import { OFFICIAL_NUDGE, OFFICIAL_TALK, OFFICIAL_TEXT, OFFICIAL_TOOLS } from './qwen-official-fixture.ts';
 import { MID_RULE, MID_RULE_TEXT, NUDGE, OFFICIAL, TALK } from './tool-turns-fixture.ts';
 const LLAMA_LIB = 'node-llama-cpp'; // 型検査に解決させない（src/runtime/inproc.ts 参照）
 
@@ -72,10 +74,25 @@ describe('node-llama-cpp との約束', () => {
     const write = (chatHistory: object[]): string => String(wrapper.generateContextState!({ chatHistory }).contextText);
     // 直す前は違う（ライブラリの側が直ったら、ここが落ちて知らせる。そのときは、こちらの直しを外せる）
     assert.notEqual(write(TALK), OFFICIAL);
-    assert.equal(toolsFirst(wrapper), true);
     assert.equal(shapeToolTurns(wrapper, NUDGE), true);
     assert.equal(write(TALK), OFFICIAL);
     assert.equal(write(MID_RULE), MID_RULE_TEXT);
+  });
+
+  test('Qwen3.5 の型は、本物のライブラリでも、ツールの定義と引数まで公式の並びになる', onlyWithLib, async () => {
+    const lib = await import(pathToFileURL(join(DIST, 'index.js')).href) as TextParts & { QwenChatWrapper: new (o: object) => WrapperLike };
+    const wrapper = new lib.QwenChatWrapper({ variation: '3.5' });
+    assert.equal(wrapper.settings?.segments?.thought?.openOnResponseStart, true, 'ライブラリが、書き始めを考えごとの続きと見なす設定');
+    assert.equal(useOfficial(wrapper, lib, OFFICIAL_NUDGE), true);
+    assert.equal(wrapper.settings?.segments?.thought?.openOnResponseStart, false);
+    const state = wrapper.generateContextState!({ chatHistory: withTools(OFFICIAL_TALK, OFFICIAL_TOOLS) }) as unknown as { contextText: { values: unknown[] }; stopGenerationTriggers: unknown[] };
+    assert.equal(String(state.contextText), OFFICIAL_TEXT);
+    assert.ok(state.stopGenerationTriggers.length > 0, '返事の終わりで止める合図');
+    // 区切りの記号だけを記号として渡す。利用者の文は、ただの文字
+    assert.deepEqual([...new Set(state.contextText.values.filter((v) => typeof v !== 'string').map(String))], ['<|im_start|>', '<|im_end|>']);
+    // 履歴が長いとき、ライブラリは文を自分の形にして渡してくる
+    const shrunk = (lib.LlamaText!('縮めた', '決まり') as { toJSON: () => unknown }).toJSON();
+    assert.match(String(wrapper.generateContextState!({ chatHistory: [{ type: 'system', text: shrunk }, { type: 'model', response: [] }] }).contextText), /^<\|im_start\|>system\n縮めた決まり<\|im_end\|>/);
   });
 
   test('実行ファイルを増やさない、が守られている', onlyWithLib, async () => {

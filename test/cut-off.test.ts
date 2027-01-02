@@ -102,6 +102,12 @@ describe('出力の上限で切れた返事', () => {
     ], { tools: [echo] });
     assert.equal(ran.length, 0, '壊れた引数でツールを動かしている');
     const result = seen[1]!.find((m) => m.role === 'tool');
-    assert.match(result?.content ?? '', /上限で、引数のJSONが途中で切れました/);
+    assert.match(result?.content ?? '', /上限で、引数が途中で切れました/);
+    // 言い終えたのに読めない物には、量ではなく形を直させる。引数の書き方はモデルによって違うので、JSON とは言わない
+    const misshapen = await run([{ calls: [broken], finish: 'toolCalls' }, { text: 'TASK_DONE', finish: 'stop' }], { tools: [echo] });
+    assert.equal(ran.length, 0, '壊れた引数でツールを動かしている');
+    const told = misshapen.seen[1]!.find((m) => m.role === 'tool')?.content ?? '';
+    assert.match(told, /引数を読めませんでした/);
+    assert.doesNotMatch(told, /JSON|小さく分けて/);
   });
 });

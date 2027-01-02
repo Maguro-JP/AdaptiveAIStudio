@@ -142,6 +142,17 @@ describe('エージェントループ', () => {
       '拾ったことを黙っている');
   });
 
+  test('本文に書かれた XML の形の呼び出しは、ツールの定義の型で引数を読む（数は数、文字は書いたまま）', async () => {
+    const { events, root } = await runAgent([
+      { text: '<tool_call>\n<function=read_file>\n<parameter=path>\napp.ts\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>' },
+      { text: '<tool_call>\n<function=write_file>\n<parameter=path>\napp.ts\n</parameter>\n<parameter=content>\n"42"\n</parameter>\n</function>\n</tool_call>' },
+      { text: '直しました。' },
+    ]);
+    const called = events.filter((e) => e.type === 'toolStart').map((e) => e.call.args);
+    assert.deepEqual(called, [{ path: 'app.ts', limit: 20 }, { path: 'app.ts', content: '"42"' }]);
+    assert.equal(await readFile(join(root, 'app.ts'), 'utf8'), '"42"');
+  });
+
   test('呼び出しでない JSON は、そのまま本文として見せる', async () => {
     const { events } = await runAgent([{ text: '既定は {"temperature": 0.2} です。' }]);
     const shown = events.filter((e) => e.type === 'thinking').map((e) => e.delta).join('');

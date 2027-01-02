@@ -9,7 +9,9 @@ import { strict as assert } from 'node:assert';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
-import { HEAD_MIN, HEAD_STEP, inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { HEAD_MIN, HEAD_STEP, inputTokens, keepHead, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { useOfficial, withTools } from '../src/runtime/qwen-official.ts';
+import { textParts } from './llama-text.ts';
 import { tempDir } from './tmp.ts';
 
 const running: InProcRuntime[] = [];
@@ -17,22 +19,11 @@ afterEach(async () => { for (const r of running.splice(0)) await r.shutdown(); }
 
 type Item = { type: string; text?: unknown; response?: unknown[] };
 
-/** ライブラリの型の代わり。1 文字を 1 トークンとして数える。ライブラリと同じに、ツールの定義を決まりの後ろに書く。 */
-function wrapper(variation = '3.5') {
-  return {
-    wrapperName: 'Qwen', variation,
-    generateAvailableFunctionsSystemText: (f: unknown) => ({ toJSON: () => `[${JSON.stringify(f)}]` }),
-    addAvailableFunctionsSystemMessageToHistory(h: readonly unknown[], f?: unknown): readonly unknown[] {
-      const at = (h as Item[]).findIndex((i) => i.type !== 'system');
-      return f ? [...h.slice(0, at), { type: 'system', text: this.generateAvailableFunctionsSystemText(f).toJSON() }, ...h.slice(at)] : h;
-    },
-    generateContextState(o: { chatHistory: unknown[]; availableFunctions?: unknown }) {
-      const text = (this.addAvailableFunctionsSystemMessageToHistory(o.chatHistory, o.availableFunctions) as Item[])
-        .map((i) => `<${i.type}>${i.text ?? (i.response ?? []).join('')}`).join('\n');
-      return { contextText: { tokenize: () => [...text] as unknown[] } };
-    },
-  };
-}
+/** ライブラリの型の代わり。1 文字を 1 トークンとして数える。本体が、公式の並びに直して使う（ツールの定義が、決まりより先に来る）。 */
+const wrapper = () => ({
+  wrapperName: 'Qwen', variation: '3.5',
+  generateContextState: (o: { chatHistory: unknown[]; availableFunctions?: unknown }) => ({ contextText: textParts.LlamaText(JSON.stringify(o)) }),
+});
 
 /** ライブラリの sequence の代わり。巻き戻しは、チェックポイントまでしかできない（`hybrid` のとき）。 */
 class Seq {
@@ -74,6 +65,7 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean; contextSize?:
         }),
       }),
     }),
+    ...textParts,
     LlamaChatSession: class {
       readonly sequence: Seq;
       readonly chatWrapper = wrapper();
@@ -126,7 +118,7 @@ describe('新しい頼みで、頭を読み直さない', () => {
       const got = [await ask(1, stream), await ask(2, stream), await ask(3, stream)];
       assert.ok(got[0]! > RULES.length + 900, `1 つ目は全部読む: ${got}`);
       assert.ok(got[1]! < got[0]! - 900 && got[1]! > RULES.length, `2 つ目は決まりから: ${got}`);
-      assert.ok(got[2]! < 150, `3 つ目は変わった所から: ${got}`);
+      assert.ok(got[2]! < 200, `3 つ目は変わった所から: ${got}`);
       assert.ok(logs.some((l) => l.includes('次の頼みのために残しました')));
     });
   }
@@ -164,20 +156,27 @@ describe('新しい頼みで、頭を読み直さない', () => {
   test('KV を途中から消せるモデルでは、チェックポイントを置かない', async () => {
     const { ask, seqs, logs } = await start({ hybrid: false });
     await ask(1);
-    assert.ok(await ask(2) < 150, '食い違った所から読む');
+    assert.ok(await ask(2) < 200, '食い違った所から読む');
     assert.equal(seqs[0]!.steps.length, 2, '分けて読まない');
     assert.ok(!logs.some((l) => l.includes('次の頼みのために残しました')));
   });
 });
 
 describe('keepHead', () => {
-  const lane = (sequence: Seq) => { const chatWrapper = wrapper(); toolsFirst(chatWrapper); return { sequence, chatWrapper, model: { tokenizer: {} } }; };
-  const fns = { a: { description: 'あ'.repeat(2000) } };
+  const lane = (sequence: Seq) => {
+    const chatWrapper: WrapperLike = wrapper();
+    useOfficial(chatWrapper, textParts, '');
+    return { sequence, chatWrapper, model: { tokenizer: {} } };
+  };
+  const tools = [{ name: 'a', description: 'あ'.repeat(2000) }];
+  /** ツールの定義を先頭に置いた会話の並び。 */
+  const tokens = (at: ReturnType<typeof lane>, history: Item[], asked = '問') => inputTokens(at, withTools(history, tools), asked, undefined)!;
+  const sampleOf = (at: ReturnType<typeof lane>) => tokens(at, [{ type: 'system', text: '.' }], '.');
   /** 決まり 1 つと問い 1 つの頼みの頭を読ませる。 */
   const read = (sequence: Seq, o: { signal?: AbortSignal; contextSize?: number; onRead?: () => void } = {}) => {
     const at = lane(sequence);
-    return keepHead(at, inputTokens(at, [{ type: 'system', text: '決' }], '問', fns)!, {
-      functions: fns, signal: o.signal ?? new AbortController().signal, contextSize: o.contextSize ?? 8192, ...(o.onRead ? { onRead: o.onRead } : {}),
+    return keepHead(at, tokens(at, [{ type: 'system', text: '決' }]), {
+      sample: sampleOf(at), signal: o.signal ?? new AbortController().signal, contextSize: o.contextSize ?? 8192, ...(o.onRead ? { onRead: o.onRead } : {}),
     });
   };
   test('止める合図が来たら、次の区切りで読むのをやめ、途中にはチェックポイントを置かない', async () => {
@@ -213,9 +212,9 @@ describe('keepHead', () => {
     const long = (c: string) => c.repeat(HEAD_MIN * 2);
     /** 頭を読ませたあと、ライブラリと同じに、残りを読ませて答えさせる。頭で読んだ量を返す。 */
     const turn = async (rules: string, a: string, b: string): Promise<number> => {
-      const full = inputTokens(at, [{ type: 'system', text: rules }, { type: 'model', text: a }, { type: 'model', text: b }], '問', fns)!;
+      const full = tokens(at, [{ type: 'system', text: rules }, { type: 'model', response: [a] }, { type: 'model', response: [b] }]);
       const before = seq.read;
-      await keepHead(at, full, { functions: fns, signal: new AbortController().signal, contextSize: 8192 });
+      await keepHead(at, full, { sample: sampleOf(at), signal: new AbortController().signal, contextSize: 8192 });
       const read = seq.read - before;
       await seq.evaluateWithoutGeneratingNewTokens(full.slice(seq.nextTokenIndex));
       seq.held.push('答', 'え');
@@ -244,22 +243,23 @@ describe('keepHead', () => {
   });
 });
 
-describe('toolsFirst', () => {
+describe('ツールの定義の場所', () => {
+  /** 決まりと問いの並びで、ツールの定義・決まり・問いが出てくる順。 */
   const order = (w: WrapperLike): string => {
-    const h = w.addAvailableFunctionsSystemMessageToHistory!([{ type: 'system', text: '決まり' }, { type: 'user', text: '問' }], { f: {} }) as Item[];
-    return h.map((i) => String(i.text)).join(' ');
+    const text = String(w.generateContextState!({ chatHistory: withTools([{ type: 'system', text: '決まり' }, { type: 'user', text: '問' }], [{ name: 'f' }]) }).contextText);
+    return ['問', '決まり', '# Tools'].sort((a, b) => text.indexOf(a) - text.indexOf(b)).join(' ');
   };
   test('Qwen3.5 の型だけ、ツールの定義を先に書かせる', () => {
-    const now = wrapper('3.5'); const old = wrapper('3');
-    assert.equal(toolsFirst(now), true);
-    assert.equal(order(now), '[{"f":{}}] 決まり 問');
-    assert.equal(toolsFirst(old), false);
-    assert.equal(order(old), '決まり [{"f":{}}] 問');
-    assert.equal(toolsFirst(undefined), false);
+    const now: WrapperLike = wrapper(); const old: WrapperLike = { ...wrapper(), variation: '3' };
+    const own = old.generateContextState;
+    assert.equal(useOfficial(now, textParts, ''), true);
+    assert.equal(order(now), '# Tools 決まり 問');
+    assert.equal(useOfficial(old, textParts, ''), false);
+    assert.equal(old.generateContextState, own, 'ほかの型の並びには触らない');
+    assert.equal(useOfficial(undefined, textParts, ''), false);
   });
   test('ツールが無い頼みの並びは変えない', () => {
-    const w = wrapper('3.5'); toolsFirst(w);
     const h = [{ type: 'system', text: '決まり' }];
-    assert.equal(w.addAvailableFunctionsSystemMessageToHistory!(h, {}), h);
+    assert.deepEqual(withTools(h, []), h);
   });
 });

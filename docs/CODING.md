@@ -57,7 +57,8 @@
 
 | 仕組み | どこ |
 |---|---|
-| ツールの呼び出しの形を、文法で縛る（引数の形が JSON Schema から外れない） | `src/runtime/inproc.ts`（node-llama-cpp の関数呼び出し） |
+| Qwen3.5・3.6 には、ツールの定義と呼び出しを、モデルに入っている公式の型のとおりの文字で読ませ、書かせる（引数は 1 つずつ、生の文字で書く。JSON の文字列に直させない）。書いた文字から呼び出しを読み取り、引数の型はツールの定義で決める | `src/runtime/qwen-official.ts` |
+| ほかのモデルでは、ツールの呼び出しの形を、文法で縛る（引数の形が JSON Schema から外れない） | `src/runtime/inproc.ts`（node-llama-cpp の関数呼び出し） |
 | 引数が混ざった書き込みは、書き込まずに、渡し方の例を返す | `src/agent/tools/fs.ts`（`leakedArgs`） |
 | 書いたあとに構文を確かめ、壊れていたら行と誤りを返す（JSON と JavaScript） | `src/agent/tools/syntax.ts` |
 | 出力の上限で切れたら、続きを書かせる。ファイルを変える頼みでコードを本文に書いたまま切れたら、続きではなく、ファイルを書くツールで書かせる | `src/agent/loop.ts` |
