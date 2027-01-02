@@ -12,10 +12,11 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, statfs, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, statfs, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAbsent } from '../harness/put-back.ts';
 import type { SequenceLike } from './keep-head.ts';
+import { renameRetry } from './llama-install.ts';
 
 /** 残しておく数。使った順に新しい物から（ツールの組み合わせ・モデルを替えて戻したときの分。私の推測）。 */
 export const KEEP_HEADS = 3;
@@ -60,9 +61,9 @@ async function digestOf(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
-/** 消す。消せなかったら、その理由を返す（呼ぶ側が記録に出す）。 */
+/** 消す。一瞬掴まれているだけなら、少し待ってやり直す（Node は `recursive` のときだけ、やり直す）。消せなかったら、その理由を返す（呼ぶ側が記録に出す）。 */
 async function drop(...paths: string[]): Promise<string> {
-  const failed = (await Promise.allSettled(paths.map((p) => rm(p, { force: true })))).filter((r) => r.status === 'rejected');
+  const failed = (await Promise.allSettled(paths.map((p) => rm(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })))).filter((r) => r.status === 'rejected');
   return failed.length === 0 ? '' : `。消せなかったファイルがあります（${failed.map((r) => reason(r.reason)).join('、')}）`;
 }
 
@@ -163,7 +164,7 @@ export function headStore(o: {
       if (!await attempt(base, signal, () => seq.saveStateToFile!(temp))) return;
       const note: Note = { bytes: (await stat(temp)).size, sha256: await digestOf(temp), tokens: tokens.length };
       // 状態を先に、覚え書きを後に置く。間で落ちても、覚え書きの無い状態は読まれない
-      await rename(temp, base + STATE);
+      await renameRetry(temp, base + STATE);
       await writeFile(base + NOTE, JSON.stringify(note));
       const left = await prune(o.dir).catch((e: unknown) => `。古い分を片づけられませんでした（${reason(e)}）`);
       o.onLog?.(`ツールの定義（${tokens.length} トークン）を、次の起動のために残しました（${Math.max(1, Math.round(note.bytes / 1024 ** 2))}MB）${left}`);

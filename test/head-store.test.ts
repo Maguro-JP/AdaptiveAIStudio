@@ -8,6 +8,7 @@ import { afterEach, describe, test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
 import { headStore, KEEP_HEADS } from '../src/runtime/head-store.ts';
@@ -360,6 +361,29 @@ describe('読み書きの途中でプロセスごと落ちたあと', () => {
     const mark = await crashed(state, files, new Date(Date.now() - 25 * 60 * 60 * 1000));
     assert.ok((await launch(state, models)).read < 100);
     assert.ok(!existsSync(mark));
+  });
+
+  test('Windows で、ウイルス対策などが一瞬掴んでいても、残して、次の起動で使える', async () => {
+    const { state, models, files } = await dirs();
+    const fsp = createRequire(import.meta.url)('node:fs/promises') as Record<'rename' | 'rm', (...a: never[]) => Promise<void>>;
+    const { rename, rm: remove } = fsp;
+    const held = (): Promise<void> => Promise.reject(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }));
+    let renames = 0;
+    fsp.rename = (...a: string[]) => (a[1]!.endsWith('.state') && (renames += 1) <= 2 ? held() : rename(...a as never[]));
+    // Node の rm は、recursive のときだけ maxRetries の分をやり直す
+    fsp.rm = (...a: unknown[]) => {
+      const opts = a[1] as { recursive?: boolean; maxRetries?: number } | undefined;
+      return opts?.recursive && (opts.maxRetries ?? 0) > 0 ? remove(...a as never[]) : held();
+    };
+    syncBuiltinESMExports();
+    try {
+      await launch(state, models);
+      assert.deepEqual((await files()).map((n) => n.replace(/^[^.]+/, '')), ['.json', '.state']);
+      assert.ok((await launch(state, models)).read < 100);
+    } finally {
+      Object.assign(fsp, { rename, rm: remove });
+      syncBuiltinESMExports();
+    }
   });
 
   test('書きかけのファイルは、次に書く機会が無くても、起動したときに片づける', async () => {
