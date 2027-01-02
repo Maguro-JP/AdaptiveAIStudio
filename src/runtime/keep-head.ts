@@ -18,6 +18,16 @@ export const HEAD_MIN = 256;
 /** 一度に読ませる長さ（トークン）。この区切りごとに、止める合図を見る。ライブラリの 1 回の計算の大きさと同じ。 */
 export const HEAD_STEP = 512;
 
+/**
+ * 1 つの口が持つチェックポイントの数。入力と答えの終わりの分（`TURN_CHECKPOINTS`）と、頭の分（`HEAD_CHECKPOINTS`）を別に数える。
+ *
+ * 1 つが、Qwen3.5-4B でおよそ 50MB のメモリを使う（実測: 4 つで 201MB、5 つで 251MB）。ライブラリの既定は 32 なので、ツールを
+ * 続けて呼ぶ回で 1.6GB になりうる。要るのは、直前の数手の終わりと、頭の終わりだけ。一緒に数えると、古い順に捨てるので、頭の分から消える。
+ */
+export const TURN_CHECKPOINTS = 3;
+export const HEAD_CHECKPOINTS = 2;
+const HEAD_NAME = 'aas-head';
+
 type Tokens = readonly unknown[];
 interface ContextState { contextText: { tokenize: (tokenizer: unknown) => unknown[] } }
 
@@ -39,6 +49,8 @@ export interface SequenceLike {
   adaptStateToTokens?: (tokens: unknown[], allowShift?: boolean) => Promise<void>;
   evaluateWithoutGeneratingNewTokens?: (tokens: unknown[]) => Promise<void>;
   takeCheckpoint?: () => Promise<void>;
+  /** 名前ごとに数を限るチェックポイント（ライブラリの公開していない口。3.22.4 で見た）。無ければ `takeCheckpoint` を使う。 */
+  _takeNamedCheckpoint?: (name: string, max: number) => Promise<void>;
 }
 
 export interface HeadLane {
@@ -103,7 +115,8 @@ export async function keepHead(
       await seq.evaluateWithoutGeneratingNewTokens(full.slice(at, Math.min(mark, at + HEAD_STEP)));
       if ((seq.nextTokenIndex ?? 0) <= at) return placed; // 進まない相手で回り続けない
     }
-    await seq.takeCheckpoint();
+    if (seq._takeNamedCheckpoint) await seq._takeNamedCheckpoint(HEAD_NAME, HEAD_CHECKPOINTS);
+    else await seq.takeCheckpoint();
     placed.push(mark);
   }
   return placed;

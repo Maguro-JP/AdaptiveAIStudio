@@ -9,7 +9,7 @@ import { strict as assert } from 'node:assert';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
-import { HEAD_STEP, keepHead, toolsFirst, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { HEAD_CHECKPOINTS, HEAD_STEP, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
 import { tempDir } from './tmp.ts';
 
 const running: InProcRuntime[] = [];
@@ -65,11 +65,12 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
   const dir = await tempDir('aas-head-');
   await writeFile(join(dir, 'a.gguf'), 'x');
   const seqs: Seq[] = [];
+  const asked: unknown[] = [];
   const load = async () => ({
     getLlama: async () => ({
       loadModel: async () => ({
         createContext: async () => ({
-          getSequence: () => { const s = new Seq(opts.hybrid ?? true); seqs.push(s); return s; }, dispose: async () => undefined,
+          getSequence: (o?: unknown) => { asked.push(o); const s = new Seq(opts.hybrid ?? true); seqs.push(s); return s; }, dispose: async () => undefined,
         }),
       }),
     }),
@@ -113,7 +114,7 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
     assert.ok((await res.text()).includes('答え'));
     return seqs[0]!.read - before;
   };
-  return { ask, seqs, logs };
+  return { ask, seqs, logs, asked };
 }
 
 describe('新しい頼みで、頭を読み直さない', () => {
@@ -127,6 +128,11 @@ describe('新しい頼みで、頭を読み直さない', () => {
       assert.ok(logs.some((l) => l.includes('次の頼みのために残しました')));
     });
   }
+
+  test('チェックポイントの数に上限を付けて口を開く（既定の 32 では、メモリを 1GB を超えて使う）', async () => {
+    const { asked } = await start();
+    assert.deepEqual(asked, [{ checkpoints: { max: TURN_CHECKPOINTS } }]);
+  });
 
   test('切る（keepHead: false）と、毎回全部読む（対。直す前の形）', async () => {
     const { ask } = await start({ keepHead: false });
@@ -154,6 +160,13 @@ describe('keepHead', () => {
     assert.deepEqual(await keepHead(lane(seq), [{ type: 'system', text: '決' }], '問', fns, stop.signal, 8192), []);
     assert.equal(seq.read, HEAD_STEP);
     assert.deepEqual(seq.marks, []);
+  });
+  test('頭の分は、手の終わりの分とは別に数えて置く（一緒に数えると、古い頭から捨てられる）', async () => {
+    const seq = new Seq(true);
+    const named: Array<[string, number]> = [];
+    const withName = Object.assign(seq, { _takeNamedCheckpoint: async (name: string, max: number) => { named.push([name, max]); await seq.takeCheckpoint(); } });
+    assert.equal((await keepHead(lane(withName), [{ type: 'system', text: '決' }], '問', fns, new AbortController().signal, 8192)).length, 1);
+    assert.deepEqual(named, [['aas-head', HEAD_CHECKPOINTS]]);
   });
   test('コンテキストウィンドウに入り切らない並びには、手を出さない', async () => {
     const seq = new Seq(true);

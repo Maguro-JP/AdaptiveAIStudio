@@ -32,7 +32,7 @@ import { extractToolCalls, ToolTextFilter } from '../agent/tool-text.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
-import { keepHead, toolsFirst, type SequenceLike, type WrapperLike } from './keep-head.ts';
+import { keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -181,7 +181,7 @@ export interface LlamaLike {
       /** KV の型（node-llama-cpp 3.22.4 の名前。GgmlType の名前を文字で渡せる）。 */
       experimentalKvCacheKeyType?: 'Q8_0' | 'F16'; experimentalKvCacheValueType?: 'Q8_0' | 'F16';
     }) => Promise<{
-      getSequence: (o?: { tokenPredictor?: unknown }) => unknown; dispose?: () => Promise<void>;
+      getSequence: (o?: { tokenPredictor?: unknown; checkpoints?: { max?: number } }) => unknown; dispose?: () => Promise<void>;
     }>;
     /** GPU に載せた層の数。試験のモックには無い。 */
     gpuLayers?: number;
@@ -1181,7 +1181,7 @@ export class InProcRuntime implements LocalRuntime {
     const lanes: ChatLane[] = [];
     try {
       for (let i = 0; i < sequences; i += 1) {
-        const sequence = context.getSequence();
+        const sequence = context.getSequence({ checkpoints: { max: TURN_CHECKPOINTS } });
         const lane = new lib.LlamaChatSession({ contextSequence: sequence }) as ChatLane;
         if (this.#opts.keepHead !== false) toolsFirst(lane.chatWrapper);
         lanes.push(lane);
