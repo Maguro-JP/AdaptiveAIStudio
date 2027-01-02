@@ -22,6 +22,9 @@ import { CARRY_SHARE, InProcRuntime, carryOver, type ChatMessage } from '../src/
 const running: InProcRuntime[] = [];
 afterEach(async () => { for (const r of running.splice(0)) await r.shutdown(); });
 
+/** ツールのある回で、作り物のモデルがツールを呼ぶ回数。 */
+const CALLS = 4;
+
 type Msg = { role: 'system' | 'user' | 'assistant'; content: string };
 
 /**
@@ -32,6 +35,7 @@ type Msg = { role: 'system' | 'user' | 'assistant'; content: string };
  */
 function lib(hybrid: boolean) {
   const turns: Array<{ fresh: number; total: number; history: string[] }> = [];
+  let calledTimes = 0;
   const load = async () => ({
     getLlama: async () => ({
       loadModel: async () => ({
@@ -47,12 +51,21 @@ function lib(hybrid: boolean) {
       setChatHistory(history: Array<{ type: string; text?: unknown; response?: unknown }>) {
         this.#next = history.map((h) => `${h.type}:${JSON.stringify(h.text ?? h.response ?? '')}`);
       }
-      async prompt(text: string, o: { onTextChunk?: (t: string) => void } = {}) {
+      async prompt(text: string, o: { onTextChunk?: (t: string) => void; functions?: Record<string, { handler: (a: unknown) => unknown }> } = {}) {
         const want = [...this.#next, `user:${JSON.stringify(text)}`];
         let same = 0;
         while (same < want.length && same < this.#held.length && want[same] === this.#held[same]) same += 1;
         const kept = !hybrid || same === this.#held.length ? same : Math.max(0, ...this.#marks.filter((m) => m <= same));
         turns.push({ fresh: want.length - kept, total: want.length, history: want });
+        // ツールのある回は、`CALLS` 回までツールを呼ぶ。呼び出しの文は、履歴に入り直したときの形とは違う（本物と同じ）
+        const read = o.functions?.['read_file'];
+        if (read && calledTimes < CALLS) {
+          calledTimes += 1;
+          this.#held = [...want, `raw:${calledTimes}`];
+          this.#marks = [...this.#marks.filter((m) => m <= kept), want.length];
+          read.handler({ path: `${calledTimes}.txt` });
+          return '';
+        }
         const answer = `答え(${text})`;
         this.#held = [...want, `model:${JSON.stringify([answer])}`];
         this.#marks = [...this.#marks.filter((m) => m <= kept), want.length, want.length + 1];
@@ -162,6 +175,50 @@ describe('KV を途中から消せないモデルでも、続きの頼みは新�
   });
 });
 
+describe('ツールを続けて呼ぶ回でも、手ごとに新しい分だけを読む', () => {
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
+  type Wire = { role: string; content: string; tool_calls?: unknown[]; tool_call_id?: string };
+  async function step(url: string, ref: string, messages: Wire[]): Promise<Wire> {
+    const res = await fetch(`${url}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-aas-priority': '0' },
+      body: JSON.stringify({ model: ref, messages, tools, stream: false }),
+    });
+    const body = await res.json() as { choices: Array<{ message: Wire }> };
+    return body.choices[0]!.message;
+  }
+  /** ツールを呼ばなくなるまで回す（上の層のループと同じ並べ方）。 */
+  async function run(url: string, ref: string, messages: Wire[]): Promise<Wire[]> {
+    for (let i = 0; i < 10; i += 1) {
+      const m = await step(url, ref, messages);
+      messages.push(m);
+      if (!m.tool_calls?.length) return messages;
+      for (const c of m.tool_calls as Array<{ id: string }>) messages.push({ role: 'tool', content: `中身 ${i + 1}`, tool_call_id: c.id });
+    }
+    throw new Error('終わりません');
+  }
+
+  test('前の手で読んだツールの結果を、次の手でもう一度読まない', async () => {
+    const { url, ref, turns } = await start(true);
+    await run(url, ref, [sys('## 今\n18:13'), { role: 'user', content: '問い 1' }]);
+    // 2 手目から後は、呼び出しと結果・続きを促す一言の 2 つだけ
+    assert.deepEqual(turns.map((t) => t.fresh), [2, 2, 2, 2, 2]);
+  });
+
+  test('切る（carry: false）と、読む量が手ごとに増えていく（対。直す前の形）', async () => {
+    const { url, ref, turns } = await start(true, { carry: false });
+    await run(url, ref, [sys('## 今\n18:13'), { role: 'user', content: '問い 1' }]);
+    assert.deepEqual(turns.map((t) => t.fresh), [2, 2, 3, 4, 5]);
+  });
+
+  test('ツールで調べた回のあとの問いも、変わった決まりと問いだけを読む', async () => {
+    const { url, ref, turns } = await start(true);
+    const talk = await run(url, ref, [sys('## 今\n18:13'), { role: 'user', content: '問い 1' }]);
+    await run(url, ref, [sys('## 今\n18:14'), ...talk.slice(1), { role: 'user', content: '問い 2' }]);
+    assert.equal(turns.at(-1)!.fresh, 2);
+    assert.ok(turns.at(-1)!.history.some((h) => h.includes('中身 4')), 'ツールの結果は履歴に残る');
+  });
+});
+
 describe('carryOver', () => {
   const S1: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2' };
   const Q1: ChatMessage = { role: 'user', content: '問い 1' };
@@ -196,10 +253,20 @@ describe('carryOver', () => {
     assert.equal(carryOver(prev, [Q1, Q1, A1, Q2], 100), undefined, '頭が決まりでない');
   });
 
-  test('ツールの跡が入っていれば、組まない', () => {
-    const called: ChatMessage = { role: 'assistant', content: '', tool_calls: [{ id: 'call_0', function: { name: 'read_file', arguments: '{}' } }] };
-    assert.equal(carryOver(prev, [S1, Q1, called, { role: 'tool', content: '中身', tool_call_id: 'call_0' }, Q2], 100), undefined);
-    assert.equal(carryOver(prev, [S1, Q1, called, Q2], 100), undefined);
+  const called = (path: string): ChatMessage => ({ role: 'assistant', content: '', tool_calls: [{ id: 'call_0', function: { name: 'read_file', arguments: `{"path":"${path}"}` } }] });
+  const result: ChatMessage = { role: 'tool', content: '中身', tool_call_id: 'call_0' };
+  test('ツールの跡が入っていても、続きなら組む', () => {
+    assert.deepEqual(carryOver(prev, [S1, Q1, called('a'), result, Q2], 100)?.messages, [S1, Q1, called('a'), result, Q2]);
+    assert.deepEqual(carryOver(prev, [S1, Q1, called('a'), result], 100)?.messages, [S1, Q1, called('a'), result], 'ツールの結果で終わる手');
+    const silent = { ...called('a'), content: null } as unknown as ChatMessage;
+    assert.deepEqual(carryOver(prev, [S1, Q1, silent, result, Q2], 100)?.messages, [S1, Q1, silent, result, Q2], '本文が null の呼び出し');
+  });
+
+  test('前の回に在った呼び出しや結果が変わっていれば、組まない', () => {
+    const before = { sent: [S1, Q1, called('a'), result], plain: [S1, Q1, called('a'), result] };
+    assert.notEqual(carryOver(before, [S1, Q1, called('a'), result, A1, Q2], 100), undefined);
+    assert.equal(carryOver(before, [S1, Q1, called('b'), result, A1, Q2], 100), undefined, '引数が違う');
+    assert.equal(carryOver(before, [S1, Q1, called('a'), { ...result, content: '縮めた' }, A1, Q2], 100), undefined, '結果が縮められた');
   });
 
   test('余計に持つ長さが上限を超えたら、組まない', () => {
