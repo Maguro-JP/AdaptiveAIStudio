@@ -13,7 +13,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { wrapTool, shownArgs, SHOWN_ARGS_CHARS } from '../src/mcp/tools.ts';
-import { dropEmptyOptional, nullableOptional } from '../src/mcp/optional-args.ts';
+import { dropEmptyOptional, dropNullOptional, nullableOptional } from '../src/mcp/optional-args.ts';
 import type { McpClient } from '../src/mcp/client.ts';
 import type { ToolContext, ApprovalRequest } from '../src/agent/tools/types.ts';
 
@@ -30,6 +30,20 @@ const LIST_ISSUES = {
 };
 /** 本物の回で、モデルが書いた引数。 */
 const WRITTEN = { owner: 'o', repo: 'r', direction: 'desc', labels: [], page: 1, per_page: 3, since: '', sort: 'created', state: 'open' };
+
+describe('手元のモデルが書いた引数から、付けなくてよい引数の null を落とす', () => {
+  const schema = { type: 'object', required: ['path', 'note'], properties: { path: { type: 'string' }, note: { type: ['string', 'null'] }, replace: { type: 'string' }, all: { type: 'boolean' } } };
+  test('付けなくてよい引数の null だけを落とす。必須の引数の null と、空の値と、形に無い名前は残す', () => {
+    assert.deepEqual(
+      dropNullOptional({ path: 'a', note: null, replace: '', all: null, other: null }, schema),
+      { path: 'a', note: null, replace: '', other: null },
+    );
+  });
+  test('引数の形を出していないツールと、入れ物でない引数は、そのまま返す', () => {
+    assert.deepEqual(dropNullOptional({ a: null }, undefined), { a: null });
+    assert.equal(dropNullOptional('x', schema), 'x');
+  });
+});
 
 describe('外のツールに渡す引数から、付けなくてよい引数の空の値を落とす', () => {
   test('**付けなくてよい引数の、空の文字列と空の並びを落とす**（本物の回の引数）', () => {

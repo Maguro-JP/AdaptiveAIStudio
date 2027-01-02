@@ -114,9 +114,10 @@ export interface ProviderRequest {
   priority?: Priority;
   /**
    * 回している間の進み（何トークン目か）を受け取る。本文が出ない間（入力を読む間・ツールの呼び出しを組む間）も呼ばれる。
-   * 中で読む口の合図（`: working <数>`）から取る。数を言わない相手では呼ばれない。
+   * 中で読む口の合図（`: working <数>`、入力の長さが分かれば `: working <数> of <長さ>`）から取る。数を言わない相手では呼ばれない。
+   * `tokens` が `input`（入力の長さ）より小さい間は、入力を読んでいる。
    */
-  onProgress?: (tokens: number) => void;
+  onProgress?: (tokens: number, input?: number) => void;
   /** 補助の呼び出し（会話の続きではない）。inproc は補助用の口で回し、会話の続きを壊さない。外の相手は見ない。 */
   aux?: boolean;
   /**

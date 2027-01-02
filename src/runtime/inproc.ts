@@ -24,7 +24,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AvailableModel, LoadedModel, LocalRuntime } from './local-runtime.ts';
 import { listenOrExplain } from '../core/listen.ts';
-import { alsoModelDirs, modelPath } from '../core/home.ts';
+import { alsoModelDirs, modelPath, stateDir } from '../core/home.ts';
 import { crossSiteReason } from '../ui/origin.ts';
 import { chunkReader } from '../core/text.ts';
 import { toolPrompt } from './tool-prompt.ts';
@@ -32,7 +32,11 @@ import { extractToolCalls, ToolTextFilter } from '../agent/tool-text.ts';
 import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
-import { keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
+import { headStore, type HeadStore } from './head-store.ts';
+import { inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
+import { shapeToolTurns } from './tool-turns.ts';
+import { dropNullOptional, nullableOptional } from '../mcp/optional-args.ts';
+import { paragraphsOf, standingRules } from '../core/turn-notes.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -199,6 +203,8 @@ export interface LlamaLike {
   maxThreads?: number;
   /** JSON Schema から文法を作る（答えの形を縛る）。試験のモックには無いことがある（無ければ縛らない）。 */
   createGrammarForJsonSchema?: (schema: unknown) => Promise<unknown>;
+  /** 中の llama.cpp の版。試験のモックには無い。 */
+  llamaCppRelease?: { repo: string; release: string };
 }
 
 /** ライブラリが報じた CPU の素性。報じないものは持たない。 */
@@ -213,6 +219,8 @@ export interface LlamaLib {
   getLlama: (o?: { gpu?: false | 'auto' | 'cuda' | 'vulkan'; build?: 'never'; logLevel?: 'error' }) => Promise<LlamaLike>;
   LlamaChatSession: new (o: { contextSequence: unknown }) => unknown;
   InputLookupTokenPredictor?: new () => unknown;
+  /** ライブラリの版。試験のモックには無い。 */
+  getModuleVersion?: () => Promise<string>;
 }
 
 /**
@@ -383,6 +391,8 @@ export interface InProcOptions {
   carry?: boolean;
   /** 頼みの頭（ツールの定義と決まり）を、次の頼みのために残すか（`keep-head.ts`）。既定は残す。`false` で切る（対の試験に使う）。 */
   keepHead?: boolean;
+  /** 読んだツールの定義をファイルに残すのは、読むのにこれ以上かかったときだけ（ミリ秒）。既定 `SAVE_AFTER_MS`。試験で短くする。 */
+  headSaveAfterMs?: number;
   /**
    * 別のプロセス（inproc-host）で動かすときの、操作の口を開けるか。
    * `/control/*` で一覧・読み込み・降ろす・止めるを受ける。
@@ -712,8 +722,8 @@ export const DEFAULT_SEQUENCES = 2;
 export const AUX_WINDOW = 1024;
 /** 前の回の形を保つために、上の層の形より余計に持ってよい長さ（文字）は、コンテキストウィンドウ（トークン）のこの分の 1 まで。 */
 export const CARRY_SHARE = 8;
-/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）。 */
-export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
+/** 口が前の回に読ませた形（`sent`）と、そのとき上の層から来た形（`plain`）、渡したツールの定義（`tools`）。 */
+export interface Carried { sent: ChatMessage[]; plain: ChatMessage[]; tools?: string }
 /**
  * 続けて頼まれた会話を、前の回に読ませた形の続きとして組む。
  *
@@ -727,8 +737,11 @@ export interface Carried { sent: ChatMessage[]; plain: ChatMessage[] }
  * ツールを続けて呼ぶ回も同じに扱う。ツールの結果のあとには、続きを促す一言（`CONTINUE`）を読ませている。次の手の履歴に
  * それが無いと、そこで食い違い、会話の最初の入力の終わりまで戻って、前の手までの結果を毎回読み直す（実測: 4B で、手ごとに
  * 読む量が 128、191、254 … 840 トークンと増え、待ちが 7 秒から 47 秒になった）。だから `sent` には、その一言も入れて渡す。
- * 続きでない（履歴が刈られた・縮められた・別の会話）とき、余計に持つ長さが `capChars` を超えるときは、
- * `undefined` を返す（上の層の形のまま読む。読み直しになるだけで、答えは変わらない）。
+ * 消えた資料（計算した値、短い一言の読み方）は、読ませたまま残るので、外れたことを、足す決まりの最初に書く（B-135）。
+ * 資料より前の段落（だれとして答えるか、利用者の決まり、二度としないこと）が消えたか変わったときは、外れたと伝えても、
+ * 手元のモデルは古い文に従い続けるので、続きとして組まない（問いかけのあとの作業も、ここで分かれる。B-134）。足しただけなら続ける。
+ * 続きでない（履歴が刈られた・縮められた・別の会話）とき、余計に持つ長さが `capChars` を超えるときも、`undefined` を返す
+ * （上の層の形のまま読む。読み直しになるだけ）。
  */
 export function carryOver(
   prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
@@ -741,11 +754,19 @@ export function carryOver(
   }
   const last = incoming.at(-1)!;
   if (incoming[prev.plain.length]!.role !== 'assistant' || (last.role !== 'user' && last.role !== 'tool')) return undefined;
-  const was = prev.plain[0]!.content.split(/\n{2,}/);
-  const now = incoming[0]!.content.split(/\n{2,}/);
+  const was = paragraphsOf(prev.plain[0]!.content);
+  const now = paragraphsOf(incoming[0]!.content);
+  if (was[0] !== now[0] || standingRules(prev.plain[0]!.content).some((p) => !now.includes(p))) return undefined;
   let same = 0;
   while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
-  const delta = now.slice(same).join('\n\n');
+  const title = (p: string): string => [...p.trim().split('\n', 1)[0]!].slice(0, 40).join('');
+  const titles = new Set(now.map(title));
+  // 同じ見出しで書き直した段落は、後ろに足す分で分かるので、数えない
+  const gone = was.slice(same).map(title).filter((t) => t !== '' && !titles.has(t));
+  const delta = [
+    ...(gone.length > 0 ? [`前に渡した決まりのうち、次で始まる段落は外れました（いまの問いには当てはめないでください）: ${gone.map((t) => `「${t}」`).join('')}`] : []),
+    ...now.slice(same),
+  ].join('\n\n');
   // ツールの結果で終わる手では、問いが無い（続きを促す一言は、呼ぶ側が足す）。変わった決まりは結果の後ろに置く
   const changed = delta ? [{ role: 'system', content: delta }] : [];
   const added = incoming.slice(prev.plain.length);
@@ -1184,6 +1205,8 @@ export class InProcRuntime implements LocalRuntime {
         const sequence = context.getSequence({ checkpoints: { max: TURN_CHECKPOINTS } });
         const lane = new lib.LlamaChatSession({ contextSequence: sequence }) as ChatLane;
         if (this.#opts.keepHead !== false) toolsFirst(lane.chatWrapper);
+        // 型が当てずっぽうのモデルには、ツールを本文で渡す（`asText`）。公式の並びが無いので、促しの一言を残す
+        if (!GUESSED_WRAPPERS.has(lane.chatWrapper?.wrapperName ?? '')) shapeToolTurns(lane.chatWrapper, CONTINUE);
         lanes.push(lane);
       }
     } catch (e) {
@@ -1205,8 +1228,36 @@ export class InProcRuntime implements LocalRuntime {
       context, model: model as Held['model'], wrapper, window: contextSize, lanes: new LanePool(lanes), active: new Set(), placement,
       // 補助の口は、最初の補助の呼び出しで開く（補助を使わない間は、KV の分のメモリを使わない）
       openAux: () => this.#openAux(ref, lib, model, contextSize, facts.kvBytesPerToken),
+      ...await this.#headsFor(ref, at, lib, llama, { kvType, sequences }),
       measure: { model: facts, machine, plan: asPlanned.get(got.step) ?? got.step.plan },
     };
+  }
+
+  /**
+   * 読んだツールの定義を残すファイル（`head-store.ts`）。条件には、状態の形が変わりうる物を全部入れる（1 つでも違えば使わない）。
+   * 試験（node --test の中）では、フォルダを渡されたときだけ使う（`#history` と同じ）。
+   */
+  async #headsFor(ref: string, path: string, lib: LlamaLib, llama: LlamaLike, opened: { kvType: KvCacheType; sequences: number }): Promise<{ heads?: HeadStore }> {
+    const root = this.#opts.stateDir ?? (process.env.NODE_TEST_CONTEXT === undefined ? stateDir() : undefined);
+    if (this.#opts.keepHead === false || root === undefined) return {};
+    try {
+      const file = await stat(path);
+      return {
+        heads: headStore({
+          dir: join(root, 'heads'),
+          conditions: {
+            ref, bytes: file.size, at: file.mtimeMs, ...opened, gpu: llama.gpu ?? false,
+            lib: await lib.getModuleVersion?.(), llama: llama.llamaCppRelease,
+          },
+          ...(this.#opts.headSaveAfterMs === undefined ? {} : { saveAfterMs: this.#opts.headSaveAfterMs }),
+          onLog: (line) => this.#opts.onLog?.(`${ref}: ${line}`),
+        }),
+      };
+    } catch (e) {
+      // 残せなくても答えは作れる（起動のたびに、最初の頼みで読み直すだけ）
+      this.#opts.onLog?.(`${ref}: 読んだツールの定義を、次の起動のために残せません（${e instanceof Error ? e.message : String(e)}）`);
+      return {};
+    }
   }
 
   /** 補助の口。最初に要るときに 1 度だけ開く。開けなかったら、以後は開き直さない（毎回の呼び出しを遅くしない）。 */
@@ -1424,6 +1475,8 @@ export class InProcRuntime implements LocalRuntime {
       for (const ac of held.active) ac.abort();
       await Promise.race([closed, new Promise((r) => setTimeout(r, this.#opts.unloadWaitMs ?? UNLOAD_WAIT_MS).unref())]);
     }
+    // ファイルの読み書きは、ライブラリの解く処理が待たない。終わってから解く（最中に解くと、解いたメモリに触ってプロセスごと落ちる）
+    await held.heads?.settled();
     await aux?.context.dispose?.().catch(() => { /* すでに解けている */ });
     await held.context.dispose?.().catch(() => { /* すでに解けている */ });
     // 重みも解く（context を解いても重みは残り、切り替えるたびに数 GB ずつ溜まっていた）
@@ -1756,9 +1809,12 @@ export class InProcRuntime implements LocalRuntime {
     // 型が当てずっぽうでツールを本文で渡す回（下の `asText`）は、組み方が別なので当てない
     const asText = GUESSED_WRAPPERS.has(held.wrapper) && (body.tools?.length ?? 0) > 0;
     const keeps = this.#opts.carry !== false && !asText && lane.sequence?.needsCheckpoints === true;
-    const carried = keeps ? carryOver(lane.carried, messages, Math.floor(window / CARRY_SHARE)) : undefined;
+    // 渡すツールが変わった回は、定義の在る頭から読み直しになる。前の形を保っても得が無いので、上の層の形のまま読む
+    const tools = JSON.stringify(body.tools ?? []);
+    const before = lane.carried?.tools === tools ? lane.carried : undefined;
+    const carried = keeps ? carryOver(before, messages, Math.floor(window / CARRY_SHARE)) : undefined;
     const shown = carried?.messages ?? messages;
-    lane.carried = keeps ? { sent: fromUser ? shown : [...shown, { role: 'user', content: CONTINUE }], plain: messages } : undefined;
+    lane.carried = keeps ? { sent: fromUser ? shown : [...shown, { role: 'user', content: CONTINUE }], plain: messages, tools } : undefined;
     if (carried && carried.moved > 0) {
       this.#opts.onLog?.(`${ref}: 決まりの変わった分（${carried.moved} 字）を、会話の後ろに足しました（前の続きを読み直さないため）`);
     }
@@ -1795,11 +1851,13 @@ export class InProcRuntime implements LocalRuntime {
     for (const t of asText ? [] : body.tools ?? []) {
       const name = t.function?.name;
       if (!name) continue;
+      // ライブラリの文法は、付けなくてよい引数も全部書かせる。「付けない」と書けるように、値か null で見せる
+      const shape = t.function?.parameters as Record<string, unknown> | undefined;
       functions[name] = {
         ...(t.function?.description ? { description: t.function.description } : {}),
-        ...(t.function?.parameters ? { params: t.function.parameters } : {}),
+        ...(shape ? { params: nullableOptional(shape) } : {}),
         handler: (args: unknown) => {
-          calls.push({ id: `call_${calls.length}`, name, args: args ?? {} });
+          calls.push({ id: `call_${calls.length}`, name, args: dropNullOptional(args ?? {}, shape) });
           stop.abort();
           return '';
         },
@@ -1807,10 +1865,19 @@ export class InProcRuntime implements LocalRuntime {
     }
     const useTools = Object.keys(functions).length > 0;
     // 答えの形（JSON Schema）を文法で縛る。ツールを渡すときは縛らない（ライブラリは両方を一緒に受けない）。作れなければ縛らずに続ける
-    const readHead = async (): Promise<void> => {
-      if (!useTools || this.#opts.keepHead === false) return;
+    /** この回の入力の長さ（トークン）。読んでいる間の進みを「どこまで/全部で」で言うために数える。数えられなければ 0。 */
+    let inputLength = 0;
+    const readHead = async (onRead?: () => void): Promise<void> => {
+      const keep = useTools && this.#opts.keepHead !== false;
+      // 型が当てずっぽうの回（`asText`）は、履歴の組み方が別なので数えない
+      if (asText || !(keep || onRead)) return;
       try {
-        const placed = await keepHead(lane, history, asked, functions, signal, window);
+        const full = inputTokens(lane, history, asked, useTools ? functions : undefined);
+        if (!full) return;
+        // 入り切らない並びは、ライブラリが履歴を縮めて読む。長さが変わるので、言わない
+        if (full.length < window) inputLength = full.length;
+        if (!keep) return;
+        const placed = await keepHead(lane, full, { functions, signal, contextSize: window, store: held.heads, onRead });
         if (placed.length > 0) this.#opts.onLog?.(`${ref}: 頼みの頭（${placed.at(-1)} トークンまで）を、次の頼みのために残しました`);
       } catch (e) {
         // 残せなくても答えは作れる（次の頼みで読み直しになるだけ）。黙らずに続ける
@@ -1988,21 +2055,23 @@ export class InProcRuntime implements LocalRuntime {
      * 送り側は、この合図で待ちを延ばすが、上限（`quietCeilingMs`）は超えない。
      */
     const beatMs = this.#opts.queueHeartbeatMs ?? QUEUE_HEARTBEAT_MS;
-    const working = setInterval(() => {
+    const beat = (): void => {
       if (res.writableEnded) return;
-      if (steadyNow() - wroteAt < beatMs) return;
       // 進んだ数を添える（本文に出ない間も、数が増えていれば進んでいる。送り側はそれで「停滞ではない」と分かる）。
       // 数が取れない間は、今までどおり数を付けない
       // 数は、読み書きした位置（入力を読む間も、ツールの呼び出しを組む間も進む）。取れなければ、出したトークンの数
       const at = lane.sequence?.nextTokenIndex;
       const made = typeof at === 'number' && at > 0 ? at : generated;
-      res.write(made > 0 ? `: working ${made}\n\n` : ': working\n\n');
+      // 入力の長さが分かれば添える。数がそれより小さい間は、入力を読んでいる（画面が「どこまで/全部で」を出す）
+      const of = typeof at === 'number' && at > 0 && inputLength > 0 ? ` of ${inputLength}` : '';
+      res.write(made > 0 ? `: working ${made}${of}\n\n` : ': working\n\n');
       wroteAt = steadyNow();
-    }, beatMs);
+    };
+    const working = setInterval(() => { if (steadyNow() - wroteAt >= beatMs) beat(); }, beatMs);
     try {
       chunk({ role: 'assistant' });
       let thought = 0;
-      await readHead();
+      await readHead(beat);
       ({ cutOff } = await askLane(lane, asked, {
         ...opts,
         // 考えごとの分も含めて、最初の 1 トークンを測る。本文だけ見ていると、
@@ -2059,14 +2128,16 @@ export class InProcRuntime implements LocalRuntime {
        * 上限で切れたこと、本文に出ない分（ツールの呼び出しを組んだ分）を残す。work（run 46225635501）で、出力 2 トークンに
        * 633 秒かかり、上限で切れたのか記録から言えなかった（呼び出しを組む分は onResponseChunk に来ない）
        */
+      const at = lane.sequence?.nextTokenIndex;
+      const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : 0;
       if (cutOff) {
-        const at = lane.sequence?.nextTokenIndex;
-        const hidden = typeof at === 'number' && typeof seen === 'number' ? Math.max(0, at - seen - generated) : undefined;
         this.#opts.onLog?.(`出力の上限（${capped} トークン）で切れました` + (hidden ? `（本文に出ない分 ${hidden} トークン。ツールの呼び出しを組んでいた分）` : ''));
       }
-      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated }));
+      // 出力の速さは、書いた全部で数える（本文の分だけだと、ツールを呼んだ回が「2 トークン・0.2 tok/s」になり、遅く見える）
+      const made = generated + hidden;
+      this.#opts.onLog?.(describeSpeed({ started, firstAt, ended, seen, generated: made }));
       // 生成の速さを覚える（次の計画の目安を、実測で置き換える）。数トークンの生成は入れない
-      if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, generated, (ended - firstAt) / 1000);
+      if (held.measure && firstAt) void this.#history?.recordSpeed(held.measure.model, held.measure.machine, held.measure.plan, made, (ended - firstAt) / 1000);
       finish();
     } catch (e) {
       if (signal.aborted) { res.end(); return; }
@@ -2099,6 +2170,7 @@ export class InProcRuntime implements LocalRuntime {
  *
  * ライブラリの prompt() は「人が言ったこと」を必ず要る。道具の結果は
  * 履歴の側に畳んであるので、ここでは続きを促すだけにする。
+ * モデルには読ませない（会話を文字にする所で外す。`shapeToolTurns`）。読ませるのは、型が当てずっぽうのモデルだけ。
  */
 const CONTINUE = '道具の結果を踏まえて、続けてください。';
 
@@ -2373,6 +2445,8 @@ interface Held {
   active: Set<AbortController>;
   /** 実際に読めた配置の計画。 */
   placement?: PlacementPlan;
+  /** 読んだツールの定義を残すファイル。残さないときは無い。 */
+  heads?: HeadStore;
 }
 
 /** OpenAI の形の、道具の呼び出し一つ。 */

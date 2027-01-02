@@ -15,6 +15,8 @@
  *
  * 付けなくてよい引数は、形の `properties` に在って、`required` に無い名前（`required` が無ければ、全部。JSON Schema の決まり）。
  * 形を出していない相手（`properties` が無い）には、どちらも何もしない。
+ *
+ * 組み込みのツールも、手元のモデルには同じ形で見せる（`src/runtime/inproc.ts`）。落とすのは null だけ（`dropNullOptional`）。
  */
 
 type Schema = Record<string, unknown>;
@@ -58,6 +60,16 @@ export function dropEmptyOptional<T>(args: T, schema: Schema | undefined): T {
     out[key] = value;
   }
   return out as T;
+}
+
+/**
+ * モデルが書いた引数から、付けなくてよい引数の null だけを落とす（null は「付けない」の意味で書かせているので、付けなかったのと同じ形にする）。
+ * 空の文字列は残す。組み込みのツールでは値（`edit_file` の `replace: ''` は、消す直し）なので、落とすかは受け取る側が決める
+ */
+export function dropNullOptional<T>(args: T, schema: Schema | undefined): T {
+  if (!isRecord(args)) return args;
+  const optional = optionalKeys(schema);
+  return Object.fromEntries(Object.entries(args).filter(([key, value]) => value !== null || !optional.has(key))) as T;
 }
 
 /** 型に null を足すだけで済む型（文法が、型の並びをそのまま読む）。 */

@@ -790,6 +790,84 @@ describe('まとめて当てる', () => {
   });
 });
 
+/**
+ * 手元のモデルは、ツールの引数を文法で縛って書き、その文法は、付けなくてよい引数も全部書かせる。だから edit_file では、
+ * find・replace と edits の両方が必ず来る。14 課題の測り（2027-01-02、4B）では、18 回の呼び出しの全部がそうだった。
+ *
+ * edits が在ると find・replace を見なかったので、2 か所の直しの片方が消え、「更新」とだけ返っていた。モデルは直したつもりで
+ * 同じ直しを繰り返し、止まった（B-138）。引数は、落ちた回の記録のまま。
+ */
+describe('find・replace と edits の両方を書いた呼び出し', () => {
+  const PAGINATE = 'function paginate(items, page, size) {\n  const start = page * size;\n  return {\n'
+    + '    items: items.slice(start, start + size),\n    pages: Math.floor(items.length / size),\n  };\n}\n';
+  const START = { find: 'const start = page * size;', replace: 'const start = (page - 1) * size;' };
+  const PAGES = { find: 'pages: Math.floor(items.length / size),', replace: 'pages: Math.ceil(items.length / size),', all: false };
+  const after = async (before: string, args: Record<string, unknown>) => {
+    const { root, path } = await fixture(before, 'a.js');
+    const planned = await plannedContent('edit_file', { path, ...args }, root);
+    const r = await editFileTool.run({ path, ...args }, await ctxAt(root));
+    const text = await readFile(join(root, path), 'utf8');
+    if (!r.isError) assert.equal(planned, text, '守りの規則が見る「後の姿」と、書いた中身が違う');
+    return { r, text };
+  };
+
+  test('違う場所の直しなら、両方を当てる（code-fix-paginate）', async () => {
+    const { r, text } = await after(PAGINATE, { ...START, all: false, edits: [PAGES] });
+    assert.equal(r.isError, undefined, r.content);
+    assert.match(text, /const start = \(page - 1\) \* size;/, 'find・replace の分が消えた');
+    assert.match(text, /Math\.ceil/);
+  });
+
+  test('edits が何も変えない組でも、find・replace を当てる（code-pass-test）', async () => {
+    const same = { find: 'module.exports = { Stack };', replace: 'module.exports = { Stack };', all: false };
+    const { r, text } = await after('class Stack {\n}\nmodule.exports = { Stack };\n', {
+      find: 'class Stack {', replace: 'class Stack {\n  get size() { return 0; }', all: false, edits: [same],
+    });
+    assert.equal(r.isError, undefined, r.content);
+    assert.match(text, /get size/);
+  });
+
+  test('何も変えない組の find がファイルに無くても、ほかの直しを止めない', async () => {
+    const { r, text } = await after(PAGINATE, { ...START, edits: [{ find: '無い', replace: '無い' }, PAGES] });
+    assert.equal(r.isError, undefined, r.content);
+    assert.match(text, /page - 1[^]*Math\.ceil/);
+  });
+
+  test('同じ場所を違う文字にするときは、後に書いた edits を採る（code-fix-two-files で、書き損じを edits で直した形）', async () => {
+    const find = 'sum += line.price;';
+    const { r, text } = await after('for (const line of lines) sum += line.price;\n', {
+      find, replace: 'sum += line.price * line.qty; }', all: false, edits: [{ find, replace: 'sum += line.price * line.qty;', all: false }],
+    });
+    assert.equal(r.isError, undefined, r.content);
+    assert.equal(text, 'for (const line of lines) sum += line.price * line.qty;\n');
+  });
+
+  test('同じ直しを両方に書いたら、1 回だけ当てる。all は、どちらかが true なら全部', async () => {
+    const one = { find: 'a = 1;', replace: 'a = 1; b = 2;' };
+    assert.equal((await after('a = 1;\n', { ...one, all: false, edits: [{ ...one, all: false }] })).text, 'a = 1; b = 2;\n');
+    const two = { find: 'x', replace: 'y' };
+    assert.equal((await after('x\nx\n', { ...two, all: true, edits: [{ ...two, all: false }] })).text, 'y\ny\n');
+  });
+
+  test('null と、空で埋めた組は、渡していないのと同じ', async () => {
+    assert.match((await after(PAGINATE, { find: null, replace: null, all: null, edits: [PAGES] })).text, /Math\.ceil/);
+    assert.match((await after(PAGINATE, { ...START, all: null, edits: null })).text, /page - 1/);
+    assert.match((await after(PAGINATE, { ...START, edits: [{ find: '', replace: '', all: false }] })).text, /page - 1/);
+  });
+
+  test('どちらかが当たらなければ、何も書かない（今までどおり）', async () => {
+    const { r, text } = await after(PAGINATE, { find: '無い文字列', replace: 'X', edits: [PAGES] });
+    assert.ok(r.isError, r.content);
+    assert.equal(text, PAGINATE);
+  });
+
+  test('どれも何も変えないなら、書いたことにせず、何を書けばよいかを返す', async () => {
+    const { r } = await after(PAGINATE, { find: 'return {', replace: 'return {', edits: [{ find: 'size', replace: 'size' }] });
+    assert.ok(r.isError, r.content);
+    assert.match(r.content, /find と replace が同じ/);
+  });
+});
+
 describe('頭の BOM と、行の途中の本物の出現', () => {
   /**
    * 一行目から始まる複数行の `find` は、BOM があると「行の頭から」と見なされず緩い当てに回り、一行目を BOM の無い行で置き換えていた。

@@ -10,6 +10,7 @@
  * だから、増やす前にここへ集める。
  */
 import { isAbsent, readRegularText } from '../../harness/put-back.ts';
+import { editSteps } from './edit-args.ts';
 import { safeResolve } from './paths.ts';
 
 /** ファイルを書き換える道具。**増やすときは、必ずここに足す。** */
@@ -103,8 +104,8 @@ export async function plannedContent(
   root: string,
 ): Promise<string | undefined> {
   if (typeof args !== 'object' || args === null) return undefined;
-  const a = args as { content?: unknown; find?: unknown; replace?: unknown; all?: unknown };
-  if (name === 'write_file') return typeof a.content === 'string' ? a.content : undefined;
+  const { content } = args as { content?: unknown };
+  if (name === 'write_file') return typeof content === 'string' ? content : undefined;
   if (name !== 'edit_file') return undefined;
 
   const path = writePath(args);
@@ -123,33 +124,17 @@ export async function plannedContent(
     throw e;
   }
 
-  /*
-   * **並べて渡された直しも、当ててから見る。**
-   *
-   * ここは `find` / `replace` の一組しか見ていなかった。`edits` に並べて
-   * 渡す道を足したとき、この関数は `undefined` を返す。規則は
-   * 「後の姿が分からないなら通す」と書いてあるので、**素通りする。**
-   * 部分置換でテストを消すのを止める規則が、名前を一つ増やしただけで
-   * 効かなくなる。ツールを足すときに、いちばん起きやすい形。
-   */
-  const raw = (args as { edits?: unknown }).edits;
-  // 空の edits は fs.ts と同じく、渡していないものとして find / replace を見る。
-  if (Array.isArray(raw) && raw.length > 0) {
-    let text = before;
-    for (const e of raw) {
-      const one = e as { find?: unknown; replace?: unknown; all?: unknown };
-      if (typeof one?.find !== 'string' || typeof one?.replace !== 'string') return undefined;
-      const got = applyEdit(text, lf(one.find), lf(one.replace), one.all === true);
-      // 当たらないものが混じっていたら、後の姿は決まらない。
-      // **決まらないものを「これが後の姿だ」として渡さない。**
-      if (got.hits === 0) return undefined;
-      text = got.text;
-    }
-    return text;
+  // ツールと同じ読み方で、同じ順に当てる。読み方が違うと、規則が見た姿と、書かれる中身が食い違い、素通りする
+  const steps = editSteps(args as Record<string, unknown>);
+  if (typeof steps === 'string') return undefined; // ツールも、書かずに断る
+  let text = before;
+  for (const e of steps) {
+    const got = applyEdit(text, lf(e.find), lf(e.replace), e.all === true);
+    // 当たらないものが混じっていたら、後の姿は決まらない（ツールも、何も書かない）
+    if (got.hits === 0) return undefined;
+    text = got.text;
   }
-
-  if (typeof a.find !== 'string' || typeof a.replace !== 'string') return undefined;
-  return applyEdit(before, lf(a.find), lf(a.replace), a.all === true).text;
+  return text;
 }
 
 /** 改行を LF に揃える（`fs.ts` の `toLf` と同じ。あちらはこのファイルを読み込むので、ここで持つ）。 */

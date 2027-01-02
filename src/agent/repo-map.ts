@@ -32,6 +32,7 @@
  * 地図だけで溢れる。
  */
 import { scoreFiles, type CodeIndex } from './code-index.ts';
+import { NOTE_HEADS } from '../core/turn-notes.ts';
 
 /** 一つの見出し。「このファイルの、この行に、この名前が在る」。 */
 export interface MapEntry {
@@ -438,7 +439,7 @@ export function renderMap(
     if (list) { if (list.length < 40) list.push(e); } else byFile.set(e.path, [e]);
   }
 
-  const head = '作業場の地図（呼ばれている数の多い順。行番号は定義の位置）:\n';
+  const head = `${NOTE_HEADS.repoMap}\n`;
   const tailOf = (n: number) => `（ほか ${n} 個のファイルは載せていません。search_text と find_code で探せます）\n`;
   const blocks = [...byFile].map(([path, defs]) => {
     // 名前を出していないファイルは、道と一言だけ。行番号を書く先が無い。

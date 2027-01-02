@@ -36,19 +36,24 @@ const SAMPLE = {
   'notes.md': '# メモ\n\n- greet に名前を渡せるようにする\n- テストを足す\n',
 };
 
-/** 偽のモデル。一度 read_file を呼び、次で短く答えて終わる。 */
+/**
+ * 偽のモデル。一度 read_file を呼び、結果が来たら短く答えて終わる。
+ *
+ * 何回目の呼び出しかでは決めない。答えの前に、ツールを渡さない補助の呼び出し（頼みの種類の見分けなど）が先に来ると、
+ * 1 回目の答えがそちらへ渡り、画面にツールの行が出なかった。
+ */
 function fakeModel() {
-  let asked = 0;
   const server = createServer((req, res) => {
     if (req.url?.endsWith('/models')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end('{"data":[{"id":"local-model"}]}');
     }
-    req.on('data', () => undefined);
+    let body = '';
+    req.on('data', (piece) => { body += piece; });
     req.on('end', () => {
-      asked += 1;
+      const asked = JSON.parse(body);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      if (asked === 1) {
+      if (asked.tools?.length > 0 && asked.messages.at(-1).role !== 'tool') {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'read_file', arguments: '{"path":"hello.ts"}' } }] } }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
       } else {

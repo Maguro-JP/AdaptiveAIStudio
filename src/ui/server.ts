@@ -238,8 +238,8 @@ export interface UiServerOptions {
 export type UiEvent =
   /** 記録の一行。seq は本体が振る（過去分の取り直しと、届いた分を重ねないため）。 */
   | { type: 'log'; level: 'info' | 'warn' | 'error'; text: string; seq?: number; at?: string }
-  /** 回している間の進み（何トークン目か）。本文が出ない間も届く。画面の「動いています」の横に出す。 */
-  | { type: 'progress'; tokens: number }
+  /** 回している間の進み（何トークン目か）。本文が出ない間も届く。画面の「動いています」の横に出す。`input` は入力の長さ（分かるときだけ）。 */
+  | { type: 'progress'; tokens: number; input?: number }
   | { type: 'report'; state: 'running' | 'done' | 'failed' }
   | { type: 'plan'; items: unknown[] }
   | { type: 'stateChanged' }
@@ -854,7 +854,7 @@ export class UiServer {
       approve: (req, meta) => this.#ask(req, meta),
       onLog: (level, text) => this.broadcast({ type: 'log', level, text }),
       // 回している間の進み。待ちの長いモデル（SSD から読む）でも、止まっていないことが数で分かる
-      onProgress: (tokens) => this.broadcast({ type: 'progress', tokens }),
+      onProgress: (tokens, input) => this.broadcast({ type: 'progress', tokens, ...(input === undefined ? {} : { input }) }),
       // 確かめで押し戻された頼みを回す、大きいモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）
       escalate: (inner) => this.#escalateTarget(inner),
       // コードの作業に使うモデル。訊かれるたびに、いまの設定と手元のモデルで答える（切り替えが次の頼みから効く）

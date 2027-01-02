@@ -12,7 +12,11 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { installRoot } from '../src/core/home.ts';
+import { toolsFirst, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { shapeToolTurns } from '../src/runtime/tool-turns.ts';
+import { MID_RULE, MID_RULE_TEXT, NUDGE, OFFICIAL, TALK } from './tool-turns-fixture.ts';
 const LLAMA_LIB = 'node-llama-cpp'; // 型検査に解決させない（src/runtime/inproc.ts 参照）
 
 const DIST = join(installRoot(), 'node_modules', 'node-llama-cpp', 'dist');
@@ -60,6 +64,18 @@ describe('node-llama-cpp との約束', () => {
     const chat = await d('evaluator', 'LlamaChatSession', 'LlamaChatSession.d.ts');
     assert.match(chat, /contextSequence: LlamaContextSequence/);
     assert.match(chat, /prompt<[^>]*>\(prompt: string[\s\S]{0,400}?\): Promise<string>/);
+  });
+
+  test('ツールを続けて呼ぶ会話が、本物の型でも公式の並びになる', onlyWithLib, async () => {
+    const lib = await import(pathToFileURL(join(DIST, 'index.js')).href) as { QwenChatWrapper: new (o: object) => WrapperLike };
+    const wrapper = new lib.QwenChatWrapper({ variation: '3.5' });
+    const write = (chatHistory: object[]): string => String(wrapper.generateContextState!({ chatHistory }).contextText);
+    // 直す前は違う（ライブラリの側が直ったら、ここが落ちて知らせる。そのときは、こちらの直しを外せる）
+    assert.notEqual(write(TALK), OFFICIAL);
+    assert.equal(toolsFirst(wrapper), true);
+    assert.equal(shapeToolTurns(wrapper, NUDGE), true);
+    assert.equal(write(TALK), OFFICIAL);
+    assert.equal(write(MID_RULE), MID_RULE_TEXT);
   });
 
   test('実行ファイルを増やさない、が守られている', onlyWithLib, async () => {

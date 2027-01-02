@@ -57,6 +57,8 @@ const HANDLED: Record<string, Handling> = {
   'src/runtime/cleanup.ts: s.mtimeMs': { how: 'keeps' },
   'src/runtime/cleanup.ts: part.mtimeMs': { how: 'keeps' },
   'src/runtime/cleanup.ts: since': { how: 'keeps' },
+  'src/runtime/cleanup.ts: f.at': { how: 'keeps' },
+  'src/runtime/head-store.ts: times[i]!': { how: 'keeps' },
   'src/ui/attachments.ts: s.mtimeMs': { how: 'keeps' },
   'src/ui/web/panels.js: got.at': { how: 'keeps' },
   // 最後に変えた時刻は、残した記録の時刻（前に流した時刻）と比べるので、機械の時計のまま。渡す側（セッション）が、今より先なら今に書き直す
@@ -158,6 +160,7 @@ const WALL: Record<string, string> = {
   'src/core/file-lock.ts: Date.now() - (await': 'フォルダの時計と、この機械の時計のずれを測る（置いたファイルの時刻と比べる）',
   'src/core/file-lock.ts: Date.now() - steadyNow(': '機械の時計と単調な時計の差。この機械の時計が合わせ直されたのに気づくために見る（差そのものは、長さに使わない）',
   'src/core/file-lock.ts: Date.now() - Number(held.mtimeMs': '錠のファイルの時刻と比べる（落ちたプロセスが残した錠か）',
+  'src/runtime/head-store.ts: Date.now() - times': '途中で止まって残ったファイルの時刻と比べる（上の表の times[i]!。消さない側に倒れる）',
   'src/ui/server.ts: Date.now() - (steadyNow(': '立ち上げた時刻を、今の機械の時計で言い直す（今から、立ち上げてからの長さを引く）',
   'src/providers/errors.ts: at - Date.now()': '相手が言った日時（Retry-After）まで、どれだけ待つか',
   'src/ui/web/panels.js: Date.now() - Date.parse(iso': '本体が残した時刻から、どれだけ経ったかを見せる',

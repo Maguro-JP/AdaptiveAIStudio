@@ -60,6 +60,18 @@ describe('進み（何トークン目か）', () => {
     }
   });
 
+  test('**入力の長さが付いていれば、それも渡す。続けて打った合図が 1 つの塊で届いても、最後の数を読む**', async () => {
+    const peer = await beating([': working 512 of 3282', ': working 1024 of 3282\n\n: working 1536 of 3282', ': working 3300 of 3282', ': working 3400']);
+    try {
+      const provider = new OpenAiCompatibleProvider({ id: 'p', baseUrl: peer.baseUrl, locality: 'local' });
+      const seen: unknown[] = [];
+      for await (const c of provider.chat({ model: 'm', messages: [{ role: 'user', content: 'x' }], onProgress: (...at) => seen.push(at) }, new AbortController().signal)) void c;
+      assert.deepEqual(seen, [[512, 3282], [1536, 3282], [3300, 3282], [3400]]);
+    } finally {
+      await peer.close();
+    }
+  });
+
   test('受け取る側を置かなければ、何も変わらない（対）', async () => {
     const peer = await beating([': working 120', ': working 480']);
     try {
@@ -98,14 +110,19 @@ describe('進み（何トークン目か）', () => {
     const session = await readFile(join(root, 'core', 'session.ts'), 'utf8');
     const server = await readFile(join(root, 'ui', 'server.ts'), 'utf8');
     assert.match(loop, /this\.#opts\.onProgress \? \{ onProgress: this\.#opts\.onProgress \}/);
-    assert.match(session, /onProgress: \(tokens: number\) => this\.#opts\.onProgress\?\.\(tokens\)/);
-    assert.match(server, /onProgress: \(tokens\) => this\.broadcast\(\{ type: 'progress', tokens \}\)/);
+    assert.match(session, /onProgress: \(tokens: number, input\?: number\) => this\.#opts\.onProgress\?\.\(tokens, input\)/);
+    assert.match(server, /onProgress: \(tokens, input\) => this\.broadcast\(\{ type: 'progress', tokens, \.\.\.\(input === undefined \? \{\} : \{ input \}\) \}\)/);
   });
 
-  test('画面は、経過した時間の横に「何トークン目」を出し、手が空いたら消す', async () => {
-    const js = await readFile(join(import.meta.dirname, '..', 'src', 'ui', 'web', 'app.js'), 'utf8');
+  test('画面は、何をしているかの下の段に、時間と進みを出す（1 段に並べると、何をしているかが読めなくなる）。次のことを始めたら、前の進みを消す', async () => {
+    const web = join(import.meta.dirname, '..', 'src', 'ui', 'web');
+    const js = await readFile(join(web, 'app.js'), 'utf8');
+    const css = await readFile(join(web, 'style.css'), 'utf8');
+    assert.match(css, /\.run-time \{ grid-column: 2; grid-row: 2;/);
+    assert.match(js, /step\(text\) \{\n\s+this\.tokens = 0;\n\s+this\.input = 0;\n\s+this\.set\('busy', text\);/);
+    for (const begun of [/run\.step\('答えています'\)/, /run\.step\(doingText\(/, /run\.step\(WAITING_REPLY\)/]) assert.match(js, begun);
     assert.match(js, /e\.type === 'progress' && Number\.isFinite\(e\.tokens\)/);
-    assert.match(js, /this\.tokens > 0 \? `\$\{time\}・\$\{this\.tokens\} トークン目` : time/);
-    assert.match(js, /this\.since = 0;\n\s+this\.tokens = 0;/);
+    assert.match(js, /progressText\(this\.tokens, this\.input\)/);
+    assert.match(js, /this\.since = 0;\n\s+this\.tokens = 0;\n\s+this\.input = 0;/);
   });
 });

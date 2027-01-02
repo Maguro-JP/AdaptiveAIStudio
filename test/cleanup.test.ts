@@ -7,8 +7,8 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { mkdir, writeFile, rm, readdir } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { mkdir, writeFile, rm, readdir, symlink, utimes } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { findRemovable, runningBinTags, binTagPattern } from '../src/runtime/cleanup.ts';
 import { spawn } from 'node:child_process';
@@ -30,6 +30,33 @@ async function scratch(name?: string): Promise<{ home: string; models: string; b
 }
 
 describe('片づけるもの・片づけないもの', () => {
+  test('読んだツールの定義は、30 日使っていない分だけ挙げる（状態の古さは、覚え書きの時刻で見る）', async () => {
+    const { home } = await scratch();
+    const heads = join(home, 'heads');
+    await mkdir(heads);
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    const ahead = new Date(Date.now() + 86_400_000); // 時計が戻って、今より先になった時刻
+    for (const [name, at] of [['使う.state', old], ['使う.json', new Date()], ['先.state', old], ['先.json', ahead], ['古い.state', old], ['古い.json', old]] as const) {
+      await writeFile(join(heads, name), 'x');
+      await utimes(join(heads, name), at, at);
+    }
+    const found = await findRemovable({ keepTag: 'b9999' });
+    assert.deepEqual(found.map((f) => basename(f.path)).sort(), ['古い.json', '古い.state']);
+    assert.match(found[0]!.why, /^40日使っていない/);
+  });
+
+  test('読んだツールの定義のフォルダを読めなくても、ほかの片づけは止めない', async (t) => {
+    const { home } = await scratch();
+    const logs = join(home, 'logs');
+    await mkdir(logs);
+    await writeFile(join(logs, 'old.log'), 'x');
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    await utimes(join(logs, 'old.log'), old, old);
+    // 自分を指すリンク。開くと、無い（ENOENT）ではなく、辿れない（ELOOP）で失敗する
+    try { await symlink('heads', join(home, 'heads')); } catch { t.skip('この機械ではリンクを作れない'); return; }
+    assert.deepEqual((await findRemovable({ keepTag: 'b9999' })).map((f) => basename(f.path)), ['old.log']);
+  });
+
   test('GGUF は消さない', async () => {
     const { models } = await scratch();
     await writeFile(join(models, 'qwen2.5-3b-instruct-q4_k_m.gguf'), 'GGUF');

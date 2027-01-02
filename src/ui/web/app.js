@@ -9,7 +9,7 @@ import { getJson } from './get-json.js';
 import { PANELS, TITLES } from './panels.js';
 import { pathActions } from './paths.js';
 import { closePanel, openPanel, movePanel, panelsInUse } from './layout-ops.js';
-import { doingText } from './doing.js';
+import { doingText, progressText, readPart } from './doing.js';
 import { isPlainEnter } from './keys.js';
 import { willRestore, wontRestore, undoWhen } from './undo-scope.js';
 import { sizeText } from './size.js';
@@ -737,10 +737,13 @@ const run = {
   timer: 0,
   /** 回している間の進み（何トークン目か）。本文が出ない間も増える。0 は、まだ届いていない。 */
   tokens: 0,
+  /** 入力の長さ（トークン）。分からなければ 0。`tokens` がこれより小さい間は、入力を読んでいる。 */
+  input: 0,
   set(state, text) {
     const box = $('run');
     box.dataset.state = state;
     $('runText').textContent = text;
+    $('runText').title = text; // 長いファイルの名前は入り切らない。指せば全部読める
     // 中断できるのは、人の依頼を動かしているときだけ。
     $('runStop').hidden = state !== 'busy';
     // 下の帯には出さない。**上と同じことを二度言わない。**
@@ -753,14 +756,24 @@ const run = {
       this.timer = 0;
       this.since = 0;
       this.tokens = 0;
+      this.input = 0;
       $('runTime').textContent = '';
+      box.style.removeProperty('--read');
     }
+  },
+  /** 次のことを始める。前の進み（読んだ割合など）は残さない。 */
+  step(text) {
+    this.tokens = 0;
+    this.input = 0;
+    this.set('busy', text);
   },
   tick() {
     const sec = Math.floor((performance.now() - this.since) / 1000);
     const time = sec < 60 ? `${sec}秒` : `${Math.floor(sec / 60)}分${sec % 60}秒`;
-    // 時間だけでは、進んでいるのか固まっているのかが分からない。届いていれば、何トークン目かも出す
-    $('runTime').textContent = this.tokens > 0 ? `${time}・${this.tokens} トークン目` : time;
+    // 時間だけでは、進んでいるのか固まっているのかが分からない。届いていれば、どこまで進んだかも出す
+    const done = progressText(this.tokens, this.input);
+    $('runTime').textContent = done ? `${time}・${done}` : time;
+    $('run').style.setProperty('--read', `${readPart(this.tokens, this.input)}%`);
   },
 };
 
@@ -779,6 +792,8 @@ async function stopRun() {
  * 横の帯は狭い。**入り切る長さで言う。**「返事を待っています（…）」は途中で切れた。
  */
 const WAITING_REPLY = '入力を読んでいます';
+/** 入力を読み終えて、まだ一文字も見せていない間（考えている・ツールの呼び出しを組んでいる）。 */
+const MAKING_REPLY = '答えを作っています';
 /** この依頼で、最初の一文字がもう来たか。 */
 let wroteYet = false;
 
@@ -856,9 +871,15 @@ function listen() {
       // 動いている間は切り替えさせない。切り替えると、返事が別の会話に混ざる。
       drawConversations();
     }
-    // 回している間の進み（何トークン目か）。本文が出ない間も届く。経過した時間の横に出す
+    // 回している間の進み（何トークン目か）。本文が出ない間も届く。経過した時間と同じ段に出す
     if (e.type === 'progress' && Number.isFinite(e.tokens)) {
-      if (run.since) { run.tokens = e.tokens; run.tick(); }
+      if (run.since) {
+        run.tokens = e.tokens;
+        run.input = Number.isFinite(e.input) ? e.input : 0;
+        run.tick();
+        // 読み終えたのに「読んでいます」のままにしない（ツールの呼び出しを組む間は、本文が出ないので、ほかに変える所が無い）
+        if (run.input > 0 && run.tokens >= run.input && $('runText').textContent === WAITING_REPLY) run.set('busy', MAKING_REPLY);
+      }
     }
     /*
      * **読み込みの進み具合を、いつも見える所に出す。**
@@ -939,10 +960,10 @@ function listen() {
     const forOther = e.conversationId && conversations
       && notViewed(e.conversationId);
     if (e.type === 'session' && busyNow && !forOther) {
-      if (e.event.type === 'text' && !wroteYet) { wroteYet = true; run.set('busy', '答えています'); }
-      if (e.event.type === 'toolStart') run.set('busy', doingText(e.event.name, e.event.summary));
+      if (e.event.type === 'text' && !wroteYet) { wroteYet = true; run.step('答えています'); }
+      if (e.event.type === 'toolStart') run.step(doingText(e.event.name, e.event.summary));
       // ツールの結果を読んで、次の一言を待つ。
-      if (e.event.type === 'toolEnd') { wroteYet = false; run.set('busy', WAITING_REPLY); }
+      if (e.event.type === 'toolEnd') { wroteYet = false; run.step(WAITING_REPLY); }
     }
     /*
      * **見ている会話の出来事だけを描く。**

@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
+import { DEFAULT_CHAT_SYSTEM, DEFAULT_SYSTEM, nowLine } from '../src/core/session.ts';
 import { CARRY_SHARE, InProcRuntime, carryOver, type ChatMessage } from '../src/runtime/inproc.ts';
 
 const running: InProcRuntime[] = [];
@@ -130,7 +131,7 @@ describe('KV を途中から消せないモデルでも、続きの頼みは新�
       `system:${JSON.stringify(`${RULES}\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2`)}`,
       `user:${JSON.stringify('問い 1')}`,
       `model:${JSON.stringify(['答え(問い 1)'])}`,
-      `system:${JSON.stringify('## 今\n18:14')}`,
+      `system:${JSON.stringify('前に渡した決まりのうち、次で始まる段落は外れました（いまの問いには当てはめないでください）: 「## 計算」\n\n## 今\n18:14')}`,
       `user:${JSON.stringify('問い 2')}`,
     ], '頭は 1 回目に読ませた決まりのまま。変わった段落から後ろだけを、問い 2 の直前に置く');
     assert.equal(logs.filter((l) => l.includes(MOVED)).length, 1, '足したことが記録に出る（足した回だけ）');
@@ -219,6 +220,45 @@ describe('ツールを続けて呼ぶ回でも、手ごとに新しい分だけ�
   });
 });
 
+describe('別の決まりで動く回に、前の回の決まりを残さない', () => {
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } }];
+  const post = async (url: string, ref: string, messages: Msg[], given: unknown[] = []): Promise<void> => {
+    const res = await fetch(`${url}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-aas-priority': '0' },
+      body: JSON.stringify({ model: ref, messages, stream: false, ...(given.length ? { tools: given } : {}) }),
+    });
+    await res.text();
+  };
+  const chat: Msg = { role: 'system', content: `${DEFAULT_CHAT_SYSTEM}\n\n${nowLine()}` };
+  const work: Msg = { role: 'system', content: DEFAULT_SYSTEM };
+  const talk: Msg[] = [{ role: 'user', content: 'これは何をするファイル?' }, { role: 'assistant', content: '計算です。' }, { role: 'user', content: '直して' }];
+  const head = (m: Msg): string => `system:${JSON.stringify(m.content)}`;
+
+  test('問いかけ（ツール無し）のあとに作業を頼むと、作業の決まりだけを読む（「作業として進めますか」と訊く決まりを残さない）', async () => {
+    const { url, ref, turns } = await start(true);
+    await post(url, ref, [chat, talk[0]!]);
+    await post(url, ref, [work, ...talk], tools);
+    assert.equal(turns[1]!.history[0], head(work));
+    assert.ok(!turns[1]!.history.some((h) => h.includes('作業として進めますか')));
+  });
+
+  test('作業のあとに問いかけると、問いかけの決まりだけを読む', async () => {
+    // 余計に持つ長さの上限に当たらない広さで見る（狭いと、長さで外れて、決まりの違いを見なくても通る）
+    const { url, ref, turns } = await start(true, { contextSize: 16_384 });
+    await post(url, ref, [work, talk[0]!], [{ ...tools[0]!, function: { ...tools[0]!.function, name: 'list_files' } }]);
+    await post(url, ref, [chat, ...talk]);
+    assert.equal(turns[1]!.history[0], head(chat));
+    assert.ok(!turns[1]!.history.some((h) => h.includes('ソフトウェア開発の作業者')));
+  });
+
+  test('渡すツールが変わった回は、上の層の形のまま読む（定義は頭に在るので、どのみち頭から読み直しになる）', async () => {
+    const { url, ref, turns } = await start(true);
+    await post(url, ref, [sys('## 今\n18:13'), talk[0]!]);
+    await post(url, ref, [sys('## 今\n18:14'), ...talk], tools);
+    assert.equal(turns[1]!.history[0], head(sys('## 今\n18:14')));
+  });
+});
+
 describe('carryOver', () => {
   const S1: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2' };
   const Q1: ChatMessage = { role: 'user', content: '問い 1' };
@@ -230,14 +270,48 @@ describe('carryOver', () => {
     assert.deepEqual(carryOver(prev, [S1, Q1, A1, Q2], 100), { messages: [S1, Q1, A1, Q2], moved: 0 });
   });
 
-  test('末尾の段落が消えただけなら、何も足さない（前の回の決まりは、読ませたまま残る）', () => {
+  test('決まりの段落が消えたら、外れたことを、問いの直前で伝える（前の回の決まりは、読ませたまま残るので、黙っていると効き続ける）', () => {
     const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:13' };
-    assert.deepEqual(carryOver(prev, [now, Q1, A1, Q2], 100), { messages: [S1, Q1, A1, Q2], moved: 0 });
+    const got = carryOver(prev, [now, Q1, A1, Q2], 200)!;
+    assert.deepEqual([got.messages.slice(0, 3), got.messages.at(-1)], [[S1, Q1, A1], Q2]);
+    assert.equal(got.messages.length, 5);
+    const note = got.messages[3]!;
+    assert.equal(note.role, 'system');
+    assert.match(note.content, /外れました.*「## 計算」/);
+    assert.doesNotMatch(note.content, /## 今/, '残っている段落は挙げない');
+    assert.equal(got.moved, note.content.length);
+  });
+
+  test('消えた段落と変わった段落が在れば、1 つの決まりにまとめて足す。同じ見出しで書き直した段落は、外れた物に数えない', () => {
+    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14' };
+    const got = carryOver(prev, [now, Q1, A1, Q2], 200)!;
+    assert.equal(got.messages.length, 5);
+    assert.match(got.messages[3]!.content, /^前に渡した決まりのうち、.*「## 計算」\n\n## 今\n18:14$/);
+    assert.doesNotMatch(got.messages[3]!.content, /「## 今」/);
+  });
+
+  test('最初の段落（だれとして答えるか）が違う決まりは、別の役の回なので、続きとして組まない', () => {
+    const now: ChatMessage = { role: 'system', content: '別の役の決まり\n\n## 今\n18:13\n\n## 計算\n- 1 + 1 = 2' };
+    assert.equal(carryOver(prev, [now, Q1, A1, Q2], 10_000), undefined);
+  });
+
+  test('利用者の決まりが消えたか変わったら、続きとして組まず、頭から読み直す（外れたと伝えても、4B は古い決まりに従い続けた）', () => {
+    const at = (rules: string): ChatMessage => ({ role: 'system', content: `決まり\n\n${rules}\n\n## 今\n18:13` });
+    const first = at('## 言葉\n- 英語で答える\n- 短く書く');
+    const was = { sent: [first, Q1], plain: [first, Q1] };
+    for (const [name, now] of [
+      ['段落ごと消えた', { role: 'system', content: '決まり\n\n## 今\n18:13' }],
+      ['段落の中の 1 行が消えた', at('## 言葉\n- 短く書く')],
+      ['書き直した', at('## 言葉\n- 日本語で答える\n- 短く書く')],
+    ] as [string, ChatMessage][]) assert.equal(carryOver(was, [now, Q1, A1, Q2], 10_000), undefined, name);
+    // 足しただけなら、前の文は今も正しいので、足した分から後ろを問いの直前に置く
+    const more = at('## 言葉\n- 英語で答える\n- 短く書く\n\n## 長さ\n- 1 行で');
+    assert.deepEqual(carryOver(was, [more, Q1, A1, Q2], 10_000)!.messages.at(-2), { role: 'system', content: '## 長さ\n- 1 行で\n\n## 今\n18:13' });
   });
 
   test('最初に違う段落から後ろを、問いの直前に足す', () => {
-    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14\n\n## 知識の蔵から\n- x' };
-    const delta = '## 今\n18:14\n\n## 知識の蔵から\n- x';
+    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14\n\n## 計算\n- 2 + 2 = 4\n\n## 知識の蔵から\n- x' };
+    const delta = '## 今\n18:14\n\n## 計算\n- 2 + 2 = 4\n\n## 知識の蔵から\n- x';
     assert.deepEqual(carryOver(prev, [now, Q1, A1, Q2], 100), {
       messages: [S1, Q1, A1, { role: 'system', content: delta }, Q2], moved: delta.length,
     });
@@ -270,9 +344,10 @@ describe('carryOver', () => {
   });
 
   test('余計に持つ長さが上限を超えたら、組まない', () => {
-    const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14' };
-    // 余計に持つのは、前の回の決まりの末尾（今 18:13 と計算）の分
-    const extra = S1.content.length + '## 今\n18:14'.length - now.content.length;
+    const tail = '## 今\n18:14\n\n## 計算\n- 20 + 20 = 40';
+    const now: ChatMessage = { role: 'system', content: `決まり\n\n${tail}` };
+    // 余計に持つのは、前の回の決まりの分
+    const extra = S1.content.length + tail.length - now.content.length;
     assert.notEqual(carryOver(prev, [now, Q1, A1, Q2], extra), undefined);
     assert.equal(carryOver(prev, [now, Q1, A1, Q2], extra - 1), undefined);
   });

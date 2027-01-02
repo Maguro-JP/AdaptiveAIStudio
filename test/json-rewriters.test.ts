@@ -25,6 +25,7 @@ const OWN_HANDLING: Record<string, string> = {
   'src/core/undo.ts': '戻り先。別の作業場の分に当たらない・読めないときに空で上書きしない（#64、test/state-safety.test.ts）',
   'src/core/unfinished.ts': '追記式。壊れた行・形の違う行は飛ばす。畳むときは一度だけ読み、別の版の行は残す。読めないときの戻すは投げる（#64・#90、test/compact-read-once.test.ts）',
   'src/memory/memory.ts': '読み飛ばした行を数えて残し、読めないときに上書きしない（#64・#72）',
+  'src/runtime/head-store.ts': '読んだツールの定義の覚え書き（大きさ・ハッシュ・トークンの数）。新しいファイルに 1 回だけ全部を書き、読んで書き足すことは無い。読めない・合わないときは、その 1 組を消して、次の頼みで読み直す（利用者のデータではない。test/head-store.test.ts）',
   'src/runtime/machine.ts': 'マシンの検出結果。null や空の入れ物なら検出し直す（作り直せる、#75）',
 };
 

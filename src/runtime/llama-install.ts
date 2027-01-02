@@ -292,7 +292,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /** Windows では、ウイルス対策や索引作りが一瞬掴むと EPERM・EBUSY になる。少し待って付け替え直す */
-async function renameRetry(from: string, to: string): Promise<void> {
+export async function renameRetry(from: string, to: string): Promise<void> {
   for (let tries = 0; ; tries++) {
     try { await rename(from, to); return; } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;

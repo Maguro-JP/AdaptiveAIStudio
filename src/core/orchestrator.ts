@@ -37,7 +37,7 @@ export interface ChatInput {
   /** 狭く切った 1 つの仕事（段取りの担当の 1 件）。provider へそのまま渡す。 */
   narrow?: boolean;
   /** 回している間の進み（何トークン目か）。provider へそのまま渡す。 */
-  onProgress?: (tokens: number) => void;
+  onProgress?: (tokens: number, input?: number) => void;
   /** 答えの形（JSON Schema）。provider へそのまま渡す。 */
   jsonSchema?: Record<string, unknown>;
 }

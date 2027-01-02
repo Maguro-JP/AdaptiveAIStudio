@@ -17,6 +17,7 @@ import { isAbsent } from '../harness/put-back.ts';
 import { SKIP } from './code-index.ts';
 import { Ignores } from './ignore.ts';
 import { steadyNow } from '../core/clock.ts';
+import { NOTE_HEADS } from '../core/turn-notes.ts';
 
 export interface ProjectSnapshot {
   /** ファイル一覧（作業ディレクトリからの相対パス） */
@@ -307,7 +308,7 @@ export class Prefetcher {
  */
 export function describeSnapshot(s: ProjectSnapshot): string {
   if (s.ready.length === 0) return '';
-  const lines: string[] = ['# 事前に調べたこの作業ディレクトリの状況', ''];
+  const lines: string[] = [NOTE_HEADS.workspace, ''];
 
   if (s.kind) lines.push(`種別: ${s.kind}`);
   if (s.git?.kind === 'clean') lines.push(`git: ${s.git.branch}（未コミットの変更なし）`);

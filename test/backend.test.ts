@@ -32,6 +32,8 @@ interface FakeOpts {
   tokens?: number;
   /** 読み終えた入力の数（sequence.nextTokenIndex）。 */
   seen?: number;
+  /** 本文に出さずに書くトークンの数（ツールの呼び出しを組む分）。 */
+  hidden?: number;
   throwOnGetLlama?: Error;
   /** 最初のトークンを出す前に待つ（入力を読んでいる時間の代わり）。 */
   beforeFirstToken?: () => Promise<void>;
@@ -64,8 +66,8 @@ function fakeLib(o: FakeOpts = {}): LlamaLib & { getLlamaCalls: unknown[]; conte
       };
     },
     LlamaChatSession: class {
-      sequence: unknown;
-      constructor(c: { contextSequence: unknown }) { this.sequence = c.contextSequence; }
+      sequence: { nextTokenIndex?: number };
+      constructor(c: { contextSequence: unknown }) { this.sequence = c.contextSequence as { nextTokenIndex?: number }; }
       setChatHistory() {}
       async prompt(_t: string, p: {
         onTextChunk?: (t: string) => void;
@@ -76,6 +78,7 @@ function fakeLib(o: FakeOpts = {}): LlamaLib & { getLlamaCalls: unknown[]; conte
           p.onResponseChunk?.({ text: 'は', tokens: [i] });
           p.onTextChunk?.('は');
         }
+        if (o.seen !== undefined) this.sequence.nextTokenIndex = o.seen + (o.tokens ?? 3) + (o.hidden ?? 0);
         return 'は'.repeat(o.tokens ?? 3);
       }
     },
@@ -295,6 +298,25 @@ describe('一回の答えの速さを記録に出す', () => {
       assert.ok(line, said.join(' | '));
       assert.match(line, /入力 5 トークン/);
       assert.match(line, /出力 3 トークン/);
+    } finally {
+      await rt.shutdown();
+    }
+  });
+
+  test('**本文に出ない分（ツールの呼び出しを組んだ分）も、出力に数える**（B-142）', async () => {
+    const dir = await tempDir('aas-be-');
+    await writeFile(join(dir, 'a.gguf'), 'GGUF');
+    const said: string[] = [];
+    const rt = new InProcRuntime({ modelsDir: dir, port: 0, load: async () => fakeLib({ gpu: false, tokens: 2, hidden: 60, seen: 5 }), onLog: (l) => said.push(l) });
+    try {
+      const { baseUrl } = await rt.ensureLoaded('a.gguf');
+      const r = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'a.gguf', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      await r.text();
+      assert.match(said.find((l) => l.startsWith('答えました: ')) ?? said.join(' | '), /出力 62 トークン/);
     } finally {
       await rt.shutdown();
     }
