@@ -8,7 +8,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { basename, join } from 'node:path';
-import { mkdir, writeFile, rm, readdir, utimes } from 'node:fs/promises';
+import { mkdir, writeFile, rm, readdir, symlink, utimes } from 'node:fs/promises';
 import { tempDir } from './tmp.ts';
 import { findRemovable, runningBinTags, binTagPattern } from '../src/runtime/cleanup.ts';
 import { spawn } from 'node:child_process';
@@ -42,6 +42,18 @@ describe('片づけるもの・片づけないもの', () => {
     const found = await findRemovable({ keepTag: 'b9999' });
     assert.deepEqual(found.map((f) => basename(f.path)).sort(), ['古い.json', '古い.state']);
     assert.match(found[0]!.why, /^40日使っていない/);
+  });
+
+  test('読んだツールの定義のフォルダを読めなくても、ほかの片づけは止めない', async (t) => {
+    const { home } = await scratch();
+    const logs = join(home, 'logs');
+    await mkdir(logs);
+    await writeFile(join(logs, 'old.log'), 'x');
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    await utimes(join(logs, 'old.log'), old, old);
+    // 自分を指すリンク。開くと、無い（ENOENT）ではなく、辿れない（ELOOP）で失敗する
+    try { await symlink('heads', join(home, 'heads')); } catch { t.skip('この機械ではリンクを作れない'); return; }
+    assert.deepEqual((await findRemovable({ keepTag: 'b9999' })).map((f) => basename(f.path)), ['old.log']);
   });
 
   test('GGUF は消さない', async () => {

@@ -26,12 +26,25 @@ const SPARE_BYTES = 2 * 1024 ** 3;
 
 const STATE = '.state';
 const NOTE = '.json';
+/**
+ * 読み書きの間だけ置くファイル。次の起動で残っていれば、その途中でプロセスごと落ちたということ。
+ *
+ * 読み書きはライブラリの中（C++）で行うので、落ちるときは例外にならない。同じ所を起動のたびに踏むと、アプリが使えなくなる。
+ * だから、残っている間は、その条件のファイルを読まず、書きもしない。
+ */
+const TRYING = '.trying';
+/** 途中で止まって残った物を片づけるまで。新しい物は、別の本体が書いている最中かもしれない。 */
+const PARTIAL_MS = 60 * 60 * 1000;
+/** 落ちたことを覚えておく長さ（私の推測）。 */
+const TRYING_MS = 24 * 60 * 60 * 1000;
 
 export interface HeadStore {
-  /** 同じ並びのファイルが在れば、口に読み込む。読み込めたら true。読めなかったときは、口を空にして false。 */
-  load: (seq: SequenceLike, tokens: readonly unknown[]) => Promise<boolean>;
-  /** いまの口の状態（ちょうど `tokens` まで読んだ所）を残す。`readMs` は、そこまで読むのにかかった時間。 */
-  save: (seq: SequenceLike, tokens: readonly unknown[], readMs: number) => Promise<void>;
+  /** 同じ並びのファイルが在れば、口に読み込む。読み込めたら true。読めなかったときは、口を空にして false。止める合図のあとは、始めない。 */
+  load: (seq: SequenceLike, tokens: readonly unknown[], signal: AbortSignal) => Promise<boolean>;
+  /** いまの口の状態（ちょうど `tokens` まで読んだ所）を残す。`readMs` は、そこまで読むのにかかった時間。止める合図のあとは、始めない。 */
+  save: (seq: SequenceLike, tokens: readonly unknown[], readMs: number, signal: AbortSignal) => Promise<void>;
+  /** 始めた読み書きが終わるのを待つ。止める合図を出したあと、モデルを降ろす前に呼ぶ（読み書きの最中に解くと、プロセスごと落ちる）。 */
+  settled: () => Promise<void>;
 }
 
 interface Note { bytes: number; sha256: string; tokens: number }
@@ -63,12 +76,12 @@ async function shelved(dir: string): Promise<{ whole: { base: string; at: number
   };
 }
 
-/** 新しい物から `KEEP_HEADS` 個だけ残す。途中で止まって残った物も、1 時間より古ければ消す（新しい物は、別の本体が書いている最中かもしれない）。 */
+/** 新しい物から `KEEP_HEADS` 個だけ残す。途中で止まって残った物も、時間がたっていれば消す。 */
 async function prune(dir: string): Promise<string> {
   const { whole, partial } = await shelved(dir);
   const old = whole.sort((a, b) => b.at - a.at).slice(KEEP_HEADS).flatMap((h) => [h.base + STATE, h.base + NOTE]);
   const times = await Promise.all(partial.map(timeOf));
-  return drop(...old, ...partial.filter((_, i) => Date.now() - times[i]! > 60 * 60 * 1000));
+  return drop(...old, ...partial.filter((p, i) => Date.now() - times[i]! > (p.endsWith(TRYING) ? TRYING_MS : PARTIAL_MS)));
 }
 
 /** `before` より前に使ったきりのファイル（`npm run clean` が挙げる）。使うたびに新しくなるのは覚え書きの時刻なので、状態の古さもそちらで見る。 */
@@ -90,52 +103,84 @@ export function headStore(o: {
     join(o.dir, createHash('sha256').update(`${conditions}\n${tokens.join(',')}`).digest('hex').slice(0, 32));
   /** 一度書けなかったら、この本体では書かない（頼みのたびに同じ失敗で待たせない）。 */
   let writable = true;
+  let last: Promise<unknown> = Promise.resolve();
+  /** 1 つずつ行う（2 つの口が同じ頭を同時に読み書きしない）。 */
+  const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const mine = last.then(work);
+    last = Promise.allSettled([mine]);
+    return mine;
+  };
+  /** ライブラリに読み書きさせる。止める合図が来ていれば、始めずに false。 */
+  const attempt = async (base: string, signal: AbortSignal, work: () => Promise<unknown>): Promise<boolean> => {
+    await writeFile(base + TRYING, '');
+    try {
+      if (signal.aborted) return false; // この行と次の行の間に合図は入らない。始めた分は、`settled` が待つ
+      await work();
+      return true;
+    } finally {
+      const stuck = await drop(base + TRYING);
+      if (stuck) o.onLog?.(`ツールの定義の読み書きは済みました${stuck}`);
+    }
+  };
 
-  return {
-    async load(seq, tokens) {
-      if (!seq.loadStateFromFile || !seq.clearHistory) return false;
-      const base = baseOf(tokens);
-      const began = performance.now();
-      try {
-        const text = await readFile(base + NOTE, 'utf8').catch(orAbsent(''));
-        if (text === '') return false;
-        const note = JSON.parse(text) as Partial<Note> | null;
-        // 途中で切れた・書き換わったファイルを渡さない。違う中身でも読めてしまうと、答えだけがおかしくなり、理由が分からない
-        if ((await stat(base + STATE)).size !== note?.bytes || await digestOf(base + STATE) !== note.sha256) throw new Error('書いたときと中身が違います');
-        await seq.loadStateFromFile(base + STATE, { acceptRisk: true });
-        const held = seq.contextTokens ?? [];
-        if (held.length !== tokens.length || held.some((t, i) => t !== tokens[i])) throw new Error('読み込んだ並びが違います');
-      } catch (e) {
-        await seq.clearHistory();
-        o.onLog?.(`残してあったツールの定義を使えませんでした（${reason(e)}）。読み直します${await drop(base + STATE, base + NOTE)}`);
+  const load = async (seq: SequenceLike, tokens: readonly unknown[], signal: AbortSignal): Promise<boolean> => {
+    const base = baseOf(tokens);
+    const began = performance.now();
+    try {
+      if (await timeOf(base + TRYING) > 0) {
+        o.onLog?.('ツールの定義を残すファイルは、前の読み書きが途中で止まったので、使わずに読み直します（1 日たつと、もう一度使ってみます）');
         return false;
       }
-      o.onLog?.(`ツールの定義（${tokens.length} トークン）を、前に読んだ分から戻しました（${((performance.now() - began) / 1000).toFixed(1)} 秒）`);
-      const now = new Date();
-      // 使った順に残すため。付けられなくても、読み込みは済んでいる
-      await utimes(base + NOTE, now, now).catch((e: unknown) => o.onLog?.(`使った時刻を付けられませんでした（${reason(e)}）`));
-      return true;
-    },
+      const text = await readFile(base + NOTE, 'utf8').catch(orAbsent(''));
+      if (text === '') return false;
+      const note = JSON.parse(text) as Partial<Note> | null;
+      // 途中で切れた・書き換わったファイルを渡さない。違う中身でも読めてしまうと、答えだけがおかしくなり、理由が分からない
+      if ((await stat(base + STATE)).size !== note?.bytes || await digestOf(base + STATE) !== note.sha256) throw new Error('書いたときと中身が違います');
+      if (!await attempt(base, signal, () => seq.loadStateFromFile!(base + STATE, { acceptRisk: true }))) return false;
+      const held = seq.contextTokens ?? [];
+      if (held.length !== tokens.length || held.some((t, i) => t !== tokens[i])) throw new Error('読み込んだ並びが違います');
+    } catch (e) {
+      await seq.clearHistory!();
+      o.onLog?.(`残してあったツールの定義を使えませんでした（${reason(e)}）。読み直します${await drop(base + STATE, base + NOTE)}`);
+      return false;
+    }
+    o.onLog?.(`ツールの定義（${tokens.length} トークン）を、前に読んだ分から戻しました（${((performance.now() - began) / 1000).toFixed(1)} 秒）`);
+    const now = new Date();
+    // 使った順に残すため。付けられなくても、読み込みは済んでいる
+    await utimes(base + NOTE, now, now).catch((e: unknown) => o.onLog?.(`使った時刻を付けられませんでした（${reason(e)}）`));
+    return true;
+  };
 
-    async save(seq, tokens, readMs) {
-      if (!writable || !seq.saveStateToFile || readMs < (o.saveAfterMs ?? SAVE_AFTER_MS)) return;
-      const base = baseOf(tokens);
-      const temp = `${base}.${randomUUID()}.tmp`;
-      try {
-        await mkdir(o.dir, { recursive: true });
-        const disk = await statfs(o.dir);
-        if (disk.bavail * disk.bsize < SPARE_BYTES) throw new Error('ディスクの空きが足りません');
-        await seq.saveStateToFile(temp);
-        const note: Note = { bytes: (await stat(temp)).size, sha256: await digestOf(temp), tokens: tokens.length };
-        // 状態を先に、覚え書きを後に置く。間で落ちても、覚え書きの無い状態は読まれない
-        await rename(temp, base + STATE);
-        await writeFile(base + NOTE, JSON.stringify(note));
-        const left = await prune(o.dir).catch((e: unknown) => `。古い分を片づけられませんでした（${reason(e)}）`);
-        o.onLog?.(`ツールの定義（${tokens.length} トークン）を、次の起動のために残しました（${Math.max(1, Math.round(note.bytes / 1024 ** 2))}MB）${left}`);
-      } catch (e) {
-        writable = false;
-        o.onLog?.(`ツールの定義を、次の起動のために残せませんでした（${reason(e)}）。次の起動の最初の頼みで、読み直します${await drop(temp)}`);
-      }
+  const save = async (seq: SequenceLike, tokens: readonly unknown[], signal: AbortSignal): Promise<void> => {
+    const base = baseOf(tokens);
+    const temp = `${base}.${randomUUID()}.tmp`;
+    try {
+      await mkdir(o.dir, { recursive: true });
+      // もう在る物は書かない。前の読み書きの途中で落ちた物も、片づくまでは書かない
+      if (await timeOf(base + NOTE) > 0 || await timeOf(base + TRYING) > 0) return;
+      const disk = await statfs(o.dir);
+      if (disk.bavail * disk.bsize < SPARE_BYTES) throw new Error('ディスクの空きが足りません');
+      if (!await attempt(base, signal, () => seq.saveStateToFile!(temp))) return;
+      const note: Note = { bytes: (await stat(temp)).size, sha256: await digestOf(temp), tokens: tokens.length };
+      // 状態を先に、覚え書きを後に置く。間で落ちても、覚え書きの無い状態は読まれない
+      await rename(temp, base + STATE);
+      await writeFile(base + NOTE, JSON.stringify(note));
+      const left = await prune(o.dir).catch((e: unknown) => `。古い分を片づけられませんでした（${reason(e)}）`);
+      o.onLog?.(`ツールの定義（${tokens.length} トークン）を、次の起動のために残しました（${Math.max(1, Math.round(note.bytes / 1024 ** 2))}MB）${left}`);
+    } catch (e) {
+      writable = false;
+      o.onLog?.(`ツールの定義を、次の起動のために残せませんでした（${reason(e)}）。次の起動の最初の頼みで、読み直します${await drop(temp)}`);
+    }
+  };
+
+  // 前の起動が途中で落ちて残した物は、書くときを待たずに片づける（戻せる間は、書く機会が無い）
+  void inTurn(() => prune(o.dir)).catch((e: unknown) => o.onLog?.(`残してあるツールの定義を片づけられませんでした（${reason(e)}）`));
+
+  return {
+    load: async (seq, tokens, signal) => (seq.loadStateFromFile && seq.clearHistory ? inTurn(() => load(seq, tokens, signal)) : false),
+    save: async (seq, tokens, readMs, signal) => {
+      if (writable && seq.saveStateToFile && readMs >= (o.saveAfterMs ?? SAVE_AFTER_MS)) await inTurn(() => save(seq, tokens, signal));
     },
+    settled: async () => { await last; },
   };
 }

@@ -9,7 +9,7 @@ import { strict as assert } from 'node:assert';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
-import { HEAD_CHECKPOINTS, HEAD_STEP, inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { HEAD_MIN, HEAD_STEP, inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
 import { tempDir } from './tmp.ts';
 
 const running: InProcRuntime[] = [];
@@ -194,7 +194,40 @@ describe('keepHead', () => {
     const named: Array<[string, number]> = [];
     const withName = Object.assign(seq, { _takeNamedCheckpoint: async (name: string, max: number) => { named.push([name, max]); await seq.takeCheckpoint(); } });
     assert.equal((await read(withName)).length, 1);
-    assert.deepEqual(named, [['aas-head', HEAD_CHECKPOINTS]]);
+    assert.deepEqual(named, [['aas-tools', 1]]);
+  });
+  test('履歴が続けて縮んでも、ツールの定義の分は捨てない（食い違いの分と一緒に数えると、いちばん古い定義の分から消える）', async () => {
+    /** 名前ごとに数を限るチェックポイント（ライブラリと同じに、同じ名前のいちばん古い物から捨てる）。 */
+    class Named extends Seq {
+      names: [string, number][] = [];
+      async _takeNamedCheckpoint(name: string, max: number) {
+        this.names = this.names.filter(([, at]) => this.marks.includes(at));
+        if (this.names.some(([n, at]) => n === name && at === this.held.length)) return;
+        while (this.names.filter(([n]) => n === name).length >= max) this.names.splice(this.names.findIndex(([n]) => n === name), 1);
+        this.names.push([name, this.held.length]);
+        this.marks = this.names.map(([, at]) => at);
+      }
+    }
+    const seq = new Named(true);
+    const at = lane(seq);
+    const long = (c: string) => c.repeat(HEAD_MIN * 2);
+    /** 頭を読ませたあと、ライブラリと同じに、残りを読ませて答えさせる。頭で読んだ量を返す。 */
+    const turn = async (rules: string, a: string, b: string): Promise<number> => {
+      const full = inputTokens(at, [{ type: 'system', text: rules }, { type: 'model', text: a }, { type: 'model', text: b }], '問', fns)!;
+      const before = seq.read;
+      await keepHead(at, full, { functions: fns, signal: new AbortController().signal, contextSize: 8192 });
+      const read = seq.read - before;
+      await seq.evaluateWithoutGeneratingNewTokens(full.slice(seq.nextTokenIndex));
+      seq.held.push('答', 'え');
+      return read;
+    };
+    const tools = await turn('決', long('い'), long('ろ'));
+    assert.ok(tools > HEAD_MIN, String(tools));
+    // 古い結果が、手ごとに 1 つずつ縮む
+    await turn('決', `${long('い')}縮めた`, long('ろ'));
+    await turn('決', `${long('い')}縮めた`, `${long('ろ')}縮めた`);
+    // 決まりの末尾が変わった頼み。ツールの定義の終わりから読む
+    assert.equal(await turn('別の決まり', long('い'), long('ろ')), 0, `定義を読み直さない: ${JSON.stringify(seq.names)}`);
   });
   test('読み始める前と、一区切り読むごとに知らせる（画面が、どこまで読んだかを出す）', async () => {
     const seq = new Seq(true);

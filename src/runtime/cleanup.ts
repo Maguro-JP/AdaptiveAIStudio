@@ -285,9 +285,11 @@ export async function findRemovable(opts: {
   }
 
   // 読んだツールの定義を残したファイル（`head-store.ts`。1 つ 100MB ほど）。本体は新しく使った 3 つまでしか残さないので、使わなくなった分だけ
-  for (const f of await staleHeads(join(stateDir(), 'heads'), now - maxLogAge)) {
-    found.push({ path: f.path, bytes: f.bytes, why: `${Math.floor((now - f.at) / 86_400_000)}日使っていない、読んだツールの定義（消しても、次の頼みで読み直すだけです）` });
-  }
+  try {
+    for (const f of await staleHeads(join(stateDir(), 'heads'), now - maxLogAge)) {
+      found.push({ path: f.path, bytes: f.bytes, why: `${Math.floor((now - f.at) / 86_400_000)}日使っていない、読んだツールの定義（消しても、次の頼みで読み直すだけです）` });
+    }
+  } catch { /* 読めない所は挙げない（ほかの片づけは止めない） */ }
 
   // 古い記録。新しいものは残す（直近の様子は見たいことがある）。
   const logs = join(stateDir(), 'logs');
