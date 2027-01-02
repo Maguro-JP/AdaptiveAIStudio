@@ -7,6 +7,7 @@
  * 値は分数（bigint）で運ぶ。倍精度の数で運ぶと、16 桁を超える値が黙って違う値になる（123456789 × 987654321 に
  * 121932631112635260 を、正しい値として載せていた。正しくは 121932631112635269。docs/reports/bugs.md の B-119）。
  */
+import { NOTE_HEADS } from './turn-notes.ts';
 
 /** 式に使う演算子の字。 */
 const OPS = '+-−×xX*＊÷/／';
@@ -484,7 +485,7 @@ export function arithmeticBlock(text: string): string {
   const got = arithmeticIn(text);
   if (got.length === 0) return '';
   return [
-    '## 計算（この機械で計算した正しい値。計算し直さず、この値で答える）',
+    NOTE_HEADS.calc,
     ...got.map((g) => `- ${g.expr} = ${g.value}${g.rounded ? '（小数で書き切れないので、丸めた値）' : ''}`),
   ].join('\n');
 }

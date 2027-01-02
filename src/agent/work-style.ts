@@ -10,6 +10,7 @@
  *   聞き返させない（prompt-from-context）
  */
 import { DONE_MARK } from './done.ts';
+import { NOTE_HEADS } from '../core/turn-notes.ts';
 
 /**
  * 確かめたと言い切る言い回し。「完了」「終わりました」は入れない
@@ -180,7 +181,7 @@ export function expandShortUtterance(now: string, previous: string | undefined):
   if (!prev) return undefined;
   const head = prev.length > PREVIOUS_CHARS ? `${prev.slice(0, PREVIOUS_CHARS)}…` : prev;
   return [
-    '## 今の一言の読み方',
+    NOTE_HEADS.reading,
     `今の一言「${now.trim()}」には対象が書かれていません。前の依頼の続きとして読んでください。聞き返さないでください。`,
     `前の依頼: ${head}`,
     '最初に、読んだ形（対象・やること）を ↩ で始まる1行で書いてから動いてください。',

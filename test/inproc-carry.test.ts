@@ -295,6 +295,20 @@ describe('carryOver', () => {
     assert.equal(carryOver(prev, [now, Q1, A1, Q2], 10_000), undefined);
   });
 
+  test('利用者の決まりが消えたか変わったら、続きとして組まず、頭から読み直す（外れたと伝えても、4B は古い決まりに従い続けた）', () => {
+    const at = (rules: string): ChatMessage => ({ role: 'system', content: `決まり\n\n${rules}\n\n## 今\n18:13` });
+    const first = at('## 言葉\n- 英語で答える\n- 短く書く');
+    const was = { sent: [first, Q1], plain: [first, Q1] };
+    for (const [name, now] of [
+      ['段落ごと消えた', { role: 'system', content: '決まり\n\n## 今\n18:13' }],
+      ['段落の中の 1 行が消えた', at('## 言葉\n- 短く書く')],
+      ['書き直した', at('## 言葉\n- 日本語で答える\n- 短く書く')],
+    ] as [string, ChatMessage][]) assert.equal(carryOver(was, [now, Q1, A1, Q2], 10_000), undefined, name);
+    // 足しただけなら、前の文は今も正しいので、足した分から後ろを問いの直前に置く
+    const more = at('## 言葉\n- 英語で答える\n- 短く書く\n\n## 長さ\n- 1 行で');
+    assert.deepEqual(carryOver(was, [more, Q1, A1, Q2], 10_000)!.messages.at(-2), { role: 'system', content: '## 長さ\n- 1 行で\n\n## 今\n18:13' });
+  });
+
   test('最初に違う段落から後ろを、問いの直前に足す', () => {
     const now: ChatMessage = { role: 'system', content: '決まり\n\n## 今\n18:14\n\n## 計算\n- 2 + 2 = 4\n\n## 知識の蔵から\n- x' };
     const delta = '## 今\n18:14\n\n## 計算\n- 2 + 2 = 4\n\n## 知識の蔵から\n- x';

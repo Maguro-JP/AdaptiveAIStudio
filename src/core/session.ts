@@ -98,6 +98,7 @@ import { BeforeWork } from '../agent/before-work.ts';
 import { askedCommand } from '../agent/ask-commands.ts';
 import { describeNet } from '../runtime/net-why.ts';
 import { steadyNow } from './clock.ts';
+import { NOTE_HEADS } from './turn-notes.ts';
 
 /**
  * 前置き（決まり・学び・様子・置き場の決まり）に使ってよい、窓の割合。
@@ -180,7 +181,7 @@ export const DEFAULT_CHAT_SYSTEM = `あなたは、この場所に住んでい�
 /** 今の日本時間の日付と曜日（問いの決まりの末尾に足す。モデルは今日を知らない）。 */
 export function nowLine(now: Date = new Date()): string {
   const f = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'long', day: 'numeric', weekday: 'long', hour: '2-digit', minute: '2-digit' });
-  return `## 今\n日本時間で ${f.format(now)}。`;
+  return `${NOTE_HEADS.now}\n日本時間で ${f.format(now)}。`;
 }
 
 export type SessionEvent =

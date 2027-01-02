@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { stateDir } from './home.ts';
 import { redactSecrets } from './redact.ts';
 import { loadJournal, saveJournal } from './journal-file.ts';
+import { NOTE_HEADS } from './turn-notes.ts';
 
 export interface KnowledgeEntry {
   question: string;
@@ -188,7 +189,7 @@ export const KNOWLEDGE_CHAR_BUDGET = 1500;
 export function knowledgeBlock(found: readonly KnowledgeEntry[], budget = KNOWLEDGE_CHAR_BUDGET): string {
   if (found.length === 0) return '';
   found = [...found].sort(compareEntries);
-  const head = '## 知識の蔵から（出どころつき。答えに使うときは出どころを添える）\n';
+  const head = `${NOTE_HEADS.knowledge}\n`;
   let out = head;
   for (const e of found) {
     const line = `- ${e.question}: ${e.answer}（出どころ: ${e.sourceUrl}${e.version ? `、版 ${e.version}` : ''}、取った日 ${e.fetchedAt.slice(0, 10)}）\n`;

@@ -36,6 +36,7 @@ import { headStore, type HeadStore } from './head-store.ts';
 import { inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
 import { shapeToolTurns } from './tool-turns.ts';
 import { dropNullOptional, nullableOptional } from '../mcp/optional-args.ts';
+import { paragraphsOf, standingRules } from '../core/turn-notes.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -736,9 +737,11 @@ export interface Carried { sent: ChatMessage[]; plain: ChatMessage[]; tools?: st
  * ツールを続けて呼ぶ回も同じに扱う。ツールの結果のあとには、続きを促す一言（`CONTINUE`）を読ませている。次の手の履歴に
  * それが無いと、そこで食い違い、会話の最初の入力の終わりまで戻って、前の手までの結果を毎回読み直す（実測: 4B で、手ごとに
  * 読む量が 128、191、254 … 840 トークンと増え、待ちが 7 秒から 47 秒になった）。だから `sent` には、その一言も入れて渡す。
- * 消えた段落（短い一言の読み方、利用者が消した決まり）は、読ませたまま残るので、外れたことを、足す決まりの最初に書く（B-135）。
- * 続きでない（履歴が刈られた・縮められた・別の会話）とき、最初の段落（だれとして答えるか）から違うとき（問いかけのあとの作業。
- * B-134）、余計に持つ長さが `capChars` を超えるときは、`undefined` を返す（上の層の形のまま読む。読み直しになるだけ）。
+ * 消えた資料（計算した値、短い一言の読み方）は、読ませたまま残るので、外れたことを、足す決まりの最初に書く（B-135）。
+ * 資料より前の段落（だれとして答えるか、利用者の決まり、二度としないこと）が消えたか変わったときは、外れたと伝えても、
+ * 手元のモデルは古い文に従い続けるので、続きとして組まない（問いかけのあとの作業も、ここで分かれる。B-134）。足しただけなら続ける。
+ * 続きでない（履歴が刈られた・縮められた・別の会話）とき、余計に持つ長さが `capChars` を超えるときも、`undefined` を返す
+ * （上の層の形のまま読む。読み直しになるだけ）。
  */
 export function carryOver(
   prev: Carried | undefined, incoming: ChatMessage[], capChars: number,
@@ -751,11 +754,11 @@ export function carryOver(
   }
   const last = incoming.at(-1)!;
   if (incoming[prev.plain.length]!.role !== 'assistant' || (last.role !== 'user' && last.role !== 'tool')) return undefined;
-  const was = prev.plain[0]!.content.split(/\n{2,}/);
-  const now = incoming[0]!.content.split(/\n{2,}/);
+  const was = paragraphsOf(prev.plain[0]!.content);
+  const now = paragraphsOf(incoming[0]!.content);
+  if (was[0] !== now[0] || standingRules(prev.plain[0]!.content).some((p) => !now.includes(p))) return undefined;
   let same = 0;
   while (same < was.length && same < now.length && was[same] === now[same]) same += 1;
-  if (same === 0) return undefined;
   const title = (p: string): string => [...p.trim().split('\n', 1)[0]!].slice(0, 40).join('');
   const titles = new Set(now.map(title));
   // 同じ見出しで書き直した段落は、後ろに足す分で分かるので、数えない
