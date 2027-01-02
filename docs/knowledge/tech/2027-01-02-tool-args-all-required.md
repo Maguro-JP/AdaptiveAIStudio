@@ -45,6 +45,7 @@
 
 - 場所: `src/mcp/optional-args.ts` の `nullableOptional`（見せる形）と `dropEmptyOptional`（渡す形）
 - 場所: `src/mcp/tools.ts` の `wrapTool`（`schema.parameters` に見せる形を置き、`run` の頭で渡す形にする）
+- 場所: `src/runtime/inproc.ts` の `#respond`（組み込みのツールも含めて、手元のモデルに渡す定義の全部。null だけを `dropNullOptional` で落とす）
 - テスト: `test/mcp-args.test.ts`（本物の回の引数、必須は落とさない・変えない、0 と false、形を出していない相手、2 回掛けても同じ、もらった形を書き換えない、許可の帯と相手に同じ形）
 - 調べ物の台本（リポジトリの外）: ライブラリを直に呼び、今の形と「値か null」の形で、同じ 4 つの頼みの引数を比べる
 
@@ -61,4 +62,9 @@ B-128（GitHub を繋いだ手元のモデルで、答えが出ない・間違�
   issue-list: 47.4 秒、新しく読んだ入力 2769 トークン、github-local__list_issues {"owner":"Maguro-JP","repo":"AdaptiveAIStudio","direction":"desc","labels":null,"page":1,"per_page":3,"since":null,"sort":"created","state":"open"}
 ```
 
-必須だけのツール（`get_issue`、`get_file_contents`）は、どちらの形でも同じ引数だった。組み込みのツール（ファイルを読む・書く・コマンド）には、この形を当てていない（物差しで測っていないため）。
+必須だけのツール（`get_issue`、`get_file_contents`）は、どちらの形でも同じ引数だった。
+
+組み込みのツール（ファイルを読む・書く・コマンド）にも、手元のモデルに見せるときだけ、同じ形を当てた（`src/runtime/inproc.ts`）。
+14 課題を 4B で通した記録で、`edit_file` の 18 回の全部が、付けなくてよい引数（find・replace・all・edits）を全部書いていて、片方が
+黙って消えていた（B-138）。組み込みのツールで落とすのは null だけにする（`dropNullOptional`）。空の文字列は値
+（`edit_file` の `replace: ''` は、消す直し）なので、残す。
