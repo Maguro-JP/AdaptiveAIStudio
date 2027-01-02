@@ -6,6 +6,7 @@ import { applyHunks, splitHunks } from '../hunks.ts';
 import { safeResolve, realSafeResolve, isSymlink, toDisplayPath } from './paths.ts';
 import { type Tool, type ToolContext, ok, fail, requireString, optionalPositiveInt } from './types.ts';
 import { applyEdit, nearestTo } from './write-kind.ts';
+import { editSteps } from './edit-args.ts';
 import { Ignores } from '../ignore.ts';
 import { contentOf, readPrior, isAbsent, type FileContent } from '../../harness/put-back.ts';
 import { decodeForReading } from './decode.ts';
@@ -625,90 +626,6 @@ async function commit(
  * 当てる場所は、探す文字列で決める。行番号にしない。行番号は、
  * 直した瞬間にずれる（モデルは読んだときの番号のまま次を指す）。
  */
-/**
- * 渡された直しを、並びとして受け取る。
- *
- * 一つだけのとき（`find` / `replace`）と、並べたとき（`edits`）の両方を
- * 受ける。**どちらも無いときは、そう言う。**片方だけ渡されたときも同じ。
- * 文字で理由を返し、通ったときだけ並びを返す。
- */
-/**
- * 置き換えの中に、ツールの引数そのもの（`find:` と `edits:` など）が紛れていないか。
- *
- * 小さいモデルが引数の形を崩し、`replace` の値に `return a + b; all: true, edits: [{'find': …}]` と残りの引数まで書いた。
- * そのまま当てると、ファイルが構文から壊れる（check-user、Qwen3.5-4B）。当てずに、渡し方の例を返す。
- */
-function leakedArgs(replace: string): boolean {
-  // 普通のコードの `{ find: x, replace: y }` は断らない。引数の並び（edits）の中に、引用符つきの find があるときだけ
-  if (/(^|[\s{,'"])edits['"]?\s*:\s*\[/.test(replace) && /['"]find['"]\s*:/.test(replace)) return true;
-  // 末尾に `all: true` だけが残った形（`return a + b; all: true`）。文の終わり（; か }）の後ろか、引用符つきの "all" のときだけ
-  // （check-user で calc.js に `return a + b; all: true` がそのまま書かれた）
-  // 文の終わりの後ろに、引数の名前と値の組が 2 つ以上並んで終わる形（`return a + b; all: true, edits: []`）。
-  // 1 つ目の確かめは引用符つきの find が要り、2 つ目は all で終わる形だけを見ていたので、空の edits が後ろに付くと
-  // すり抜けて、そのままファイルに書かれた（Windows の check-user、5f68925）。後ろに閉じ損ねた `}{` が残った形も同じ
-  // （`return a + b; all: true, edits: []}{`、Windows の check-user、755581f）
-  if (/[;}]\s*,?\s*(?:['"]?(?:all|edits|find|replace|path)['"]?\s*:\s*(?:true|false|\[[\s\S]*\]|"[^"]*"|'[^']*')\s*,?\s*){2,}[\s{}\[\],]*$/.test(replace)) return true;
-  return /[;}]\s*,?\s*all\s*:\s*(?:true|false)\s*,?\s*$/.test(replace)
-    || /['"]\s*,?\s*['"]all['"]\s*:\s*(?:true|false)\s*,?\s*$/.test(replace)
-    || /(?:^|[;}\s,])['"]all['"]\s*:\s*(?:true|false)\s*,?\s*$/.test(replace);
-}
-
-/** 混ざった引数（`all:` `edits:` `find:`）が始まる手前までを返す。手前が空なら undefined。 */
-export function beforeLeak(replace: string): string | undefined {
-  const m = /[\s,]*['"]?\s*,?\s*(?:all|edits|find)['"]?\s*:/.exec(replace);
-  if (!m) return undefined;
-  const head = replace.slice(0, m.index).replace(/[\s'",]+$/, '');
-  return head.length > 0 ? head : undefined;
-}
-
-function parseEdits(
-  args: Record<string, unknown>,
-): { find: string; replace: string; all?: boolean }[] | string {
-  const got = parseEditsRaw(args);
-  if (typeof got === 'string') return got;
-  // 混ざった引数より前に、置き換えた後の文字があれば、それだけを使う。同じ崩れを繰り返して止まるより、
-  // 前の部分を当てて結果を確かめる方が進む（4B は例を返しても同じ形を 3 回繰り返した）
-  const fixed = got.map((e) => (leakedArgs(e.replace) ? { ...e, replace: beforeLeak(e.replace) } : e));
-  if (fixed.every((e) => e.replace !== undefined) && fixed.every((e) => !leakedArgs(e.replace ?? ""))) {
-    return fixed as { find: string; replace: string; all?: boolean }[];
-  }
-  if (got.some((e) => leakedArgs(e.replace))) {
-    return 'replace の中にツールの引数（find・edits・all）が混ざっています。置き換えた後の文字だけを渡してください。'
-      + '例: {"path":"calc.js","find":"return a - b;","replace":"return a + b;"}';
-  }
-  return got;
-}
-
-function parseEditsRaw(
-  args: Record<string, unknown>,
-): { find: string; replace: string; all?: boolean }[] | string {
-  const raw = args.edits;
-  // **空の edits は、渡していないのと同じに扱う。**小さいモデルは find / replace と一緒に
-  // `edits: []` を付けてくる。空だと返すだけでは、同じ呼び出しを繰り返して止まった
-  // （Windows の check-user、Qwen3.5-4B）。find / replace があればそちらを使う。
-  if (Array.isArray(raw) && raw.length === 0 && typeof args.find !== 'string') {
-    return 'edits が空です。直す場所を 1 つ以上渡してください。'
-      + '例: {"path":"calc.js","find":"return a - b;","replace":"return a + b;"}';
-  }
-  if (Array.isArray(raw) && raw.length > 0) {
-    const out: { find: string; replace: string; all?: boolean }[] = [];
-    for (const [i, e] of raw.entries()) {
-      const one = e as { find?: unknown; replace?: unknown; all?: unknown };
-      if (typeof one?.find !== 'string') return `edits[${i}].find が必要です。`;
-      if (typeof one?.replace !== 'string') return `edits[${i}].replace が必要です。`;
-      if (one.find.length === 0) return `edits[${i}].find が空です。置き換える場所が決まりません。`;
-      out.push({ find: one.find, replace: one.replace, ...(one.all === true ? { all: true } : {}) });
-    }
-    return out;
-  }
-  const find = typeof args.find === 'string' ? args.find : undefined;
-  const replace = typeof args.replace === 'string' ? args.replace : undefined;
-  if (find === undefined) return 'find が必要です。例: {"path":"calc.js","find":"return a - b;","replace":"return a + b;"}';
-  if (replace === undefined) return 'replace が必要です。';
-  if (find.length === 0) return 'find が空です。差し替える場所が決まりません。';
-  return [{ find, replace, ...(args.all === true ? { all: true } : {}) }];
-}
-
 export const editFileTool: Tool = {
   schema: {
     name: 'edit_file',
@@ -760,7 +677,7 @@ export const editFileTool: Tool = {
      * 半分だけ直った形は、直っていないより悪い（次に読んだとき、どこまで
      * 進んだのか分からない）。
      */
-    const list = parseEdits(args);
+    const list = editSteps(args);
     if (typeof list === 'string') return fail(list);
 
     const abs = await realSafeResolve(ctx.root, p);
