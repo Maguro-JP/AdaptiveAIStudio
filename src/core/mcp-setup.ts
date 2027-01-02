@@ -42,7 +42,8 @@ export function whenStarted(client: McpClient, signal?: AbortSignal): Promise<vo
       resolve();
     };
     signal.addEventListener('abort', finish, { once: true });
-    void done.then(finish);
+    // 立ち上げの約束は落ちない形で作ってある（下の startMcpServers）。落ちたときも、待つ側を止めたままにしない
+    void done.then(finish).catch(finish);
   });
 }
 

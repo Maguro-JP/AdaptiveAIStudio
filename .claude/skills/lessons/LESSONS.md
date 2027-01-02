@@ -206,7 +206,7 @@
 場面: 試験、全部の試験、見張り、src を全部読む試験、記録、確かめたこと、DECISIONS、起動で読む量、握りつぶしの数
 起きたこと: 錠（src/core/file-lock.ts）と経過の直しのあと、足した再現の試験と関わる 8 ファイルだけを回し、docs/DECISIONS.md の「確かめたこと」に「直したあとは通る」と書いた。全部の試験では 5814 本のうち 3 本が落ちた（番号を数で読む形、握りつぶしの数が一覧と合わない、起動で読む .ts の量が上限を 1540 バイト超えた）。3 本とも、src を全部読んで、書き方や量を見る試験だった
 判定の誤り: 「関わる試験」を、変えた振る舞いの試験だけと見て、src の書き方と量を見張る試験（ino-compare、lenient-reads、swallowed-writes、perf-guards、stored-time）を、関わる試験に数えなかった。記録の文は、全部の試験の出力を読む前に書いた
-次から: src を変えたら、再現の試験と一緒に、src を全部読む見張りの試験を回す（`node scripts/run-tests.mjs ino-compare lenient-reads swallowed-writes perf-guards stored-time`）。記録の「確かめたこと」は、全部の試験の `# fail 0` を読んでから書く
+次から: src を変えたら、再現の試験と一緒に、src を全部読む見張りの試験を、名前を手で並べずに、読み方で拾って回す（`node scripts/run-tests.mjs perf-guards publishing $(grep -lE 'readdir|ls-files|globSync' test/*.test.ts | xargs grep -lE '\bsrc\b' | xargs -n1 basename -s .test.ts)`。1 分ほど）。記録の「確かめたこと」は、全部の試験の `# fail 0` を読んでから書く（2027-01-02 に、手で並べた名前に無い no-unhandled が、出す前の確かめで落ちて、拾い方を変えた）
 
 ## 2026-12-28 見張りの試験に「拾えない書き方」を注釈で書いただけにして、その書き方の所を手で探さなかった
 場面: 時刻、時計、覚えた時刻、今との差、見張り、拾えない形、注釈、表、stored-time
