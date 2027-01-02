@@ -91,42 +91,53 @@ function commonLength(a: Tokens, b: Tokens): number {
 }
 
 /**
- * 頭を読ませて、チェックポイントを置く。置いた位置（トークンの数）を返す。要らない・できないときは、何もせずに空を返す。
- * `history` は問いの手前まで、`asked` は問い（ライブラリの `prompt` に渡す物と同じ）。
- * `store` を渡すと、ツールの定義の分を、ファイルから戻し、ファイルに残す（立ち上げ直したあとの最初の頼みのため）。
+ * 次の頼みで、ライブラリが口に読ませる並び（トークン）。`history` は問いの手前まで、`asked` は問い（ライブラリの `prompt` に渡す物と同じ）。
+ * 数えられない相手（試験のモックなど）では undefined。
  */
-export async function keepHead(
-  lane: HeadLane, history: readonly unknown[], asked: string, functions: unknown, signal: AbortSignal, contextSize: number, store?: HeadStore,
-): Promise<number[]> {
-  const { sequence: seq, chatWrapper: wrapper } = lane;
+export function inputTokens(lane: HeadLane, history: readonly unknown[], asked: string, functions: unknown): unknown[] | undefined {
   const tokenizer = lane.model?.tokenizer;
-  if (seq?.needsCheckpoints !== true || !tokenizer || !wrapper?.generateContextState) return [];
-  if (!seq.compareContextTokens || !seq.adaptStateToTokens || !seq.evaluateWithoutGeneratingNewTokens || !seq.takeCheckpoint) return [];
-  const tokensOf = (chatHistory: unknown[]): unknown[] =>
-    wrapper.generateContextState!({ chatHistory, availableFunctions: functions }).contextText.tokenize(tokenizer);
-  const ends = (items: readonly unknown[], text: string): unknown[] => [...items, { type: 'user', text }, { type: 'model', response: [] }];
+  if (!tokenizer || !lane.chatWrapper?.generateContextState) return undefined;
+  const chatHistory = [...history, { type: 'user', text: asked }, { type: 'model', response: [] }];
+  return lane.chatWrapper.generateContextState({ chatHistory, availableFunctions: functions }).contextText.tokenize(tokenizer);
+}
 
-  const full = tokensOf(ends(history, asked));
+/**
+ * 頭を読ませて、チェックポイントを置く。置いた位置（トークンの数）を返す。要らない・できないときは、何もせずに空を返す。
+ * `full` は、次に読ませる並び（`inputTokens`）。
+ */
+export async function keepHead(lane: HeadLane, full: readonly unknown[], o: {
+  functions: unknown; signal: AbortSignal; contextSize: number;
+  /** ツールの定義の分を、ファイルから戻し、ファイルに残す（立ち上げ直したあとの最初の頼みのため）。 */
+  store?: HeadStore | undefined;
+  /** 一区切り読むごとに呼ぶ（画面の進みのため）。 */
+  onRead?: (() => void) | undefined;
+}): Promise<number[]> {
+  const { sequence: seq } = lane;
+  if (seq?.needsCheckpoints !== true) return [];
+  if (!seq.compareContextTokens || !seq.adaptStateToTokens || !seq.evaluateWithoutGeneratingNewTokens || !seq.takeCheckpoint) return [];
   // 入り切らない並びは、ライブラリが履歴を縮めて組み直す。こちらの並びとは違う物になるので、手を出さない
-  if (full.length >= contextSize) return [];
-  const tools = commonLength(full, tokensOf(ends([{ type: 'system', text: '.' }], '.')));
+  if (full.length >= o.contextSize) return [];
+  const tools = commonLength(full, inputTokens(lane, [{ type: 'system', text: '.' }], '.', o.functions) ?? []);
   const held = seq.nextTokenIndex ?? 0;
-  const same = seq.compareContextTokens(full).firstDifferentIndex;
+  const same = seq.compareContextTokens([...full]).firstDifferentIndex;
 
   // ライブラリが次にするのと同じ巻き戻し。ここでしておくと、どこから読み直しになるかが分かる
-  await seq.adaptStateToTokens(full, false);
+  await seq.adaptStateToTokens([...full], false);
+  o.onRead?.(); // 前の続きから使える分を、読み始める前に言う
   const placed: number[] = [];
   for (const mark of [tools, same < held ? same : 0].sort((a, b) => a - b)) {
     if (mark >= full.length || mark - (seq.nextTokenIndex ?? 0) < HEAD_MIN) continue;
     // 何も読んでいない口で、ツールの定義を頭から読むときだけ、ファイルを使う
-    const shelf: HeadStore | undefined = mark === tools && (seq.nextTokenIndex ?? 0) === 0 ? store : undefined;
+    const shelf: HeadStore | undefined = mark === tools && (seq.nextTokenIndex ?? 0) === 0 ? o.store : undefined;
     const restored = await shelf?.load(seq, full.slice(0, mark)) ?? false;
+    if (restored) o.onRead?.();
     const began = performance.now();
     while ((seq.nextTokenIndex ?? 0) < mark) {
-      if (signal.aborted) return placed;
+      if (o.signal.aborted) return placed;
       const at = seq.nextTokenIndex ?? 0;
       await seq.evaluateWithoutGeneratingNewTokens(full.slice(at, Math.min(mark, at + HEAD_STEP)));
       if ((seq.nextTokenIndex ?? 0) <= at) return placed; // 進まない相手で回り続けない
+      o.onRead?.();
     }
     if (!restored) await shelf?.save(seq, full.slice(0, mark), performance.now() - began);
     if (seq._takeNamedCheckpoint) await seq._takeNamedCheckpoint(HEAD_NAME, HEAD_CHECKPOINTS);

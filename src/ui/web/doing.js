@@ -37,4 +37,16 @@ function doingText(name, summary) {
   return `${name}${what}`;
 }
 
-export { TOOL_VERB, doingText };
+/**
+ * 待っている間の進みを、経過した時間の後ろに出す言葉。まだ何も届いていなければ空。
+ *
+ * 入力の長さ（`input`）が分かれば、読んでいる間は「どこまで/全部で」、読み終えたら答えの何トークン目かを言う。分からない相手では、
+ * 位置だけを言う（入力の分も入った数になる）。
+ */
+function progressText(tokens, input) {
+  if (!(tokens > 0)) return '';
+  if (!(input > 0)) return `${tokens} トークン目`;
+  return tokens < input ? `${tokens}/${input} トークン` : `${Math.max(1, tokens - input)} トークン目`;
+}
+
+export { TOOL_VERB, doingText, progressText };

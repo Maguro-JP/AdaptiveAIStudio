@@ -9,7 +9,7 @@ import { strict as assert } from 'node:assert';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { InProcRuntime } from '../src/runtime/inproc.ts';
-import { HEAD_CHECKPOINTS, HEAD_STEP, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
+import { HEAD_CHECKPOINTS, HEAD_STEP, inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type WrapperLike } from '../src/runtime/keep-head.ts';
 import { tempDir } from './tmp.ts';
 
 const running: InProcRuntime[] = [];
@@ -61,7 +61,7 @@ class Seq {
 const RULES = '決まり。'.repeat(200);
 const TOOLS = [{ type: 'function', function: { name: 'get_issue', description: '説明。'.repeat(300), parameters: { type: 'object', properties: {} } } }];
 
-async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
+async function start(opts: { hybrid?: boolean; keepHead?: boolean; contextSize?: number; slowMs?: number } = {}) {
   const dir = await tempDir('aas-head-');
   await writeFile(join(dir, 'a.gguf'), 'x');
   const seqs: Seq[] = [];
@@ -88,6 +88,7 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
         await this.sequence.adaptStateToTokens(t);
         await this.sequence.evaluateWithoutGeneratingNewTokens(t.slice(this.sequence.nextTokenIndex));
         await this.sequence.takeCheckpoint();
+        if (opts.slowMs) await new Promise((r) => setTimeout(r, opts.slowMs));
         this.sequence.held.push('答', 'え');
         o.onTextChunk?.('答え');
         return '答え';
@@ -96,7 +97,8 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
   });
   const logs: string[] = [];
   const rt = new InProcRuntime({
-    modelsDir: dir, port: 0, load, sequences: 1, contextSize: 8192, auxWindow: 0, onLog: (l) => logs.push(l),
+    modelsDir: dir, port: 0, load, sequences: 1, contextSize: opts.contextSize ?? 8192, auxWindow: 0, onLog: (l) => logs.push(l),
+    ...(opts.slowMs ? { queueHeartbeatMs: opts.slowMs / 10 } : {}),
     ...(opts.keepHead === undefined ? {} : { keepHead: opts.keepHead }),
   });
   running.push(rt);
@@ -114,7 +116,7 @@ async function start(opts: { hybrid?: boolean; keepHead?: boolean } = {}) {
     assert.ok((await res.text()).includes('答え'));
     return seqs[0]!.read - before;
   };
-  return { ask, seqs, logs, asked };
+  return { ask, seqs, logs, asked, baseUrl };
 }
 
 describe('新しい頼みで、頭を読み直さない', () => {
@@ -128,6 +130,25 @@ describe('新しい頼みで、頭を読み直さない', () => {
       assert.ok(logs.some((l) => l.includes('次の頼みのために残しました')));
     });
   }
+
+  /** 流して返す道で 1 つ頼み、進みの合図の行を返す。 */
+  const beatsOf = async (baseUrl: string): Promise<string[]> => {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'a.gguf', stream: true, tools: TOOLS, messages: [{ role: 'system', content: RULES }, { role: 'user', content: '問い' }] }),
+    });
+    return (await res.text()).match(/^: working .*$/gm) ?? [];
+  };
+  test('流して返す道では、読んでいる間の進みを「どこまで of 全部で」で言う', async () => {
+    const beats = (await beatsOf((await start()).baseUrl)).map((l) => l.match(/\d+/g)!.map(Number) as [number, number]);
+    assert.equal(beats[0]![0], HEAD_STEP);
+    assert.ok(beats.length >= 2 && beats.every(([at, of]) => at <= of && of === beats[0]![1] && of > RULES.length + 900), JSON.stringify(beats));
+  });
+
+  test('コンテキストウィンドウに入り切らない頼みでは、全部の数を言わない（ライブラリが縮めて読むので、長さが変わる）', async () => {
+    const beats = await beatsOf((await start({ contextSize: 1024, slowMs: 100 })).baseUrl);
+    assert.ok(beats.length > 0 && beats.every((l) => /^: working \d+$/.test(l)), JSON.stringify(beats));
+  });
 
   test('チェックポイントの数に上限を付けて口を開く（既定の 32 では、メモリを 1GB を超えて使う）', async () => {
     const { asked } = await start();
@@ -152,12 +173,19 @@ describe('新しい頼みで、頭を読み直さない', () => {
 describe('keepHead', () => {
   const lane = (sequence: Seq) => { const chatWrapper = wrapper(); toolsFirst(chatWrapper); return { sequence, chatWrapper, model: { tokenizer: {} } }; };
   const fns = { a: { description: 'あ'.repeat(2000) } };
+  /** 決まり 1 つと問い 1 つの頼みの頭を読ませる。 */
+  const read = (sequence: Seq, o: { signal?: AbortSignal; contextSize?: number; onRead?: () => void } = {}) => {
+    const at = lane(sequence);
+    return keepHead(at, inputTokens(at, [{ type: 'system', text: '決' }], '問', fns)!, {
+      functions: fns, signal: o.signal ?? new AbortController().signal, contextSize: o.contextSize ?? 8192, ...(o.onRead ? { onRead: o.onRead } : {}),
+    });
+  };
   test('止める合図が来たら、次の区切りで読むのをやめ、途中にはチェックポイントを置かない', async () => {
     const seq = new Seq(true);
     const stop = new AbortController();
     const evaluate = seq.evaluateWithoutGeneratingNewTokens.bind(seq);
     seq.evaluateWithoutGeneratingNewTokens = async (t) => { await evaluate(t); stop.abort(); };
-    assert.deepEqual(await keepHead(lane(seq), [{ type: 'system', text: '決' }], '問', fns, stop.signal, 8192), []);
+    assert.deepEqual(await read(seq, { signal: stop.signal }), []);
     assert.equal(seq.read, HEAD_STEP);
     assert.deepEqual(seq.marks, []);
   });
@@ -165,12 +193,20 @@ describe('keepHead', () => {
     const seq = new Seq(true);
     const named: Array<[string, number]> = [];
     const withName = Object.assign(seq, { _takeNamedCheckpoint: async (name: string, max: number) => { named.push([name, max]); await seq.takeCheckpoint(); } });
-    assert.equal((await keepHead(lane(withName), [{ type: 'system', text: '決' }], '問', fns, new AbortController().signal, 8192)).length, 1);
+    assert.equal((await read(withName)).length, 1);
     assert.deepEqual(named, [['aas-head', HEAD_CHECKPOINTS]]);
+  });
+  test('読み始める前と、一区切り読むごとに知らせる（画面が、どこまで読んだかを出す）', async () => {
+    const seq = new Seq(true);
+    const at: number[] = [];
+    await read(seq, { onRead: () => at.push(seq.nextTokenIndex) });
+    assert.equal(at[0], 0);
+    assert.equal(at[1], HEAD_STEP);
+    assert.ok(at.every((n, i) => i === 0 || n > at[i - 1]!) && at.length >= 4, at.join(' '));
   });
   test('コンテキストウィンドウに入り切らない並びには、手を出さない', async () => {
     const seq = new Seq(true);
-    assert.deepEqual(await keepHead(lane(seq), [], '問', fns, new AbortController().signal, 1000), []);
+    assert.deepEqual(await read(seq, { contextSize: 1000 }), []);
     assert.equal(seq.read, 0);
   });
 });

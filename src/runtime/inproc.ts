@@ -33,7 +33,7 @@ import { readGguf } from './gguf.ts';
 import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
 import { headStore, type HeadStore } from './head-store.ts';
-import { keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
+import { inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -1842,10 +1842,19 @@ export class InProcRuntime implements LocalRuntime {
     }
     const useTools = Object.keys(functions).length > 0;
     // 答えの形（JSON Schema）を文法で縛る。ツールを渡すときは縛らない（ライブラリは両方を一緒に受けない）。作れなければ縛らずに続ける
-    const readHead = async (): Promise<void> => {
-      if (!useTools || this.#opts.keepHead === false) return;
+    /** この回の入力の長さ（トークン）。読んでいる間の進みを「どこまで/全部で」で言うために数える。数えられなければ 0。 */
+    let inputLength = 0;
+    const readHead = async (onRead?: () => void): Promise<void> => {
+      const keep = useTools && this.#opts.keepHead !== false;
+      // 型が当てずっぽうの回（`asText`）は、履歴の組み方が別なので数えない
+      if (asText || !(keep || onRead)) return;
       try {
-        const placed = await keepHead(lane, history, asked, functions, signal, window, held.heads);
+        const full = inputTokens(lane, history, asked, useTools ? functions : undefined);
+        if (!full) return;
+        // 入り切らない並びは、ライブラリが履歴を縮めて読む。長さが変わるので、言わない
+        if (full.length < window) inputLength = full.length;
+        if (!keep) return;
+        const placed = await keepHead(lane, full, { functions, signal, contextSize: window, store: held.heads, onRead });
         if (placed.length > 0) this.#opts.onLog?.(`${ref}: 頼みの頭（${placed.at(-1)} トークンまで）を、次の頼みのために残しました`);
       } catch (e) {
         // 残せなくても答えは作れる（次の頼みで読み直しになるだけ）。黙らずに続ける
@@ -2023,21 +2032,23 @@ export class InProcRuntime implements LocalRuntime {
      * 送り側は、この合図で待ちを延ばすが、上限（`quietCeilingMs`）は超えない。
      */
     const beatMs = this.#opts.queueHeartbeatMs ?? QUEUE_HEARTBEAT_MS;
-    const working = setInterval(() => {
+    const beat = (): void => {
       if (res.writableEnded) return;
-      if (steadyNow() - wroteAt < beatMs) return;
       // 進んだ数を添える（本文に出ない間も、数が増えていれば進んでいる。送り側はそれで「停滞ではない」と分かる）。
       // 数が取れない間は、今までどおり数を付けない
       // 数は、読み書きした位置（入力を読む間も、ツールの呼び出しを組む間も進む）。取れなければ、出したトークンの数
       const at = lane.sequence?.nextTokenIndex;
       const made = typeof at === 'number' && at > 0 ? at : generated;
-      res.write(made > 0 ? `: working ${made}\n\n` : ': working\n\n');
+      // 入力の長さが分かれば添える。数がそれより小さい間は、入力を読んでいる（画面が「どこまで/全部で」を出す）
+      const of = typeof at === 'number' && at > 0 && inputLength > 0 ? ` of ${inputLength}` : '';
+      res.write(made > 0 ? `: working ${made}${of}\n\n` : ': working\n\n');
       wroteAt = steadyNow();
-    }, beatMs);
+    };
+    const working = setInterval(() => { if (steadyNow() - wroteAt >= beatMs) beat(); }, beatMs);
     try {
       chunk({ role: 'assistant' });
       let thought = 0;
-      await readHead();
+      await readHead(beat);
       ({ cutOff } = await askLane(lane, asked, {
         ...opts,
         // 考えごとの分も含めて、最初の 1 トークンを測る。本文だけ見ていると、

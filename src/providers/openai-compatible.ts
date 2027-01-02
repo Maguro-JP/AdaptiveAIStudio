@@ -334,13 +334,14 @@ export class OpenAiCompatibleProvider implements ChatProvider {
       transform(bytes, controller) {
         const note = !finished && bytes.length < 128 ? beatText.decode(bytes) : '';
         // 進み（何トークン目か）を上へ知らせる。最初の 1 トークンの前（入力を読んでいる間）も知らせる
-        if (note && bytes.length < 64 && req.onProgress) {
-          const at = /^: working (\d+)\s*$/.exec(note); // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
-          if (at && Number(at[1]) > progressSeen) { progressSeen = Number(at[1]); req.onProgress(progressSeen); }
+        // 続けて打った合図は、1 つの塊で届くことがある。最後の数を読む
+        const at = note ? /(?:^|\n): working (\d+)(?: of (\d+))?\s*$/.exec(note) : null; // code-check: ignore RegExp の exec（child_process の exec ではない。命令は走らない）
+        if (at && req.onProgress && Number(at[1]) > progressSeen) {
+          progressSeen = Number(at[1]);
+          req.onProgress(progressSeen, ...(at[2] ? [Number(at[2])] : []));
         }
-        if (firstToken && note && bytes.length < 64) {
-          const m = /^: working (\d+)\s*$/.exec(note);
-          const n = m ? Number(m[1]) : 0;
+        if (firstToken && at) {
+          const n = Number(at[1]);
           if (n > beatTokens) { beatTokens = n; lastDeltaAt = performance.now(); }
         }
         /*

@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { doingText, TOOL_VERB } from '../src/ui/web/doing.js';
+import { doingText, progressText, TOOL_VERB } from '../src/ui/web/doing.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -48,5 +48,17 @@ describe('いま何を触っているか', () => {
     assert.ok(names.size > 0, 'ツールの名前を読み取れていない（この確かめの前提が崩れている）');
     const missing = [...names].filter((n) => !(n in TOOL_VERB)).sort();
     assert.deepEqual(missing, [], `訳が無いツール: ${missing.join(', ')}`);
+  });
+});
+
+describe('待っている間の進み', () => {
+  test('入力を読んでいる間は「どこまで/全部で」、読み終えたら答えの何トークン目かを言う', () => {
+    assert.equal(progressText(512, 3282), '512/3282 トークン');
+    assert.equal(progressText(3282, 3282), '1 トークン目');
+    assert.equal(progressText(3300, 3282), '18 トークン目');
+  });
+  test('入力の長さが分からない相手では位置だけを言い、何も届いていなければ何も言わない', () => {
+    assert.equal(progressText(480, 0), '480 トークン目');
+    assert.equal(progressText(0, 3282), '');
   });
 });
