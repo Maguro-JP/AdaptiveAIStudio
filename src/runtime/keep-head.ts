@@ -43,6 +43,8 @@ export interface WrapperLike {
   generateContextState?: (o: { chatHistory: unknown[]; availableFunctions?: unknown }) => ContextState;
   generateAvailableFunctionsSystemText?: (functions: unknown, o: { documentParams?: boolean }) => { toJSON: () => unknown };
   addAvailableFunctionsSystemMessageToHistory?: (history: readonly unknown[], functions?: unknown, o?: { documentParams?: boolean }) => readonly unknown[];
+  /** ツールの結果の文字を、JSON の文字列に直さずに書くか（`tool-turns.ts`。ライブラリの公開していない口。3.22.5 で見た）。 */
+  _flatFunctionResultString?: boolean;
 }
 
 /** ライブラリの sequence の、こちらが使う分だけ。試験のモックには無い物がある。 */

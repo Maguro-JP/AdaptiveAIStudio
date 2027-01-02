@@ -111,7 +111,7 @@ const TOOLS = [{
   function: {
     name: 'read_file',
     description: 'ファイルを読む',
-    parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   },
 }];
 
@@ -137,6 +137,31 @@ describe('GGUF だけで道具を呼ぶ', () => {
       // 説明と引数の形を、そのまま渡していること。渡さないと選べない。
       assert.equal(seen.functions?.read_file?.description, 'ファイルを読む');
       assert.deepEqual(seen.functions?.read_file?.params, TOOLS[0]!.function.parameters);
+    } finally { await rt.shutdown(); }
+  });
+
+  test('付けなくてよい引数は「値か null」で見せ、null と書かれた引数は、付けなかったのと同じ形で返す', async () => {
+    // 手元のモデルは、ツールの引数を文法で縛って書き、付けなくてよい引数も全部書かされる。「付けない」と書く手が無いと、何かで埋める
+    // （4B の 14 課題で、edit_file の 18 回の全部が、find・replace と edits の両方を書いた）
+    const edit = { type: 'object', required: ['path'], properties: {
+      path: { type: 'string' }, find: { type: 'string' }, replace: { type: 'string' }, all: { type: 'boolean' }, edits: { type: 'array', items: { type: 'object' } },
+    } };
+    const seen: Seen = { history: [], asked: '' };
+    const { rt, baseUrl } = await serve(seen, { name: 'edit_file', args: { path: 'a.ts', find: 'x', replace: '', all: null, edits: null } });
+    try {
+      const r = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'm.gguf', stream: true, messages: [{ role: 'user', content: 'x を消して' }],
+          tools: [{ type: 'function', function: { name: 'edit_file', description: '直す', parameters: edit } }],
+        }),
+      });
+      const got = await readStream(r);
+      // 空の文字列は値（`replace: ''` は、消す直し）なので、残す
+      assert.deepEqual(JSON.parse(got.calls[0]!.args!), { path: 'a.ts', find: 'x', replace: '' });
+      const shown = (seen.functions?.edit_file?.params as typeof edit).properties as Record<string, { type?: unknown; oneOf?: { type?: string }[] }>;
+      assert.deepEqual([shown.path!.type, shown.find!.type, shown.replace!.type, shown.all!.type], ['string', ['string', 'null'], ['string', 'null'], ['boolean', 'null']]);
+      assert.deepEqual(shown.edits!.oneOf?.map((s) => s.type), ['null', 'array']);
     } finally { await rt.shutdown(); }
   });
 

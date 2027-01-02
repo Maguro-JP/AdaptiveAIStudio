@@ -34,6 +34,8 @@ import { extractFacts, headDimOf } from './gguf-spec.ts';
 import { totalmem } from 'node:os';
 import { headStore, type HeadStore } from './head-store.ts';
 import { inputTokens, keepHead, toolsFirst, TURN_CHECKPOINTS, type SequenceLike, type WrapperLike } from './keep-head.ts';
+import { shapeToolTurns } from './tool-turns.ts';
+import { dropNullOptional, nullableOptional } from '../mcp/optional-args.ts';
 import { AUX_HEADER, DEFAULT_PRIORITY, isAux, Priority, PRIORITY_HEADER, toPriority } from '../providers/contract.ts';
 import { findRunaway, runawayNote, watchParams } from './runaway.ts';
 import { OUTPUT_SHARE } from '../agent/window.ts';
@@ -1200,6 +1202,8 @@ export class InProcRuntime implements LocalRuntime {
         const sequence = context.getSequence({ checkpoints: { max: TURN_CHECKPOINTS } });
         const lane = new lib.LlamaChatSession({ contextSequence: sequence }) as ChatLane;
         if (this.#opts.keepHead !== false) toolsFirst(lane.chatWrapper);
+        // 型が当てずっぽうのモデルには、ツールを本文で渡す（`asText`）。公式の並びが無いので、促しの一言を残す
+        if (!GUESSED_WRAPPERS.has(lane.chatWrapper?.wrapperName ?? '')) shapeToolTurns(lane.chatWrapper, CONTINUE);
         lanes.push(lane);
       }
     } catch (e) {
@@ -1844,11 +1848,13 @@ export class InProcRuntime implements LocalRuntime {
     for (const t of asText ? [] : body.tools ?? []) {
       const name = t.function?.name;
       if (!name) continue;
+      // ライブラリの文法は、付けなくてよい引数も全部書かせる。「付けない」と書けるように、値か null で見せる
+      const shape = t.function?.parameters as Record<string, unknown> | undefined;
       functions[name] = {
         ...(t.function?.description ? { description: t.function.description } : {}),
-        ...(t.function?.parameters ? { params: t.function.parameters } : {}),
+        ...(shape ? { params: nullableOptional(shape) } : {}),
         handler: (args: unknown) => {
-          calls.push({ id: `call_${calls.length}`, name, args: args ?? {} });
+          calls.push({ id: `call_${calls.length}`, name, args: dropNullOptional(args ?? {}, shape) });
           stop.abort();
           return '';
         },
@@ -2159,6 +2165,7 @@ export class InProcRuntime implements LocalRuntime {
  *
  * ライブラリの prompt() は「人が言ったこと」を必ず要る。道具の結果は
  * 履歴の側に畳んであるので、ここでは続きを促すだけにする。
+ * モデルには読ませない（会話を文字にする所で外す。`shapeToolTurns`）。読ませるのは、型が当てずっぽうのモデルだけ。
  */
 const CONTINUE = '道具の結果を踏まえて、続けてください。';
 
